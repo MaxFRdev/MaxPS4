@@ -19,6 +19,20 @@ extension View {
 #endif
     }
 
+    /// The same with any fill before iOS 26 (a gradient, a colour).
+    @ViewBuilder
+    func maxGlass<S: Shape, F: ShapeStyle>(_ shape: S, tint: Color?, interactive: Bool = false, fallbackStyle: F) -> some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            self.glassEffect(Glass.regular.tint(tint).interactive(interactive), in: shape)
+        } else {
+            self.background(fallbackStyle, in: shape)
+        }
+#else
+        self.background(fallbackStyle, in: shape)
+#endif
+    }
+
     /// A glass button style (prominent: filled with the tint), else bordered.
     @ViewBuilder
     func maxGlassButton(prominent: Bool = false) -> some View {

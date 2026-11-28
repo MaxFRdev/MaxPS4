@@ -66,7 +66,30 @@ struct MaxPS4HomeView: View {
     }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
-    var body: some View {
+    // iOS 26 and later: the system's tab bar, floating in Liquid Glass and
+    // shrinking while a page scrolls down. Before: the app's own bar.
+    @ViewBuilder
+    private var tabs: some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            TabView(selection: $selectedTab) {
+                Tab("Accueil", systemImage: "house.fill", value: MaxPS4Tab.home) { page(home) }
+                Tab("Bibliothèque", systemImage: "square.grid.2x2.fill", value: MaxPS4Tab.games) { page(library) }
+                Tab("Réglages", systemImage: "gearshape.fill", value: MaxPS4Tab.settings) { page(settings) }
+            }
+            .tint(.cyan)
+            .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            ownTabs
+        }
+#else
+        ownTabs
+#endif
+    }
+    private func page<Content: View>(_ content: Content) -> some View {
+        ZStack { MaxPS4Background(); content }
+    }
+    private var ownTabs: some View {
         ZStack {
             MaxPS4Background()
             Group {
@@ -77,8 +100,11 @@ struct MaxPS4HomeView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .safeAreaInset(edge: .bottom) { tabBar }
+    }
+    var body: some View {
+        tabs
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showingGameDirectory) { MaxPS4GameDirectoryView() }
         .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url) }
         .sheet(item: $detailsFolder) { folder in
@@ -514,16 +540,18 @@ struct MaxPS4HomeView: View {
             }
             .foregroundStyle(.white)
             .padding(18)
-            .background(
-                LinearGradient(
+            .maxGlass(
+                RoundedRectangle(cornerRadius: 24),
+                tint: Color(red: 0.0, green: 0.45, blue: 1.0).opacity(0.8),
+                interactive: true,
+                fallbackStyle: LinearGradient(
                     colors: [
                         Color(red: 0.02, green: 0.31, blue: 0.95),
                         Color(red: 0.0, green: 0.56, blue: 1.0)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 24)
+                )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
@@ -592,7 +620,7 @@ struct MaxPS4HomeView: View {
             }
             .foregroundStyle(.white)
             .padding(18)
-            .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.045)
+            .maxGlass(RoundedRectangle(cornerRadius: 24), interactive: true, fallback: 0.045)
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
                     .stroke(.blue.opacity(0.22), lineWidth: 1)
