@@ -189,6 +189,7 @@ struct MaxPS4GameView: View {
     @AppStorage("maxps4.touch.opacity") private var touchOpacity = 0.85
     @AppStorage("maxps4.pad.stickDpad") private var stickAsDpad = true
     @AppStorage("maxps4.touch.rightStick") private var rightStickShown = true
+    @AppStorage(MaxPS4Haptics.key) private var touchHaptics = true
     // Control mode (MaxPS4PadMode), Solo by default: every controller and the
     // touch controls drive player 1, as before. "twoControllers": controller 1
     // (+ touch) is player 1, controller 2 is player 2. "hybrid": controller 1
@@ -330,6 +331,7 @@ struct MaxPS4GameView: View {
                                 Text("Commandes").font(.headline)
                                 Toggle("Stick gauche comme croix directionnelle", isOn: $stickAsDpad)
                                 Toggle("Stick droit tactile", isOn: $rightStickShown)
+                                Toggle("Vibrations des touches", isOn: $touchHaptics)
                                 Picker("Joueurs", selection: $padModeStored) {
                                     Text("Solo").tag(MaxPS4PadMode.solo.rawValue)
                                     Text("2 manettes").tag(MaxPS4PadMode.twoControllers.rawValue)
@@ -769,6 +771,21 @@ struct MaxPS4GameView: View {
 }
 
 #if MAXPS4_FEX_APP
+// The touch pad's vibrations: a short tap when a button goes down (stronger
+// for a stick click), unless "Vibrations des touches" is off.
+final class MaxPS4Haptics {
+    static let key = "maxps4.touch.haptics"
+    private let light = UIImpactFeedbackGenerator(style: .light)
+    private let medium = UIImpactFeedbackGenerator(style: .medium)
+    private var enabled: Bool { UserDefaults.standard.object(forKey: Self.key) as? Bool ?? true }
+    func prepare() { if enabled { light.prepare() } }
+    func tap(heavier: Bool = false) {
+        guard enabled else { return }
+        let generator = heavier ? medium : light
+        generator.impactOccurred(intensity: heavier ? 1.0 : 0.75)
+        generator.prepare()
+    }
+}
 // A touch control read straight from UIKit touches: no gesture recognizer or
 // SwiftUI update between the finger and the pad. `reading` gives the buttons a
 // point of the control presses, `changed` receives them.
@@ -797,9 +814,12 @@ private struct ControlTouchLayer: UIViewRepresentable {
         private var pressed: UInt32 = 0
         private var pressedAt: TimeInterval = 0
         private var release: DispatchWorkItem?
+        private let haptics = MaxPS4Haptics()
         private func press(_ bits: UInt32) {
             release?.cancel(); release = nil
             guard bits != pressed else { return }
+            // A tap for each button newly down, a thumb sliding onto a diagonal included.
+            if bits & ~pressed != 0 { haptics.tap() }
             if pressed == 0 { pressedAt = ProcessInfo.processInfo.systemUptime }
             pressed = bits
             changed(bits)
@@ -815,6 +835,7 @@ private struct ControlTouchLayer: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard finger == nil, let touch = touches.first else { return }
             finger = touch
+            haptics.prepare()
             press(reading(touch.location(in: self), bounds.size))
             arrived(ProcessInfo.processInfo.systemUptime - touch.timestamp)
         }
@@ -853,6 +874,7 @@ private struct StickTouchLayer: UIViewRepresentable {
         private var finger: UITouch?
         private var lifted: TimeInterval = 0
         private var clickedAt: TimeInterval?
+        private let haptics = MaxPS4Haptics()
         private func lift(_ touch: UITouch) {
             finger = nil; lifted = touch.timestamp
             moved(nil)
@@ -864,7 +886,8 @@ private struct StickTouchLayer: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard finger == nil, let touch = touches.first else { return }
             finger = touch
-            if touch.timestamp - lifted < Self.secondTouch { clickedAt = touch.timestamp; clicked(true) }
+            if touch.timestamp - lifted < Self.secondTouch { clickedAt = touch.timestamp; clicked(true); haptics.tap(heavier: true) }
+            else { haptics.prepare() }
             moved(touch.location(in: self))
             arrived(ProcessInfo.processInfo.systemUptime - touch.timestamp)
         }
