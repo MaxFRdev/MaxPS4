@@ -81,10 +81,10 @@ struct MaxPS4JITSetupView: View {
                             Label("Activer avec StikDebug", systemImage: "arrow.up.right.square")
                                 .frame(maxWidth: .infinity).padding(.vertical, 8)
                         }
-                        .buttonStyle(.borderedProminent).tint(.blue).disabled(checking || ready)
+                        .maxGlassButton(prominent: true).tint(.blue).disabled(checking || ready)
                         .accessibilityIdentifier("maxps4.activateJIT")
                         if ready {
-                            Button("Revenir au jeu") { dismiss() }.buttonStyle(.bordered).tint(.cyan)
+                            Button("Revenir au jeu") { dismiss() }.maxGlassButton().tint(.cyan)
                         } else {
                             Button("Vérifier l’activation") { verify() }.tint(.cyan).disabled(checking)
                         }

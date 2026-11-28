@@ -22,13 +22,13 @@ struct MaxPS4GameDirectoryView: View {
                         Label(directory.lastPathComponent, systemImage: "folder.fill")
                             .font(.headline).foregroundStyle(.cyan)
                             .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+                            .maxGlass(RoundedRectangle(cornerRadius: 20), fallback: 0.06)
                         Button { playing = true } label: {
                             Label("Continuer", systemImage: "play.fill").frame(maxWidth: .infinity).padding(.vertical, 8)
-                        }.buttonStyle(.borderedProminent).tint(.blue)
+                        }.maxGlassButton(prominent: true).tint(.blue)
                     }
                     Button(directory == nil ? "Choisir le dossier du jeu" : "Changer de dossier") { importing = true }
-                        .buttonStyle(.bordered).tint(.cyan)
+                        .maxGlassButton().tint(.cyan)
                     if let importError { Text(importError).font(.footnote).foregroundStyle(.orange) }
                     Spacer(minLength: 20)
                     Button { showingJIT = true } label: { Label("Activer le JIT avec StikDebug", systemImage: "bolt.fill") }

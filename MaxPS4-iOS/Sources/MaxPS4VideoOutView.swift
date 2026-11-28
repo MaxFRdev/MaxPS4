@@ -132,7 +132,7 @@ struct MaxPS4VideoOutView: View {
                         touch = 0
                         if session.running { session.stop() } else { session.start(interactive: interactive) }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .maxGlassButton(prominent: true)
                     .accessibilityIdentifier("maxps4.videoout.start")
                     if interactive {
                         VStack {

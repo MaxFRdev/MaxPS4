@@ -269,7 +269,7 @@ struct MaxPS4GameView: View {
                         Text(session.report).font(.footnote).multilineTextAlignment(.center)
                     }
                     .padding(20)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .maxGlass(RoundedRectangle(cornerRadius: 20), fallback: 0.08)
                     .padding(30).allowsHitTesting(false)
                 }
                 if !session.running {
@@ -317,7 +317,7 @@ struct MaxPS4GameView: View {
                         VStack(alignment: .leading, spacing: 22) {
                             Text(directory.lastPathComponent).font(.title2.bold())
                             Button("Revenir au jeu") { showingMenu = false }
-                                .buttonStyle(.borderedProminent).tint(.cyan)
+                                .maxGlassButton(prominent: true).tint(.cyan)
 #if MAXPS4_FEX_APP
                             Picker("Affichage", selection: $scaling) {
                                 Text("Ajuster").tag("fit")
@@ -473,7 +473,7 @@ struct MaxPS4GameView: View {
                               nativeTextures: !developer || nativeTextures, tso: !developer || tso,
                               outputHeight: outputHeight, profiling: developer && profiling,
                               frameTiming: developer && frameTiming)
-            }.buttonStyle(.borderedProminent).tint(.cyan)
+            }.maxGlassButton(prominent: true).tint(.cyan)
             Picker("Affichage", selection: $scaling) {
                 Text("Ajuster").tag("fit")
                 Text("Remplir").tag("fill")
@@ -499,7 +499,7 @@ struct MaxPS4GameView: View {
                 .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: 320)
         }
         .padding(28)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.08)
         .padding(24)
     }
     // The touch controls plus every connected controller, as one DualShock 4.

@@ -191,6 +191,13 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/run-bounded.py 60 build/fex-app-host/swift-diagnostic-leaks.txt leaks --atExit -- build/fex-app-host/swift-fex-test
+      - name: Select Xcode 26 for the app (iOS 26 SDK, Liquid Glass) when installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode/Contents/Developer"; else echo "No Xcode 26: the app keeps its pre-glass look"; fi
+          xcodebuild -version
       - name: Build full Xcode application and verified re-signable IPA
         timeout-minutes: 15
         run: bash scripts/build-fexcore-app.sh build/aether-app
