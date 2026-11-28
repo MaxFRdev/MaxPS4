@@ -32,7 +32,7 @@ int main() {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::puts("SKIP compile cost: no Metal device"); return 0; }
-        constexpr unsigned runs = 3;
+        constexpr unsigned runs = 5;
         Arena arena;
         loadFetchVS(arena);
         Arena straightArena;
@@ -54,11 +54,24 @@ int main() {
         GCNTranslation noPS;
         noPS.source = "GCN_FN void ps_program(GCN_THREAD GCNLane& L, GCNMemory M, GCN_THREAD GCNQuad& Q) { (void)L; (void)M; (void)Q; }\n";
         const std::uint32_t inputCntl[32] = {};
-        auto program = [&](const GCNTranslation& v, const GCNTranslation& p) {
-            return gcnMetalPrelude(false, gcnHighestUsed(v.params), gcnHighestUsed(p.attributes), gcnHighestUsed(p.colors)) + v.source + p.source +
-                   gcnMetalEntryPoints(v, p, "vs_program", "ps_program", 0x302, inputCntl);
+        auto program = [&](const GCNTranslation& v, const GCNTranslation& p, bool native = false) {
+            return gcnMetalPrelude(native, gcnHighestUsed(v.params), gcnHighestUsed(p.attributes), gcnHighestUsed(p.colors)) + v.source + p.source +
+                   gcnMetalEntryPoints(v, p, "vs_program", "ps_program", 0x302, inputCntl, native);
         };
-        struct Case { const char* name; std::string source; bool fragment; bool size; };
+        // Trials: forms the renderer does not build (yet); Metal may refuse them.
+        auto noinlineSampler = [](std::string source) {
+            const std::string from = "GCN_FN float4 gcn_sample(", to = "__attribute__((noinline)) float4 gcn_sample(";
+            const auto at = source.find(from);
+            if (at != std::string::npos) source.replace(at, from.size(), to);
+            return source;
+        };
+        auto nativeOnly = [](std::string source) { // as the renderer's nativeSamplesOnly
+            const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
+            const auto at = source.find(sample);
+            if (at != std::string::npos) source.insert(at + sample.size(), "\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+            return source;
+        };
+        struct Case { const char* name; std::string source; bool fragment; bool size; bool trial = false; };
         const std::vector<Case> cases = {
             {"PS 1800 in order, size", program(vs, ps1800), true, true},
             {"PS 1800 loop, size", program(vs, loop1800), true, true},
@@ -73,6 +86,9 @@ int main() {
             {"PS 1800 in order, size, pruned", gcnPruneMetal(program(vs, ps1800)), true, true},
             {"PS 1800 in order, default, pruned", gcnPruneMetal(program(vs, ps1800)), true, false},
             {"fetch VS in order, depth, pruned", gcnPruneMetal(program(vs, noPS)), false, true},
+            {"PS 1800 native, size, pruned", gcnPruneMetal(program(vs, ps1800, true)), true, true},
+            {"PS 1800 native only, size, pruned", gcnPruneMetal(nativeOnly(program(vs, ps1800, true))), true, true},
+            {"PS 1800 sampler noinline, size", gcnPruneMetal(noinlineSampler(program(vs, ps1800))), true, true, true},
         };
         MTLCompileOptions* defaults = [MTLCompileOptions new];
         if (@available(macOS 15.0, iOS 18.0, *)) defaults.mathMode = MTLMathModeSafe;
@@ -80,10 +96,15 @@ int main() {
         if (@available(macOS 13.0, iOS 16.0, *)) size.optimizationLevel = MTLLibraryOptimizationLevelSize;
         std::printf("COMPILE COST on %s, cold compiles, median of %u (ms):\n", device.name.UTF8String, runs);
         std::printf("COMPILE %-34s %10s %10s %10s %9s\n", "case", "library", "pipeline", "total", "MSL KiB");
+        // Runs interleaved (every case once, then again): a runner slowing
+        // down mid-test weighs on all cases alike.
         static unsigned nonce = 0;
-        for (const auto& c : cases) {
-            std::vector<double> library, pipeline, total;
-            for (unsigned r = 0; r < runs; ++r) {
+        std::vector<std::vector<double>> library(cases.size()), pipeline(cases.size()), total(cases.size());
+        std::vector<std::string> refused(cases.size());
+        for (unsigned r = 0; r < runs; ++r) {
+            for (std::size_t k = 0; k < cases.size(); ++k) {
+                const Case& c = cases[k];
+                if (!refused[k].empty()) continue;
                 // New entry point names: a new function to the caches.
                 const std::string tag = "_" + std::to_string(++nonce);
                 const std::string vertexName = "gcn_vertex" + tag, fragmentName = "gcn_fragment" + tag;
@@ -92,19 +113,31 @@ int main() {
                 NSDate* started = [NSDate date];
                 id<MTLLibrary> built = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:c.size ? size : defaults error:&error];
                 const double libraryMs = -[started timeIntervalSinceNow] * 1000;
-                if (!built) { std::printf("FAIL compile cost %s: %s\n", c.name, error.localizedDescription.UTF8String); return 1; }
-                MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
-                descriptor.vertexFunction = [built newFunctionWithName:[NSString stringWithUTF8String:vertexName.c_str()]];
-                if (c.fragment) descriptor.fragmentFunction = [built newFunctionWithName:[NSString stringWithUTF8String:fragmentName.c_str()]];
-                descriptor.colorAttachments[0].pixelFormat = c.fragment ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
-                descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
-                NSDate* piped = [NSDate date];
-                id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
-                const double pipelineMs = -[piped timeIntervalSinceNow] * 1000;
-                if (!state) { std::printf("FAIL compile cost %s pipeline: %s\n", c.name, error.localizedDescription.UTF8String); return 1; }
-                library.push_back(libraryMs); pipeline.push_back(pipelineMs); total.push_back(libraryMs + pipelineMs);
+                id<MTLRenderPipelineState> state = nil;
+                double pipelineMs = 0;
+                if (built) {
+                    MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
+                    descriptor.vertexFunction = [built newFunctionWithName:[NSString stringWithUTF8String:vertexName.c_str()]];
+                    if (c.fragment) descriptor.fragmentFunction = [built newFunctionWithName:[NSString stringWithUTF8String:fragmentName.c_str()]];
+                    descriptor.colorAttachments[0].pixelFormat = c.fragment ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
+                    descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+                    NSDate* piped = [NSDate date];
+                    state = [device newRenderPipelineStateWithDescriptor:descriptor error:&error];
+                    pipelineMs = -[piped timeIntervalSinceNow] * 1000;
+                }
+                if (!state) {
+                    const std::string why = error ? error.localizedDescription.UTF8String : "no function";
+                    if (!c.trial) { std::printf("FAIL compile cost %s: %s\n", c.name, why.c_str()); return 1; }
+                    refused[k] = why.substr(0, 160);
+                    continue;
+                }
+                library[k].push_back(libraryMs); pipeline[k].push_back(pipelineMs); total[k].push_back(libraryMs + pipelineMs);
             }
-            std::printf("COMPILE %-34s %10.1f %10.1f %10.1f %9.1f\n", c.name, median(library), median(pipeline), median(total), double(c.source.size()) / 1024);
+        }
+        for (std::size_t k = 0; k < cases.size(); ++k) {
+            if (!refused[k].empty()) { std::printf("COMPILE %-34s refused: %s\n", cases[k].name, refused[k].c_str()); continue; }
+            std::printf("COMPILE %-34s %10.1f %10.1f %10.1f %9.1f\n", cases[k].name, median(library[k]), median(pipeline[k]), median(total[k]),
+                        double(cases[k].source.size()) / 1024);
         }
         std::puts("PASS compile cost measured (timings only, CI GPU, not the iPhone)");
     }
