@@ -211,7 +211,6 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         };
         const std::string uniform1800 = uniformLoads(game1800.source, table1800), uniform2000 = uniformLoads(game2000.source, table2000);
         std::vector<std::uint32_t> sites1800, sites2000; // Filled by the scan, below.
-        auto noSites = [&](const std::string& source) { return replaced(source, "gcn_site_hit(M, ", "false && gcn_site_hit(M, "); };
         // The table's cost, part by part: its address check kept without the search
         // behind it, then the check gone too (each load takes the table's words).
         auto noSearch = [&](std::string source) {
@@ -231,6 +230,10 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
                    replaced(source, "gcn_site_hit(M, ", "gcn_site_address(M, ");
         };
         struct Variant { const char* name; std::string source; const char* fragment; bool draws; std::string prelude = {}; int native = -1; unsigned state = 0; const std::vector<std::uint32_t>* sites = nullptr; bool size = false; };
+        // Dropped once measured (each passed the watchdog only on its first draw
+        // after minutes): the 1800 program with its fourth image in software, all
+        // four bound, without table code, with the table and three or four bound,
+        // and its loop forms with the table. The outlined variants follow them.
         std::vector<Variant> variants = {
             {"empty pass (clear only)", "", "", false},
             {"trivial Metal fragment", vs.source + ps.source + entry + trivial, "trivial_fragment", true},
@@ -250,12 +253,6 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"native: Metal sampler filters", vs.source + ps.source + nativeEntry, "gcn_fragment", true, nativePrelude, 1},
             {"native: texel reads (before 50aaa47)", vs.source + ps.source + nativeEntry, "gcn_fragment", true, texelOnly, 1},
             {"native: no T# match (GCN filters)", vs.source + ps.source + nativeEntry, "gcn_fragment", true, nativePrelude, 0},
-            {"PS 1800: fourth image in software", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 3, 4},
-            {"PS 1800: four images bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4},
-            {"PS 1800: no table code, three bound", vs.source + noSites(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 3, 4},
-            {"PS 1800: no table code, four bound", vs.source + noSites(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4},
-            {"PS 1800: scalar table, three bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 3, 4, &sites1800},
-            {"PS 1800: scalar table, four bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no software path", vs.source + game1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: no software path", vs.source + game1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 5},
             {"PS 1800: no image reads", vs.source + game1800.source + entry1800, "gcn_fragment", true, noImages, 2, 5},
@@ -284,11 +281,9 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"PS 2000: direct, no software path, native outlined", vs.source + direct2000.source + entry2000, "gcn_fragment", true, outlineNative(noFallback), 2, 6, &sites2000},
             {"PS 1800: direct loads, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 1800: direct, no software path, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800, true},
-            {"PS 1800: loop, table, size", vs.source + loop1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 2000: direct loads, size", vs.source + direct2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000, true},
             {"PS 2000: direct, no software path, size", vs.source + direct2000.source + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000, true},
             {"PS 2000: loop, table, size", vs.source + loop2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000, true},
-            {"PS 1800: loop, scalar table, four bound", vs.source + loop1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no search", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no check", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no search, no software", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
