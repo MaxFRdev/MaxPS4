@@ -1,11 +1,9 @@
 import SwiftUI
 
-// Réglages › Jeux: the game menu's options, as app-wide values. A game keeps
-// its own copy of the per-game ones ("<key>.<game ID>", see MaxPS4GameView)
-// from its first launch on; these are what a game not yet played starts with,
-// and "Appliquer à tous les jeux" drops the games' own copies.
+// Réglages › Jeux: the games' options (once in the pause menu), read by every
+// game. The per-game copies games kept before ("<key>.<game ID>") are dropped
+// once, so a game played before follows these too.
 struct MaxPS4GameSettingsSection: View {
-    // Per game (the game menu changes the game's own copy).
     @AppStorage("maxps4.display.scaling") private var scaling = "fit"
     @AppStorage("maxps4.video.height") private var outputHeight = 1080
     @AppStorage("maxps4.pad.stickDpad") private var stickAsDpad = true
@@ -15,14 +13,12 @@ struct MaxPS4GameSettingsSection: View {
     @AppStorage("maxps4.touch.opacity") private var touchOpacity = 0.85
     @AppStorage("maxps4.metal.nativeTextures") private var nativeTextures = true
     @AppStorage("maxps4.fex.tso") private var tso = true
-    // For every game.
     @AppStorage("maxps4.display.fpsCounter") private var fpsCounter = false
     @AppStorage("maxps4.touch.haptics") private var touchHaptics = true
     @AppStorage("maxps4.fex.profile") private var profiling = false
     @AppStorage("maxps4.metal.frameTiming") private var frameTiming = false
     @AppStorage("maxps4.developer") private var developer = false
-    @State private var confirmingApply = false
-    @State private var applied = false
+    @AppStorage("maxps4.settings.gameCopiesDropped") private var copiesDropped = false
 
     static let perGameKeys = ["maxps4.display.scaling", "maxps4.video.height", "maxps4.pad.stickDpad", "maxps4.touch.rightStick",
                               "maxps4.pad.mode", "maxps4.pad.localMultiplayer", "maxps4.touch.scale", "maxps4.touch.opacity",
@@ -31,7 +27,7 @@ struct MaxPS4GameSettingsSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Label("Jeux", systemImage: "gamecontroller").font(.headline)
-            Text("Les options du menu pause. Chaque jeu garde les siennes dès son premier lancement ; celles-ci servent aux nouveaux jeux.")
+            Text("Les options de tous les jeux, appliquées au prochain lancement d’un jeu.")
                 .font(.footnote).foregroundStyle(.white.opacity(0.6))
             Picker("Affichage", selection: $scaling) {
                 Text("Ajuster").tag("fit")
@@ -64,21 +60,11 @@ struct MaxPS4GameSettingsSection: View {
                 Toggle("Profileur processeur/GPU (diagnostic)", isOn: $profiling)
                 Toggle("Mesures de régularité Metal (diagnostic)", isOn: $frameTiming)
             }
-            Button(applied ? "Appliqué à tous les jeux" : "Appliquer à tous les jeux…") { confirmingApply = true }
-                .maxGlassButton().disabled(applied)
         }
         .font(.subheadline).tint(.cyan)
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
         .maxGlass(RoundedRectangle(cornerRadius: 22), fallback: 0.055)
-        .onChange(of: [scaling, padMode]) { _, _ in applied = false }
-        .onChange(of: [stickAsDpad, rightStickShown, nativeTextures, tso]) { _, _ in applied = false }
-        .onChange(of: [touchScale, touchOpacity]) { _, _ in applied = false }
-        .onChange(of: outputHeight) { _, _ in applied = false }
-        .confirmationDialog("Appliquer à tous les jeux ?", isPresented: $confirmingApply, titleVisibility: .visible) {
-            Button("Appliquer") { Self.dropGameCopies(); applied = true }
-        } message: {
-            Text("Les réglages propres à chaque jeu seront remplacés par ceux-ci.")
-        }
+        .onAppear { if !copiesDropped { Self.dropGameCopies(); copiesDropped = true } }
     }
 
     // Removes every game's own copy of the per-game options.

@@ -189,7 +189,6 @@ struct MaxPS4GameView: View {
     @AppStorage("maxps4.touch.opacity") private var touchOpacity = 0.85
     @AppStorage("maxps4.pad.stickDpad") private var stickAsDpad = true
     @AppStorage("maxps4.touch.rightStick") private var rightStickShown = true
-    @AppStorage(MaxPS4Haptics.key) private var touchHaptics = true
     // Control mode (MaxPS4PadMode), Solo by default: every controller and the
     // touch controls drive player 1, as before. "twoControllers": controller 1
     // (+ touch) is player 1, controller 2 is player 2. "hybrid": controller 1
@@ -214,26 +213,7 @@ struct MaxPS4GameView: View {
     private let poll = Timer.publish(every: 1.0 / 120, on: .main, in: .common).autoconnect()
 #endif
     init(directory: URL) {
-        self.directory = directory
-#if MAXPS4_FEX_APP
-        // Each game keeps its own settings under "<key>.<game ID>"; a game
-        // played for the first time starts from the app-wide values.
-        let id = MaxPS4Saves.gameID(for: directory), defaults = UserDefaults.standard
-        func own(_ key: String) -> String { key + "." + id }
-        func value<T>(_ key: String, _ fallback: T) -> T { defaults.object(forKey: key) as? T ?? fallback }
-        _touchScale = AppStorage(wrappedValue: value("maxps4.touch.scale", 1.0), own("maxps4.touch.scale"))
-        _touchOpacity = AppStorage(wrappedValue: value("maxps4.touch.opacity", 0.85), own("maxps4.touch.opacity"))
-        _stickAsDpad = AppStorage(wrappedValue: value("maxps4.pad.stickDpad", true), own("maxps4.pad.stickDpad"))
-        _rightStickShown = AppStorage(wrappedValue: value("maxps4.touch.rightStick", true), own("maxps4.touch.rightStick"))
-        // A game that had "Multijoueur local (2 manettes)" on keeps two controllers.
-        let legacyTwo = defaults.bool(forKey: own("maxps4.pad.localMultiplayer")) || defaults.bool(forKey: "maxps4.pad.localMultiplayer")
-        _padModeStored = AppStorage(wrappedValue: value("maxps4.pad.mode", legacyTwo ? MaxPS4PadMode.twoControllers.rawValue : MaxPS4PadMode.solo.rawValue),
-                                    own("maxps4.pad.mode"))
-        _nativeTextures = AppStorage(wrappedValue: value("maxps4.metal.nativeTextures", true), own("maxps4.metal.nativeTextures"))
-        _tso = AppStorage(wrappedValue: value("maxps4.fex.tso", true), own("maxps4.fex.tso"))
-        _scaling = AppStorage(wrappedValue: value("maxps4.display.scaling", "fit"), own("maxps4.display.scaling"))
-        _outputHeight = AppStorage(wrappedValue: value("maxps4.video.height", 1080), own("maxps4.video.height"))
-#endif
+        self.directory = directory // Every game reads the app-wide options (Réglages › Jeux).
     }
     var body: some View {
         ZStack {
@@ -320,47 +300,31 @@ struct MaxPS4GameView: View {
                             Button("Revenir au jeu") { showingMenu = false }
                                 .maxGlassButton(prominent: true).tint(.cyan)
 #if MAXPS4_FEX_APP
-                            Picker("Affichage", selection: $scaling) {
-                                Text("Ajuster").tag("fit")
-                                Text("Remplir").tag("fill")
-                                Text("Étirer").tag("stretch")
-                            }.pickerStyle(.segmented)
-                            Toggle("Afficher les images par seconde", isOn: $fpsCounter)
-                                .font(.subheadline).tint(.cyan)
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Commandes").font(.headline)
-                                Toggle("Stick gauche comme croix directionnelle", isOn: $stickAsDpad)
-                                Toggle("Stick droit tactile", isOn: $rightStickShown)
-                                Toggle("Vibrations des touches", isOn: $touchHaptics)
-                                Picker("Joueurs", selection: $padModeStored) {
-                                    Text("Solo").tag(MaxPS4PadMode.solo.rawValue)
-                                    Text("2 manettes").tag(MaxPS4PadMode.twoControllers.rawValue)
-                                    Text("Manette + tactile").tag(MaxPS4PadMode.hybrid.rawValue)
-                                }.pickerStyle(.segmented)
-                                switch padMode {
-                                case .solo:
-                                    EmptyView()
-                                case .twoControllers:
-                                    Text("Joueur 1 : " + (playerNames[0].map { $0 + " + commandes tactiles" } ?? "commandes tactiles"))
-                                        .foregroundStyle(.secondary)
-                                    Text("Joueur 2 : " + (playerNames[1] ?? "aucune manette"))
-                                        .foregroundStyle(playerNames[1] == nil ? .orange : .secondary)
-                                    Text("La première manette connectée est le joueur 1, la deuxième le joueur 2.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                case .hybrid:
-                                    Text("Joueur 1 : " + (playerNames[0].map { "manette Bluetooth (" + $0 + ")" } ?? "aucune manette Bluetooth connectée"))
-                                        .foregroundStyle(playerNames[0] == nil ? .orange : .secondary)
-                                    Text("Joueur 2 : écran tactile").foregroundStyle(.secondary)
-                                    if playerNames[0] == nil {
-                                        Text("Connectez une manette Bluetooth pour le joueur 1 (Réglages iOS, Bluetooth).")
-                                            .font(.caption).foregroundStyle(.orange)
+                            // The options live in Réglages › Jeux; the menu shows who plays.
+                            if padMode != .solo {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    Text("Joueurs").font(.headline)
+                                    switch padMode {
+                                    case .solo:
+                                        EmptyView()
+                                    case .twoControllers:
+                                        Text("Joueur 1 : " + (playerNames[0].map { $0 + " + commandes tactiles" } ?? "commandes tactiles"))
+                                            .foregroundStyle(.secondary)
+                                        Text("Joueur 2 : " + (playerNames[1] ?? "aucune manette"))
+                                            .foregroundStyle(playerNames[1] == nil ? .orange : .secondary)
+                                        Text("La première manette connectée est le joueur 1, la deuxième le joueur 2.")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    case .hybrid:
+                                        Text("Joueur 1 : " + (playerNames[0].map { "manette Bluetooth (" + $0 + ")" } ?? "aucune manette Bluetooth connectée"))
+                                            .foregroundStyle(playerNames[0] == nil ? .orange : .secondary)
+                                        Text("Joueur 2 : écran tactile").foregroundStyle(.secondary)
+                                        if playerNames[0] == nil {
+                                            Text("Connectez une manette Bluetooth pour le joueur 1 (Réglages iOS, Bluetooth).")
+                                                .font(.caption).foregroundStyle(.orange)
+                                        }
                                     }
-                                }
-                                Text("Taille des commandes tactiles")
-                                Slider(value: $touchScale, in: 0.7...1.5)
-                                Text("Opacité des commandes tactiles")
-                                Slider(value: $touchOpacity, in: 0.25...1)
-                            }.font(.subheadline).tint(.cyan)
+                                }.font(.subheadline)
+                            }
                             if session.running {
                                 Button("Arrêter la session", role: .destructive) {
                                     touch = 0; leftStick = .zero; rightStick = .zero; session.stop(); showingMenu = false
@@ -497,7 +461,7 @@ struct MaxPS4GameView: View {
                 Toggle("Mesures de régularité Metal (diagnostic)", isOn: $frameTiming)
                     .font(.footnote).frame(maxWidth: 320)
             }
-            Text("Ces réglages sont mémorisés pour ce jeu.")
+            Text("Les autres options sont dans Réglages › Jeux.")
                 .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: 320)
         }
         .padding(28)
