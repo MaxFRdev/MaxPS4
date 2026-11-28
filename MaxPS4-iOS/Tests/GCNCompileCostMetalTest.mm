@@ -60,7 +60,7 @@ int main() {
         };
         // Trials: forms the renderer does not build (yet); Metal may refuse them.
         auto noinlineSampler = [](std::string source) {
-            const std::string from = "GCN_FN float4 gcn_sample(", to = "__attribute__((noinline)) float4 gcn_sample(";
+            const std::string from = "GCN_FN float4 gcn_sample_software(", to = "__attribute__((noinline)) float4 gcn_sample_software(";
             const auto at = source.find(from);
             if (at != std::string::npos) source.replace(at, from.size(), to);
             return source;

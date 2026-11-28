@@ -393,9 +393,11 @@ GCN_FN float4 gcn_sample_at(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float
     }
     return r;
 }
-GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) {
+// gcn_sample without a native texture: the T# read from guest memory. Its own
+// function, so that a build may keep it out of line (the texel decode is most
+// of a program's code, paid once per sample when inlined).
+GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) {
     float4 filtered;
-    if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
     // One gcn_sample_at for every case, for the reason given there.
     bool resolved = false;
     ulong offset = 0ul;
@@ -422,6 +424,11 @@ GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u,
         if (!resolved) offset = 0ul;
     }
     return gcn_sample_at(M, t, s, unorm, u, v, resolved, offset);
+}
+GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) {
+    float4 filtered;
+    if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
+    return gcn_sample_software(M, t, s, unorm, u, v);
 }
 // image_store to a 2D image: components in channel order, those outside
 // `dmask` stored as 0. Every tile mode is stored linearly (rows of `pitch`

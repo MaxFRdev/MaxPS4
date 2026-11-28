@@ -181,6 +181,8 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         // No software path: a T# or S# no bound texture matches reads as zero.
         const std::string noFallback = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
                                                 "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+        // The software path out of line: one copy called from every sample.
+        const std::string outlined = replaced(nativePrelude, "GCN_FN float4 gcn_sample_software(", "__attribute__((noinline)) float4 gcn_sample_software(");
         // No image read at all: what is left is the program's arithmetic and scalar loads.
         const std::string noImages = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
                                               "if (true) return float4(u, v, 0.5f, 1.0f);");
@@ -268,6 +270,8 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"PS 2000: direct loads", vs.source + direct2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 2000: direct, no software path", vs.source + direct2000.source + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000},
             // Built for size, as most programs run on the iPhone: default builds wait.
+            {"PS 1800: direct loads, software outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlined, 2, 4, &sites1800},
+            {"PS 2000: direct loads, software outlined", vs.source + direct2000.source + entry2000, "gcn_fragment", true, outlined, 2, 6, &sites2000},
             {"PS 1800: direct loads, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 1800: direct, no software path, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800, true},
             {"PS 1800: loop, table, size", vs.source + loop1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
