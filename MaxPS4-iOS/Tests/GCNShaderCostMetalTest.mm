@@ -378,17 +378,27 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         imageDescriptor.storageMode = MTLStorageModeShared;
         id<MTLTexture> linearImage = [linearBytes newTextureWithDescriptor:imageDescriptor offset:0 bytesPerRow:imageW * 4];
         assert(linearImage);
-        MTLArgumentDescriptor* fields[21];
-        const MTLDataType types[21] = {MTLDataTypeTexture, MTLDataTypeUInt, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture,
-                                       MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4,
-                                       MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeUInt4,
-                                       MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
-        for (unsigned k = 0; k < 21; ++k) {
+        // GCNNativeTexture's 41 fields, as PM4MetalRenderer encodes them (eight
+        // T#s since 0bec7d2). With the first 21 alone the buffer ended before the
+        // fields the program reads: every variant sampling natively hit a GPU
+        // timeout (several minutes each on the CI's Mac).
+        constexpr unsigned fieldCount = 41;
+        MTLArgumentDescriptor* fields[fieldCount];
+        MTLDataType types[fieldCount] = {MTLDataTypeTexture, MTLDataTypeUInt, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture,
+                                         MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4,
+                                         MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeUInt4,
+                                         MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
+        // Images 4-7: texture, low, high, sampler, S# from field 21 on.
+        for (unsigned k = 21; k < fieldCount; ++k) {
+            static const MTLDataType slot[5] = {MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
+            types[k] = slot[(k - 21) % 5];
+        }
+        for (unsigned k = 0; k < fieldCount; ++k) {
             fields[k] = [MTLArgumentDescriptor argumentDescriptor];
             fields[k].dataType = types[k]; fields[k].index = k;
             if (types[k] == MTLDataTypeTexture) fields[k].textureType = MTLTextureType2D;
         }
-        id<MTLArgumentEncoder> nativeArguments = [device newArgumentEncoderWithArguments:[NSArray arrayWithObjects:fields count:21]];
+        id<MTLArgumentEncoder> nativeArguments = [device newArgumentEncoderWithArguments:[NSArray arrayWithObjects:fields count:fieldCount]];
         // The S# (t[8..11]): wrap, bilinear, as PM4MetalRenderer builds its sampler.
         MTLSamplerDescriptor* samplerDescriptor = [MTLSamplerDescriptor new];
         samplerDescriptor.minFilter = samplerDescriptor.magFilter = MTLSamplerMinMagFilterLinear;
