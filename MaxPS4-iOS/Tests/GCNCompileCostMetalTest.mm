@@ -65,6 +65,12 @@ int main() {
             if (at != std::string::npos) source.replace(at, from.size(), to);
             return source;
         };
+        auto noinlineNative = [](std::string source) {
+            const std::string from = "GCN_FN bool gcn_native_sample(", to = "__attribute__((noinline)) bool gcn_native_sample(";
+            const auto at = source.find(from);
+            if (at != std::string::npos) source.replace(at, from.size(), to);
+            return source;
+        };
         auto nativeOnly = [](std::string source) { // as the renderer's nativeSamplesOnly
             const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
             const auto at = source.find(sample);
@@ -88,6 +94,8 @@ int main() {
             {"fetch VS in order, depth, pruned", gcnPruneMetal(program(vs, noPS)), false, true},
             {"PS 1800 native, size, pruned", gcnPruneMetal(program(vs, ps1800, true)), true, true},
             {"PS 1800 native only, size, pruned", gcnPruneMetal(nativeOnly(program(vs, ps1800, true))), true, true},
+            {"PS 1800 native only, outlined, pruned", gcnPruneMetal(noinlineNative(nativeOnly(program(vs, ps1800, true)))), true, true, true},
+            {"PS 1800 native, all outlined, pruned", gcnPruneMetal(noinlineNative(noinlineSampler(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 sampler noinline, size", gcnPruneMetal(noinlineSampler(program(vs, ps1800))), true, true, true},
         };
         MTLCompileOptions* defaults = [MTLCompileOptions new];
