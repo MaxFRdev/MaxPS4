@@ -435,8 +435,13 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         id<MTLCommandQueue> queue = [device newCommandQueue];
         std::vector<std::vector<double>> samples(variants.size());
         constexpr unsigned runs = 34, warmup = 4;
-        for (unsigned run = 0; run < runs; ++run) for (std::size_t turn = 0; turn < variants.size(); ++turn) {
-            const std::size_t k = (turn + run) % variants.size(); // rotate the order between runs
+        // A game variant alone in its process first draws 8x8, then 128x128
+        // pixels (runs -2 and -1, scissored): a hang times out on 64 pixels
+        // too, a program only too slow for the watchdog does not.
+        const int probes = argc > 1 ? 2 : 0;
+        for (int run = -probes; run < int(runs); ++run) for (std::size_t turn = 0; turn < variants.size(); ++turn) {
+            const std::size_t k = (turn + std::size_t(run + probes)) % variants.size(); // rotate the order between runs
+            const NSUInteger probe = run == -2 ? 8 : run == -1 ? 128 : 0;
             id<MTLCommandBuffer> command = [queue commandBuffer];
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = target;
@@ -446,6 +451,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             if (variants[k].draws) {
                 [encoder setRenderPipelineState:pipelines[k]];
                 [encoder setViewport:MTLViewport{0, 0, double(screenW), double(screenH), 0, 1}];
+                if (probe) [encoder setScissorRect:MTLScissorRect{screenW / 2, screenH / 2, probe, probe}];
                 [encoder setVertexBuffer:memory offset:0 atIndex:0]; [encoder setFragmentBuffer:memory offset:0 atIndex:0];
                 State drawn = states[variants[k].state];
                 // As the renderer does, bound for whichever program declares it.
@@ -463,13 +469,20 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
                 }
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
+            NSDate* submitted = [NSDate date];
             [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+            const double waited = -[submitted timeIntervalSinceNow];
             if (command.status != MTLCommandBufferStatusCompleted || command.error) {
-                std::printf("SHADER FAILED %s: %s\n", variants[k].name, command.error.localizedDescription.UTF8String);
+                std::printf("SHADER FAILED %s%s: %s (after %.1f s)\n", variants[k].name, probe == 8 ? " on 8x8 pixels" : probe ? " on 128x128 pixels" : "",
+                            command.error.localizedDescription.UTF8String, waited);
                 variants[k].draws = false;
                 continue;
             }
-            if (run >= warmup && command.GPUStartTime > 0) samples[k].push_back((command.GPUEndTime - command.GPUStartTime) * 1000);
+            if (probe && variants[k].draws && command.GPUStartTime > 0)
+                std::printf("SHADER PROBE %s %lux%lu pixels: %.3f ms GPU\n", variants[k].name, (unsigned long)probe, (unsigned long)probe,
+                            (command.GPUEndTime - command.GPUStartTime) * 1000);
+            if (probe) continue;
+            if (run >= int(warmup) && command.GPUStartTime > 0) samples[k].push_back((command.GPUEndTime - command.GPUStartTime) * 1000);
         }
         // A variant alone in its process left its image in the target: variants that
         // should draw the same must print the same numbers.
