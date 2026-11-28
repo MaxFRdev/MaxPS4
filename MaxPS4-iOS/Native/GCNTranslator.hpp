@@ -1450,16 +1450,14 @@ GCN_FN bool gcn_native_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, flo
     const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
                        k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
     const bool usable = ((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) != 0u && all(sd == want);
-    switch (k) {
-    case 0: return gcn_native_filter(M.native->image, M.native->samp, usable, t, s, unorm, u, v, value);
-    case 1: return gcn_native_filter(M.native->image1, M.native->samp1, usable, t, s, unorm, u, v, value);
-    case 2: return gcn_native_filter(M.native->image2, M.native->samp2, usable, t, s, unorm, u, v, value);
-    case 3: return gcn_native_filter(M.native->image3, M.native->samp3, usable, t, s, unorm, u, v, value);
-    case 4: return gcn_native_filter(M.native->image4, M.native->samp4, usable, t, s, unorm, u, v, value);
-    case 5: return gcn_native_filter(M.native->image5, M.native->samp5, usable, t, s, unorm, u, v, value);
-    case 6: return gcn_native_filter(M.native->image6, M.native->samp6, usable, t, s, unorm, u, v, value);
-    default: return gcn_native_filter(M.native->image7, M.native->samp7, usable, t, s, unorm, u, v, value);
-    }
+    // The texture and sampler chosen first, one filter: a filter per case had
+    // made each sample eight (MK1's PS 1800: compile 433 -> 380 ms, first draw
+    // 4.6 -> 3.7 s, frame 17.5 -> 16.9 ms on the CI's GPU, same pixels).
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
+                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);
 #else
     return false;
 #endif

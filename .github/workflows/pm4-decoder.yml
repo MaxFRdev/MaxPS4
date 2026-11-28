@@ -150,7 +150,8 @@ jobs:
             MaxPS4-iOS/Sources/MaxPS4GuestMemory.swift MaxPS4-iOS/Sources/MaxPS4CPUPrototype.swift \
             MaxPS4-iOS/Sources/MaxPS4ELFLoader.swift MaxPS4-iOS/Sources/MaxPS4SyntheticELFFEXBridge.swift \
             MaxPS4-iOS/Sources/MaxPS4FEXMetalState.swift MaxPS4-iOS/Sources/MaxPS4PM4Submission.swift \
-            MaxPS4-iOS/Sources/MaxPS4MetalPipeline.swift MaxPS4-iOS/Sources/MaxPS4MetalDiagnosticView.swift
+            MaxPS4-iOS/Sources/MaxPS4MetalPipeline.swift MaxPS4-iOS/Sources/MaxPS4MetalDiagnosticView.swift \
+            MaxPS4-iOS/Sources/MaxPS4Glass.swift
           swiftc -parse-as-library -target arm64-apple-ios18.0 -sdk "$SDK" \
             -import-objc-header MaxPS4-iOS/Native/PM4MetalDrawBridge.h \
             MaxPS4-iOS/Sources/MaxPS4MetalPipeline.swift MaxPS4-iOS/Tests/PM4MetalIntegrationTest.swift \
