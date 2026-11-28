@@ -183,22 +183,26 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
                                                 "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
         // The software path out of line: one copy called from every sample.
         const std::string outlined = replaced(nativePrelude, "GCN_FN float4 gcn_sample_software(", "__attribute__((noinline)) float4 gcn_sample_software(");
+        // Guest-memory reads of the scalar loads out of line: one gcn_scalar_words for all.
+        auto outlineLoads = [&](const std::string& prelude) {
+            return replaced(prelude, "GCN_FN void gcn_scalar_words(", "__attribute__((noinline)) void gcn_scalar_words(");
+        };
         // No image read at all: what is left is the program's arithmetic and scalar loads.
         const std::string noImages = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
                                               "if (true) return float4(u, v, 0.5f, 1.0f);");
         // Scalar loads read from a small constant table, no search and no pointer
         // choice: the best a table of values from the CPU scan could do.
         auto uniformLoads = [&](std::string source, uint64_t table) {
-            std::string data = "GCN_FN bool gcn_uniform_span(ulong n, thread ulong& at, thread uint& hint) { return true; }\nconstant uint gcn_uniform[320] = {";
+            std::string data = "constant uint gcn_uniform[320] = {";
             for (unsigned n = 0; n < 320; ++n) {
                 uint32_t word; std::memcpy(&word, arena.bytes.data() + (table - Arena::start) + 4 * n, 4);
                 data += std::to_string(word) + "u,";
             }
             data += "};\n";
             const std::string first = "((a - " + std::to_string(table) + "ul) >> 2)";
-            source = replaced(source, "gcn_ld32_hint(M, a, gcn_hint)", "gcn_uniform[" + first + "]");
-            source = replaced(source, "gcn_locate_hint(M, a, ", "gcn_uniform_span(");
-            source = replaced(source, "gcn_packed32(M, at + 4ul * k)", "gcn_uniform[" + first + " + k]");
+            data += "GCN_FN void gcn_uniform_words(ulong a, uint n, thread uint& hint, thread uint* w) { for (uint k = 0u; k < n; ++k) w[k] = gcn_uniform[" + first + " + k]; }\n";
+            source = replaced(source, "gcn_scalar_word(M, a, o, lim, gcn_hint)", "gcn_uniform[" + first + "]");
+            source = replaced(source, "gcn_scalar_words(M, a, o, lim, ", "gcn_uniform_words(a, ");
             return data + source;
         };
         const std::string uniform1800 = uniformLoads(game1800.source, table1800), uniform2000 = uniformLoads(game2000.source, table2000);
@@ -207,10 +211,9 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         // The table's cost, part by part: its address check kept without the search
         // behind it, then the check gone too (each load takes the table's words).
         auto noSearch = [&](std::string source) {
-            source = replaced(source, "gcn_ld32_hint(M, a, gcn_hint)", "0u");
-            source = replaced(source, "gcn_locate_hint(M, a, ", "gcn_no_span(");
-            source = replaced(source, "gcn_packed32(M, at + 4ul * k)", "0u");
-            return "GCN_FN bool gcn_no_span(ulong n, thread ulong& at, thread uint& hint) { return true; }\n" + source;
+            source = replaced(source, "gcn_scalar_word(M, a, o, lim, gcn_hint)", "0u");
+            source = replaced(source, "gcn_scalar_words(M, a, o, lim, ", "gcn_no_words(");
+            return "GCN_FN void gcn_no_words(uint n, thread uint& hint, thread uint* w) { for (uint k = 0u; k < n; ++k) w[k] = 0u; }\n" + source;
         };
         auto noCheck = [&](const std::string& source) {
             return "GCN_FN bool gcn_site_always(GCNMemory M, uint at, ulong a) { return true; }\n" + replaced(source, "gcn_site_hit(M, ", "gcn_site_always(M, ");
@@ -283,6 +286,11 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"PS 1800: table, no check", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no search, no software", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: table, no check, no software", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
+            {"PS 1800: table, loads outlined", vs.source + game1800.source + entry1800, "gcn_fragment", true, outlineLoads(nativePrelude), 2, 4, &sites1800},
+            {"PS 1800: table, loads outlined, no software", vs.source + game1800.source + entry1800, "gcn_fragment", true, outlineLoads(noFallback), 2, 4, &sites1800},
+            {"PS 1800: table, loads and software outlined", vs.source + game1800.source + entry1800, "gcn_fragment", true, outlineLoads(outlined), 2, 4, &sites1800},
+            {"PS 2000: table, loads outlined", vs.source + game2000.source + entry2000, "gcn_fragment", true, outlineLoads(nativePrelude), 2, 6, &sites2000},
+            {"PS 2000: table, loads and software outlined", vs.source + game2000.source + entry2000, "gcn_fragment", true, outlineLoads(outlined), 2, 6, &sites2000},
             {"PS 1800: table, pointer check, no software", vs.source + pointerCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: table, address check, no software", vs.source + addressCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: loop, no check, no software", vs.source + noCheck(loop1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},

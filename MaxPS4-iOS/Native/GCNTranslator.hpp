@@ -560,30 +560,20 @@ private:
             hitOne = "gcn_site_hit(M, " + at + ", a) ? gcn_site_word(M, " + at + ", 0u) : ";
             hitMany = "if (gcn_site_hit(M, " + at + ", a)) { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_site_word(M, " + at + ", k); } else ";
         }
-        if (i.opcode >= 8) {
+        // A miss reads guest memory through gcn_scalar_words, one copy for all loads.
+        const std::string none = "0xfffffffffffffffful";
+        if (i.opcode >= 8)
             body_ += "{ ulong o = " + offset + "; ulong a = gcn_u64(" + s(base) + ", " + s(base + 1) + " & 0xfffu) + o; "
                      "uint stride = (" + s(base + 1) + " >> 16) & 0x3fffu; "
                      "ulong lim = stride != 0u ? ulong(" + s(base + 2) + ") * stride : ulong(" + s(base + 2) + "); ";
-            if (count == 1) setScalar(d, hitOne + "((o + 4ul <= lim) ? gcn_ld32_hint(M, a, gcn_hint) : 0u)");
-            else {
-                body_ += "uint w[" + n + "]; ulong at = 0ul; " + hitMany +
-                         "if (o + " + std::to_string(4 * count) + "ul <= lim && gcn_locate_hint(M, a, " + std::to_string(4 * count) + "ul, at, gcn_hint)) "
-                         "{ for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_packed32(M, at + 4ul * k); } "
-                         "else { for (uint k = 0u; k < " + n + "u; ++k) w[k] = (o + 4ul * k + 4ul <= lim) ? gcn_ld32(M, a + 4ul * k) : 0u; } ";
-                for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
-            }
-            body_ += "}";
-        } else {
-            body_ += "{ ulong a = (gcn_u64(" + s(base) + ", " + s(base + 1) + ") & 0xfffffffffffful) + " + offset + "; ";
-            if (count == 1) setScalar(d, hitOne + "gcn_ld32_hint(M, a, gcn_hint)");
-            else {
-                body_ += "uint w[" + n + "]; ulong at = 0ul; " + hitMany +
-                         "if (gcn_locate_hint(M, a, " + std::to_string(4 * count) + "ul, at, gcn_hint)) { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_packed32(M, at + 4ul * k); } "
-                         "else { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_ld32(M, a + 4ul * k); } ";
-                for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
-            }
-            body_ += "}";
+        else
+            body_ += "{ ulong o = 0ul; ulong lim = " + none + "; ulong a = (gcn_u64(" + s(base) + ", " + s(base + 1) + ") & 0xfffffffffffful) + " + offset + "; ";
+        if (count == 1) setScalar(d, hitOne + "gcn_scalar_word(M, a, o, lim, gcn_hint)");
+        else {
+            body_ += "uint w[" + n + "]; " + hitMany + "gcn_scalar_words(M, a, o, lim, " + n + "u, gcn_hint, w); ";
+            for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
         }
+        body_ += "}";
         return out_.error.empty();
     }
 

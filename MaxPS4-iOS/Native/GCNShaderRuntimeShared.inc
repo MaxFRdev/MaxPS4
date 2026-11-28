@@ -425,6 +425,22 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
     }
     return gcn_sample_at(M, t, s, unorm, u, v, resolved, offset);
 }
+// A scalar load's words read from guest memory (the draw's table did not hold
+// them): the span found once, else word by word, a word past `lim` bytes (from
+// offset `o`) read as 0. One function for every load of a program, so that a
+// build may keep it out of line: its search, inlined at each load, is what made
+// the first draw of CoD's and MK1's programs take seconds.
+GCN_FN void gcn_scalar_words(GCNMemory M, ulong a, ulong o, ulong lim, uint n, GCN_THREAD uint& hint, GCN_THREAD uint* w) {
+    ulong at = 0ul;
+    if (o + 4ul * n <= lim && gcn_locate_hint(M, a, 4ul * n, at, hint)) {
+        for (uint k = 0u; k < n; ++k) w[k] = gcn_packed32(M, at + 4ul * k);
+        return;
+    }
+    for (uint k = 0u; k < n; ++k) w[k] = (o + 4ul * k + 4ul <= lim) ? gcn_ld32(M, a + 4ul * k) : 0u;
+}
+GCN_FN uint gcn_scalar_word(GCNMemory M, ulong a, ulong o, ulong lim, GCN_THREAD uint& hint) {
+    uint w[1]; gcn_scalar_words(M, a, o, lim, 1u, hint, w); return w[0];
+}
 GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) {
     float4 filtered;
     if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
