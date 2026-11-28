@@ -307,6 +307,7 @@ struct MaxPS4HomeView: View {
                 secondaryAction(icon: "bolt.fill", title: "JIT et StikDebug", subtitle: "Activation et état de préparation") {
                     showingJIT = true
                 }
+                MaxPS4GameSettingsSection()
                 entitlementStatus
                 VStack(alignment: .leading, spacing: 14) {
                     Label("Stockage", systemImage: "internaldrive").font(.headline)
