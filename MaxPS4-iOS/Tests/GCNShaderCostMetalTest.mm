@@ -213,6 +213,14 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         auto noCheck = [&](const std::string& source) {
             return "GCN_FN bool gcn_site_always(GCNMemory M, uint at, ulong a) { return true; }\n" + replaced(source, "gcn_site_hit(M, ", "gcn_site_always(M, ");
         };
+        // The check split in two: only the pointer test, or only the address test.
+        auto pointerCheck = [&](const std::string& source) {
+            return "GCN_FN bool gcn_site_pointer(GCNMemory M, uint at, ulong a) { return M.u != nullptr; }\n" + replaced(source, "gcn_site_hit(M, ", "gcn_site_pointer(M, ");
+        };
+        auto addressCheck = [&](const std::string& source) {
+            return "GCN_FN bool gcn_site_address(GCNMemory M, uint at, ulong a) { return (ulong(M.u[at]) | ulong(M.u[at + 1u]) << 32) == a; }\n" +
+                   replaced(source, "gcn_site_hit(M, ", "gcn_site_address(M, ");
+        };
         struct Variant { const char* name; std::string source; const char* fragment; bool draws; std::string prelude = {}; int native = -1; unsigned state = 0; const std::vector<std::uint32_t>* sites = nullptr; bool size = false; };
         std::vector<Variant> variants = {
             {"empty pass (clear only)", "", "", false},
@@ -271,6 +279,8 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"PS 1800: table, no check", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no search, no software", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: table, no check, no software", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
+            {"PS 1800: table, pointer check, no software", vs.source + pointerCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
+            {"PS 1800: table, address check, no software", vs.source + addressCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: loop, no check, no software", vs.source + noCheck(loop1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 2000: table, no check", vs.source + noCheck(game2000.source) + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 2000: table, no check, no software", vs.source + noCheck(game2000.source) + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000},
@@ -436,8 +446,11 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         std::vector<std::vector<double>> samples(variants.size());
         constexpr unsigned runs = 34, warmup = 4;
         // A game variant alone in its process first draws 8x8, then 128x128
-        // pixels (runs -2 and -1, scissored): a hang times out on 64 pixels
-        // too, a program only too slow for the watchdog does not.
+        // pixels (runs -2 and -1, scissored). Measured on the CI's GPU: the first
+        // draw of a pipeline takes 0.6 to 6 s even on 64 pixels, the next one
+        // about 1 ms at 128x128. A one-time cost (the program's final compile,
+        // paid at first use there), and the "timeouts" are that cost passing the
+        // watchdog: the 8x8 probe measures it, variant against variant.
         const int probes = argc > 1 ? 2 : 0;
         for (int run = -probes; run < int(runs); ++run) for (std::size_t turn = 0; turn < variants.size(); ++turn) {
             const std::size_t k = (turn + std::size_t(run + probes)) % variants.size(); // rotate the order between runs
