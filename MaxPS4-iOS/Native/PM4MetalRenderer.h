@@ -74,6 +74,7 @@ public:
     unsigned pipelinesReplaced = 0; // Size builds replaced by their default build.
     unsigned scalarLoadsDirect = 0, scalarLoadsAll = 0; // Pixel programs translated so far.
     bool nativeSamplesOnly = false; // Tests only: no software filtering, see the pipeline source.
+    GCNOutline outline;             // runtime functions kept out of line (gcnOutlineMetal)
     // Pixel programs with this many samples or more sample native textures only (see pipeline()).
     // 2: each inlined software sampler (every format, tiling, BC block) made
     // the Metal compile slow, and CoD's libraries queued by the hundred (547

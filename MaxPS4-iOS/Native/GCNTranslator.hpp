@@ -1625,6 +1625,22 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     }
     return s;
 }
+// Runtime functions kept out of line (__attribute__((noinline))): one copy
+// called from every site instead of one inlined copy per site. Inlined, the
+// scalar loads' guest-memory search, the software sampler and the native
+// sampler's eight-way texture choice made the first draw of MK1's and CoD's
+// big pixel programs cost seconds on the CI's GPU (compile at first use).
+struct GCNOutline { bool loads = false, software = false, native = false; };
+inline std::string gcnOutlineMetal(std::string source, GCNOutline outline) {
+    auto mark = [&](bool on, const std::string& head) {
+        const auto at = source.find("GCN_FN " + head);
+        if (on && at != std::string::npos) source.replace(at, 7, "__attribute__((noinline)) ");
+    };
+    mark(outline.loads, "void gcn_scalar_words(");
+    mark(outline.software, "float4 gcn_sample_software(");
+    mark(outline.native, "bool gcn_native_sample(");
+    return source;
+}
 // Metal compiles every function of a library's source: the prelude (47 KB:
 // the software sampler, tiling, every format) went into each pipeline, a
 // depth-only vertex program of 2 KB included. Keeps the functions (GCN_FN or

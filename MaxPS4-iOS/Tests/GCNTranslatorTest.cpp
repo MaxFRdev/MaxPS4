@@ -177,6 +177,14 @@ int main(int argc, char** argv) {
             "kernel void gcn_compute(uint i [[thread_position_in_grid]]) { (void)gcn_used(i); }\n");
         assert(outlined.find("gcn_used(uint a)") != std::string::npos && outlined.find("gcn_unused") == std::string::npos);
     }
+    { // gcnOutlineMetal marks the three runtime functions; the native one exists only with native textures.
+        GCNOutline all; all.loads = all.software = all.native = true;
+        const std::string marked = gcnOutlineMetal(gcnMetalPrelude(true), all);
+        assert(marked.find("__attribute__((noinline)) void gcn_scalar_words(") != std::string::npos);
+        assert(marked.find("__attribute__((noinline)) float4 gcn_sample_software(") != std::string::npos);
+        assert(marked.find("__attribute__((noinline)) bool gcn_native_sample(") != std::string::npos);
+        assert(gcnOutlineMetal(prelude, GCNOutline{}) == prelude);
+    }
     assert(gcnPruneMetal("GCN_FN uint f(uint a) { return a; ") == "GCN_FN uint f(uint a) { return a; ");
     {
         const std::string vsOnly = prelude + straight.source + gcnMetalComputeEntry("vs_straight");
