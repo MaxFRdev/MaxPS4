@@ -19,6 +19,7 @@
 #include "GCNInterpreter.hpp"
 #include <array>
 #include <cctype>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
@@ -623,6 +624,35 @@ private:
         std::string load = "uint a = " + operand(0) + "; uint b = " + (sources >= 2 ? operand(1) : std::string("0u")) +
                            "; uint c = " + (sources >= 3 ? operand(2) : std::string("0u")) +
                            "; float fa = gf(a); float fb = gf(b); float fc = gf(c); (void)a; (void)b; (void)c; (void)fa; (void)fb; (void)fc; ";
+        // Once the instruction is written, `load` keeps only the operands its
+        // expression reads (MSL text: 150 bytes of declarations per instruction
+        // were half of a pixel program's source, all parsed by Metal).
+        struct Compact {
+            std::string& body; std::size_t from; const std::string& load; const std::string operands[3];
+            ~Compact() {
+                const std::size_t at = body.find(load, from);
+                if (at == std::string::npos) return;
+                const std::size_t rest = at + load.size();
+                auto used = [&](const char* id) {
+                    const std::size_t n = std::strlen(id);
+                    for (std::size_t k = body.find(id, rest); k != std::string::npos; k = body.find(id, k + 1)) {
+                        const bool before = k > 0 && (std::isalnum(static_cast<unsigned char>(body[k - 1])) || body[k - 1] == '_');
+                        const bool after = k + n < body.size() && (std::isalnum(static_cast<unsigned char>(body[k + n])) || body[k + n] == '_');
+                        if (!before && !after) return true;
+                    }
+                    return false;
+                };
+                std::string kept;
+                static const char* const names[3][2] = {{"a", "fa"}, {"b", "fb"}, {"c", "fc"}};
+                for (unsigned k = 0; k < 3; ++k) {
+                    const bool asFloat = used(names[k][1]);
+                    if (!asFloat && !used(names[k][0])) continue;
+                    kept += std::string("uint ") + names[k][0] + " = " + operands[k] + "; ";
+                    if (asFloat) kept += std::string("float ") + names[k][1] + " = gf(" + names[k][0] + "); ";
+                }
+                body.replace(at, load.size(), kept);
+            }
+        } compact{body_, body_.size(), load, {operand(0), sources >= 2 ? operand(1) : std::string("0u"), sources >= 3 ? operand(2) : std::string("0u")}};
         const std::string E = ex();
         sregs_.insert(126);
         if (op < 256) { // compares
