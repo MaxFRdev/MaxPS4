@@ -71,6 +71,14 @@ int main() {
             if (at != std::string::npos) source.replace(at, from.size(), to);
             return source;
         };
+        // Trial: the native texture and sampler chosen first, one filter per sample.
+        auto oneFilter = [](std::string source) {
+            const std::string from = "    switch (k) {\n    case 0: return gcn_native_filter(M.native->image, M.native->samp, usable, t, s, unorm, u, v, value);\n    case 1: return gcn_native_filter(M.native->image1, M.native->samp1, usable, t, s, unorm, u, v, value);\n    case 2: return gcn_native_filter(M.native->image2, M.native->samp2, usable, t, s, unorm, u, v, value);\n    case 3: return gcn_native_filter(M.native->image3, M.native->samp3, usable, t, s, unorm, u, v, value);\n    case 4: return gcn_native_filter(M.native->image4, M.native->samp4, usable, t, s, unorm, u, v, value);\n    case 5: return gcn_native_filter(M.native->image5, M.native->samp5, usable, t, s, unorm, u, v, value);\n    case 6: return gcn_native_filter(M.native->image6, M.native->samp6, usable, t, s, unorm, u, v, value);\n    default: return gcn_native_filter(M.native->image7, M.native->samp7, usable, t, s, unorm, u, v, value);\n    }";
+            const std::string to = "    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :\n                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;\n    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :\n                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;\n    return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);";
+            const auto at = source.find(from);
+            if (at != std::string::npos) source.replace(at, from.size(), to);
+            return source;
+        };
         auto nativeOnly = [](std::string source) { // as the renderer's nativeSamplesOnly
             const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
             const auto at = source.find(sample);
@@ -96,6 +104,8 @@ int main() {
             {"PS 1800 native only, size, pruned", gcnPruneMetal(nativeOnly(program(vs, ps1800, true))), true, true},
             {"PS 1800 native only, outlined, pruned", gcnPruneMetal(noinlineNative(nativeOnly(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 native, all outlined, pruned", gcnPruneMetal(noinlineNative(noinlineSampler(program(vs, ps1800, true)))), true, true, true},
+            {"PS 1800 native, one filter, pruned", gcnPruneMetal(oneFilter(program(vs, ps1800, true))), true, true, true},
+            {"PS 1800 native only, one filter, pruned", gcnPruneMetal(oneFilter(nativeOnly(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 sampler noinline, size", gcnPruneMetal(noinlineSampler(program(vs, ps1800))), true, true, true},
         };
         MTLCompileOptions* defaults = [MTLCompileOptions new];

@@ -191,6 +191,14 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         auto outlineNative = [&](const std::string& prelude) {
             return replaced(prelude, "GCN_FN bool gcn_native_sample(", "__attribute__((noinline)) bool gcn_native_sample(");
         };
+        // Trial: the native texture and sampler chosen first, one filter per sample.
+        auto oneFilter = [&](std::string source) {
+            const std::string from = "    switch (k) {\n    case 0: return gcn_native_filter(M.native->image, M.native->samp, usable, t, s, unorm, u, v, value);\n    case 1: return gcn_native_filter(M.native->image1, M.native->samp1, usable, t, s, unorm, u, v, value);\n    case 2: return gcn_native_filter(M.native->image2, M.native->samp2, usable, t, s, unorm, u, v, value);\n    case 3: return gcn_native_filter(M.native->image3, M.native->samp3, usable, t, s, unorm, u, v, value);\n    case 4: return gcn_native_filter(M.native->image4, M.native->samp4, usable, t, s, unorm, u, v, value);\n    case 5: return gcn_native_filter(M.native->image5, M.native->samp5, usable, t, s, unorm, u, v, value);\n    case 6: return gcn_native_filter(M.native->image6, M.native->samp6, usable, t, s, unorm, u, v, value);\n    default: return gcn_native_filter(M.native->image7, M.native->samp7, usable, t, s, unorm, u, v, value);\n    }";
+            const std::string to = "    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :\n                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;\n    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :\n                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;\n    return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);";
+            const auto at = source.find(from);
+            if (at != std::string::npos) source.replace(at, from.size(), to); else std::puts("variant pattern not found: one filter");
+            return source;
+        };
         // No image read at all: what is left is the program's arithmetic and scalar loads.
         const std::string noImages = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
                                               "if (true) return float4(u, v, 0.5f, 1.0f);");
@@ -279,6 +287,9 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"PS 1800: direct, no software path, native outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlineNative(noFallback), 2, 4, &sites1800},
             {"PS 1800: direct loads, all outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlineNative(outlined), 2, 4, &sites1800},
             {"PS 2000: direct, no software path, native outlined", vs.source + direct2000.source + entry2000, "gcn_fragment", true, outlineNative(noFallback), 2, 6, &sites2000},
+            {"PS 1800: direct loads, one filter", vs.source + direct1800.source + entry1800, "gcn_fragment", true, oneFilter(nativePrelude), 2, 4, &sites1800},
+            {"PS 1800: direct, no software path, one filter", vs.source + direct1800.source + entry1800, "gcn_fragment", true, oneFilter(noFallback), 2, 4, &sites1800},
+            {"PS 2000: direct, no software path, one filter", vs.source + direct2000.source + entry2000, "gcn_fragment", true, oneFilter(noFallback), 2, 6, &sites2000},
             {"PS 1800: direct loads, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 1800: direct, no software path, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800, true},
             {"PS 2000: direct loads, size", vs.source + direct2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000, true},
