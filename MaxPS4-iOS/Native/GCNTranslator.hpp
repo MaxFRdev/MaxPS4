@@ -1663,6 +1663,7 @@ inline std::string gcnPruneMetal(const std::string& in) {
         return i == 0 || s[i - 1] == '\n';
     };
     struct Def { std::string name; std::size_t begin, body, end; };
+    const std::string outline = "__attribute__((noinline)) ";
     std::vector<Def> defs;
     int depth = 0;
     for (std::size_t i = 0; i < n;) {
@@ -1670,13 +1671,16 @@ inline std::string gcnPruneMetal(const std::string& in) {
         if (c == '#' && lineStart(i)) { i = directiveEnd(i); continue; }
         if (c == '{') ++depth;
         else if (c == '}') { if (--depth < 0) return in; }
-        else if (depth == 0 && (s.compare(i, 7, "GCN_FN ") == 0 || s.compare(i, 7, "inline ") == 0) && (i == 0 || !word(s[i - 1]))) {
-            const std::size_t open = s.find('(', i);
+        else if (depth == 0 && (s.compare(i, 7, "GCN_FN ") == 0 || s.compare(i, 7, "inline ") == 0 || s.compare(i, outline.size(), outline) == 0) &&
+                 (i == 0 || !word(s[i - 1]))) {
+            // An out-of-line definition: its name follows the attribute's parentheses.
+            const std::size_t from = s.compare(i, outline.size(), outline) == 0 ? i + outline.size() : i;
+            const std::size_t open = s.find('(', from);
             if (open == std::string::npos) return in;
             std::size_t last = open;
-            while (last > i && !word(s[last - 1])) --last;
+            while (last > from && !word(s[last - 1])) --last;
             std::size_t first = last;
-            while (first > i && word(s[first - 1])) --first;
+            while (first > from && word(s[first - 1])) --first;
             if (first == last) return in;
             std::size_t j = open;
             int inner = 0;

@@ -171,6 +171,12 @@ int main(int argc, char** argv) {
     assert(pruned.find("gcn_over(uint a)") != std::string::npos && pruned.find("gcn_over(float a)") != std::string::npos);
     assert(pruned.find("gcn_dead") == std::string::npos && pruned.find("gcn_declared") == std::string::npos);
     assert(pruned.find("#define GCN_FN inline") != std::string::npos && pruned.find("kernel void gcn_compute(") != std::string::npos);
+    { // Out-of-line definitions: named after the attribute, pruned like the others.
+        const std::string outlined = gcnPruneMetal(
+            "__attribute__((noinline)) uint gcn_used(uint a) { return a; }\n__attribute__((noinline)) uint gcn_unused(uint a) { return a; }\n"
+            "kernel void gcn_compute(uint i [[thread_position_in_grid]]) { (void)gcn_used(i); }\n");
+        assert(outlined.find("gcn_used(uint a)") != std::string::npos && outlined.find("gcn_unused") == std::string::npos);
+    }
     assert(gcnPruneMetal("GCN_FN uint f(uint a) { return a; ") == "GCN_FN uint f(uint a) { return a; ");
     {
         const std::string vsOnly = prelude + straight.source + gcnMetalComputeEntry("vs_straight");
