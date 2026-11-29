@@ -267,19 +267,26 @@ struct MaxPS4GameView: View {
 #if MAXPS4_FEX_APP
                         releaseInputs()
 #endif
-                        showingMenu = true
+                        withAnimation(.spring(duration: 0.3)) { showingMenu = true }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.headline).frame(width: 44, height: 44)
-                            .background(.black.opacity(0.35), in: Circle())
-                            .overlay(Circle().stroke(.cyan.opacity(0.4)))
+                            .maxGlass(Circle(), tint: nil, interactive: true, fallbackStyle: Color.black.opacity(0.35))
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Menu du jeu")
                     .accessibilityIdentifier("maxps4.game.menu")
                     Spacer()
                 }
                 Spacer()
             }.padding(12)
+            // The pause menu: a Liquid Glass bubble over the paused game.
+            if showingMenu {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { withAnimation(.spring(duration: 0.3)) { showingMenu = false } }
+                    .transition(.opacity)
+                pauseBubble.transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
@@ -290,59 +297,6 @@ struct MaxPS4GameView: View {
         .persistentSystemOverlays(.hidden)
         // Controls sit near the edges: touches there reach them first, not the system.
         .defersSystemGestures(on: .all)
-        // The pause menu: resume or quit, who plays in a two-player mode, and
-        // the session report in developer mode. Options are in Réglages › Jeux.
-        .sheet(isPresented: $showingMenu) {
-            ZStack {
-                MaxPS4Background()
-                ScrollView {
-                    VStack(spacing: 14) {
-                        Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
-                        Button { showingMenu = false } label: {
-                            Label("Reprendre", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-                        }.maxGlassButton(prominent: true).tint(.cyan)
-                        Button(role: .destructive) { dismiss() } label: {
-                            Label("Quitter le jeu", systemImage: "xmark").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
-                        }.maxGlassButton()
-#if MAXPS4_FEX_APP
-                        if padMode != .solo {
-                            Text(padMode == .twoControllers
-                                 ? "J1 : " + (playerNames[0] ?? "tactile") + " · J2 : " + (playerNames[1] ?? "aucune manette")
-                                 : "J1 : " + (playerNames[0] ?? "aucune manette Bluetooth") + " · J2 : tactile")
-                                .font(.footnote)
-                                .foregroundStyle((padMode == .twoControllers ? playerNames[1] : playerNames[0]) == nil ? .orange : .secondary)
-                        }
-                        // A snapshot of the report, refreshed on demand: the live
-                        // report changes every second while the game runs.
-                        if developer {
-                        DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
-                            VStack(alignment: .leading, spacing: 12) {
-                                // One lazily laid-out view per line: a single Text of
-                                // the whole report stalled the menu while it was laid out.
-                                LazyVStack(alignment: .leading, spacing: 2) {
-                                    ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
-                                        Text(verbatim: String($0.element)).font(.footnote.monospaced())
-                                    }
-                                }
-                                HStack {
-                                    Button("Actualiser") { details = session.sharedReport }
-                                    Spacer()
-                                    ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
-                                }
-                            }.padding(.top, 8)
-                        }
-                        .tint(.cyan)
-                        .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
-                        }
-#endif
-                    }.padding(24).frame(maxWidth: 480)
-                    .frame(maxWidth: .infinity)
-                }
-            }
-            .preferredColorScheme(.dark)
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
-        }
 #if MAXPS4_FEX_APP
         .onReceive(poll) { _ in
             guard session.running, scenePhase == .active, !showingMenu else { return }
@@ -382,6 +336,56 @@ struct MaxPS4GameView: View {
         // A running game keeps the screen awake: auto-lock would stop it.
         .onChange(of: session.running, initial: true) { _, running in UIApplication.shared.isIdleTimerDisabled = running }
 #endif
+    }
+    // The pause menu, a Liquid Glass bubble: resume or quit, who plays in a
+    // two-player mode, and the session report in developer mode. Options are
+    // in Réglages › Jeux.
+    private var pauseBubble: some View {
+        VStack(spacing: 14) {
+            Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
+            Button { withAnimation(.spring(duration: 0.3)) { showingMenu = false } } label: {
+                Label("Reprendre", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+            }.maxGlassButton(prominent: true).tint(.cyan)
+            Button(role: .destructive) { dismiss() } label: {
+                Label("Quitter le jeu", systemImage: "xmark").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+            }.maxGlassButton()
+#if MAXPS4_FEX_APP
+            if padMode != .solo {
+                Text(padMode == .twoControllers
+                     ? "J1 : " + (playerNames[0] ?? "tactile") + " · J2 : " + (playerNames[1] ?? "aucune manette")
+                     : "J1 : " + (playerNames[0] ?? "aucune manette Bluetooth") + " · J2 : tactile")
+                    .font(.footnote)
+                    .foregroundStyle((padMode == .twoControllers ? playerNames[1] : playerNames[0]) == nil ? .orange : .secondary)
+            }
+            // A snapshot of the report, refreshed on demand: the live
+            // report changes every second while the game runs.
+            if developer {
+            DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // One lazily laid-out view per line: a single Text of
+                    // the whole report stalled the menu while it was laid out.
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
+                                Text(verbatim: String($0.element)).font(.footnote.monospaced())
+                            }
+                        }
+                    }.frame(maxHeight: 200)
+                    HStack {
+                        Button("Actualiser") { details = session.sharedReport }
+                        Spacer()
+                        ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
+                    }
+                }.padding(.top, 8)
+            }
+            .tint(.cyan)
+            .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
+            }
+#endif
+        }
+        .padding(24).frame(maxWidth: 420)
+        .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
+        .padding(24)
     }
 #if MAXPS4_FEX_APP
     // Start, end-of-session outcome and per-game settings, shown while no game runs.
