@@ -1104,8 +1104,10 @@ private:
             // S# comparison, then compares the reference with it by the S#
             // DEPTH_COMPARE_FUNC: 1.0 where it passes, 0.0 where not.
             res += "GCNRes4 sm = {{" + s(samp) + (compare ? " & ~0x7000u" : "") + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
+            // Not an array: the third address register, a 3D image's depth (read only for TYPE 10).
+            const std::string third = !array && vaddr + first + 2 < 256 ? ", gf(" + v(vaddr + first + 2) + ")" : std::string();
             call = "gcn_sample(M, t, sm, " + std::string(((w >> 12) & 1) ? "true" : "false") + ", gf(" + v(vaddr + first) + "), gf(" +
-                   v(vaddr + first + 1) + "))";
+                   v(vaddr + first + 1) + ")" + third + ")";
             if (compare)
                 call = "gcn_depth_compare(" + call + ", gf(" + v(vaddr + reference) + "), (" + s(samp) + " >> 12) & 7u)";
         } else if (op == 0 || op == 1 || op == 2) {

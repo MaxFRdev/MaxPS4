@@ -79,7 +79,7 @@ int main(int argc, char** argv) {
     arena.code(coverageProgram,{0xf0880f00,0x00400802,0xf800180f,0x0b0a0908,0xbf810000});
     const auto derivatives=translateGCN(arena.memory,coverageProgram,ps);
     if (!derivatives) std::printf("%s\n", derivatives.error.c_str());
-    assert(derivatives && derivatives.source.find("gcn_sample(M, t, sm, false, gf(v6), gf(v7))")!=std::string::npos);
+    assert(derivatives && derivatives.source.find("gcn_sample(M, t, sm, false, gf(v6), gf(v7), gf(v8))")!=std::string::npos);
     // v_writelane_b32 v1, s0, 1: in a pixel program, the quad lane the selector names.
     arena.code(coverageProgram,{0xd2040001,0x00010200,0xf800180f,0x01010101,0xbf810000});
     const auto written=translateGCN(arena.memory,coverageProgram,ps);

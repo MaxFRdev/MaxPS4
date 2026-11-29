@@ -299,6 +299,7 @@ GCN_FN ulong gcn_surface_bytes(uint tiling, uint pitch, uint height, uint bytes)
 // slice coordinate (DA set), between BASE_ARRAY and LAST_ARRAY: the T# moved
 // to that slice, each slice one level 0 surface rounded to 256 bytes. Slice
 // 0 keeps the T# itself, so a Metal texture bound for it still matches.
+GCN_FN GCNRes8 gcn_slice_at(GCNRes8 t, uint index);
 GCN_FN GCNRes8 gcn_slice(GCNRes8 t, float coordinate) {
     uint type = t.d[3] >> 28;
     if (type != 11u && type != 13u) return t;
@@ -306,6 +307,11 @@ GCN_FN GCNRes8 gcn_slice(GCNRes8 t, float coordinate) {
     if (last < first) last = first;
     float rounded = gcn_rint(coordinate);
     uint index = rounded <= float(first) ? first : rounded >= float(last) ? last : uint(rounded);
+    return gcn_slice_at(t, index);
+}
+// The T# moved to slice `index` (of an array, cube or 3D image): each slice
+// one level 0 surface rounded to 256 bytes.
+GCN_FN GCNRes8 gcn_slice_at(GCNRes8 t, uint index) {
     if (index == 0u) return t;
     uint dfmt = (t.d[1] >> 20) & 0x3fu; uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     uint height = ((t.d[2] >> 14) & 0x3fffu) + 1u; uint tiling = (t.d[3] >> 20) & 0x1fu;
@@ -520,6 +526,29 @@ GCN_FN uint gcn_image_atomic(GCNMemory M, GCNRes8 t, uint x, uint y, uint kind, 
     ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
     uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     return gcn_atomic32(M, base + (ulong(y) * pitch + x) * 4ul, kind, src, cmp);
+}
+// gcn_sample with the third coordinate: a 3D image (T# TYPE 10, colour
+// grading tables) samples its two nearest depth slices in 2D and blends them
+// (by the S#'s xy filter), clamped to its depth. Other types sample in 2D as
+// before; one gcn_sample in a loop, for the compile cost (gcn_sample_at).
+GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w) {
+    uint depth = (t.d[3] >> 28) == 10u ? (t.d[4] & 0x1fffu) + 1u : 1u;
+    bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+    bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
+    float z = depth == 1u ? 0.0f : (un ? w : w * float(depth)) - (linear ? 0.5f : 0.0f);
+    float k = gcn_floor(z);
+    float blend = depth > 1u && linear ? z - k : 0.0f;
+    int first = int(k);
+    float4 r = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    uint taps = blend > 0.0f ? 2u : 1u;
+    for (uint n = 0u; n < taps; ++n) {
+        int slice = first + int(n);
+        uint at = slice <= 0 ? 0u : uint(slice) >= depth ? depth - 1u : uint(slice);
+        float weight = taps == 1u ? 1.0f : n == 0u ? 1.0f - blend : blend;
+        float4 c = gcn_sample(M, gcn_slice_at(t, at), s, unorm, u, v);
+        for (uint q = 0u; q < 4u; ++q) r[q] += weight * c[q];
+    }
+    return r;
 }
 // image_store to a 2D image: components in channel order, those outside
 // `dmask` stored as 0. Every tile mode is stored linearly (rows of `pitch`

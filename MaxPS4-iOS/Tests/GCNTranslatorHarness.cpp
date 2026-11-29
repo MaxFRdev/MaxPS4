@@ -248,5 +248,22 @@ int main() {
             if (got != bitsExpected[n]) { std::printf("FAIL cs_bits result %u: 0x%x, not 0x%x\n", n, got, bitsExpected[n]); return 1; }
         }
     }
-    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions)");
+    // A 3D image (TYPE 10) of two 4x4 slices, red then blue: the depth
+    // coordinate blends them when filtered, picks one at a slice's centre; a 2D
+    // T# of the same memory ignores it.
+    {
+        Arena volume;
+        const rt::GCNMemory T = window(volume);
+        constexpr std::uint64_t base = Arena::start + 0x2000;
+        for (unsigned n = 0; n < 16; ++n) { volume.put(base + 4 * n, 0xff0000ffu); volume.put(base + 256 + 4 * n, 0xffff0000u); }
+        rt::GCNRes8 t{{std::uint32_t(base >> 8), 10u << 20, 3u | 3u << 14, 0xa0800facu, 1u | 3u << 13, 0, 0, 0}};
+        const rt::GCNRes4 s{{2u | 2u << 3, 0, 0x500000u, 0}};
+        const rt::float4 middle = rt::gcn_sample(T, t, s, false, 0.5f, 0.5f, 0.5f), front = rt::gcn_sample(T, t, s, false, 0.5f, 0.5f, 0.25f);
+        assert(std::fabs(middle[0] - 0.5f) < 1e-6f && middle[1] == 0.0f && std::fabs(middle[2] - 0.5f) < 1e-6f && middle[3] == 1.0f);
+        assert(front[0] == 1.0f && front[2] == 0.0f);
+        t.d[3] = 0x90800facu; // the same memory as a 2D image
+        const rt::float4 flat = rt::gcn_sample(T, t, s, false, 0.5f, 0.5f, 0.75f);
+        assert(flat[0] == 1.0f && flat[2] == 0.0f);
+    }
+    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions, 3D images)");
 }

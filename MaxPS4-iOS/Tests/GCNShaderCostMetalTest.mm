@@ -137,7 +137,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
     return image.sample(linear, in.position.xy / float2(1920.0f, 1080.0f), level(0.0f));
 }
 )MSL";
-        const std::string noSample = replaced(ps.source, "gcn_sample(M, t, sm, false, gf(v4), gf(v5))", "float4(gf(v4), gf(v5), 0.0f, 1.0f)");
+        const std::string noSample = replaced(ps.source, "gcn_sample(M, t, sm, false, gf(v4), gf(v5), gf(v6))", "float4(gf(v4), gf(v5), 0.0f, 1.0f)");
         auto noQuad = [&](std::string s) {
             s = replaced(s, "gcn_quad_any(Q, L, ", "(");
             return replaced(s, "gcn_quad_shuffle(Q, L, ", "gcn_no_shuffle(");
