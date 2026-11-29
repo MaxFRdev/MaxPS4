@@ -1257,8 +1257,10 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
         const unsigned nfmt = (t[1] >> 26) & 15;
         const bool snorm = dfmt == 40 ? nfmt == 1 : (nfmt == 1 && (dfmt == 38 || dfmt == 39)) || (nfmt == 9 && dfmt != 38 && dfmt != 39);
         const unsigned blockTiling = (t[3] >> 20) & 31;
-        // Linear (8), 1D micro (13) or 2D macro (10, 14) tiled blocks: gcnElementOffset reads each.
-        if ((blockTiling != 8 && blockTiling != 13 && !gcnMacroTiled(blockTiling)) || (nfmt != 0 && !snorm && !(dfmt == 40 && nfmt == 7)))
+        // 1D micro (13) or 2D macro (10, 14) tiled blocks: gcnElementOffset reads each. Linear (8)
+        // BC6H and BC7 too: the shader's own sampler reads linear BC1-5, not those.
+        const bool linear = blockTiling == 8 && (dfmt == 40 || dfmt == 41);
+        if ((!linear && blockTiling != 13 && !gcnMacroTiled(blockTiling)) || (nfmt != 0 && !snorm && !(dfmt == 40 && nfmt == 7)))
             return miss(1, nfmt);
         id<MTLTexture> decoded = bc7Texture(base, width, height, pitch, dfmt, snorm, blockTiling);
         return decoded ? decoded : miss(4, 0);
