@@ -54,5 +54,12 @@ int main() {
         assert(gcnElementOffset(14, 8, 0, 128, 4) == 256);       // next micro tile in x: pipe 1
         assert(gcnElementOffset(14, 8, 8, 128, 4) == 8u << 11);  // pipe x3^y3^x4 = 0; bank: y3 = 1 gives b3, bank 8
     }
+    // The shader runtime's copy of the macro address agrees with GCNTiling.hpp.
+    for (const unsigned bytes : {1u, 2u, 4u, 8u, 16u}) for (const unsigned tiling : {10u, 14u}) {
+        const unsigned pitch = 3 * gcnMacroTile(bytes).pitch, height = 2 * gcnMacroTile(bytes).height;
+        assert(gcnrt::gcn_surface_bytes(tiling, pitch, height, bytes) == gcnSurfaceBytes(tiling, pitch, height, bytes));
+        for (unsigned y = 0; y < height; y += 3) for (unsigned x = 0; x < pitch; x += 5)
+            assert(gcnrt::gcn_element_offset(tiling, x, y, pitch, bytes) == gcnElementOffset(tiling, x, y, pitch, bytes));
+    }
     std::puts("PASS GCN 1D micro tiling: AddrLib element orders, tile rows, padding, shader and CPU agree");
 }

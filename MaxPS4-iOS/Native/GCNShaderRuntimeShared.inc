@@ -224,7 +224,56 @@ GCN_FN float4 gcn_texture_swizzle(GCNRes8 t, float4 value) {
 }
 // 1D micro tiling, as GCNTiling.hpp: tiling 5, 9 and 13, 8x8-element tiles.
 GCN_FN bool gcn_micro_tiled(uint tiling) { return tiling == 5u || tiling == 9u || tiling == 13u; }
+// 2D thin macro tiling (10, 14) of 1, 2, 4, 8 or 16-byte elements: GCNTiling.hpp's
+// gcnMacroOffset (AddrLib, as shadPS4's tiling.comp computes it for PS4).
+GCN_FN bool gcn_macro_tiled(uint tiling, uint bytes) {
+    return (tiling == 10u || tiling == 14u) && (bytes == 1u || bytes == 2u || bytes == 4u || bytes == 8u || bytes == 16u);
+}
+GCN_FN bool gcn_tiling_readable(uint tiling, uint bytes) { return tiling == 8u || gcn_micro_tiled(tiling) || gcn_macro_tiled(tiling, bytes); }
+GCN_FN uint gcn_macro_mode(uint bytes) { return bytes == 1u ? 0u : bytes == 2u ? 1u : bytes == 4u ? 2u : bytes == 8u ? 3u : 4u; }
+GCN_FN uint gcn_macro_banks(uint bytes) { return gcn_macro_mode(bytes) == 4u ? 8u : 16u; }
+GCN_FN uint gcn_macro_bank_height(uint bytes) { uint m = gcn_macro_mode(bytes); return m == 0u ? 4u : m == 1u ? 2u : 1u; }
+GCN_FN uint gcn_macro_pitch(uint bytes) { uint m = gcn_macro_mode(bytes); return 64u * (m == 0u ? 4u : m == 4u ? 1u : 2u); }
+GCN_FN uint gcn_macro_height(uint bytes) {
+    uint m = gcn_macro_mode(bytes); return 8u * gcn_macro_bank_height(bytes) * gcn_macro_banks(bytes) / (m == 0u ? 4u : m == 4u ? 1u : 2u);
+}
+// A macro tile's bytes in one pipe and bank.
+GCN_FN ulong gcn_macro_share(uint bytes) {
+    return 64ul * bytes * (gcn_macro_pitch(bytes) / 8u) * (gcn_macro_height(bytes) / 8u) / (8u * gcn_macro_banks(bytes));
+}
+GCN_FN uint gcn_micro_index(uint tiling, uint x, uint y, uint bytes) {
+    uint x0 = x & 1u; uint x1 = (x >> 1) & 1u; uint x2 = (x >> 2) & 1u;
+    uint y0 = y & 1u; uint y1 = (y >> 1) & 1u; uint y2 = (y >> 2) & 1u;
+    uint index = x0 | (y0 << 1) | (x1 << 2) | (y1 << 3) | (x2 << 4) | (y2 << 5);
+    if (tiling == 9u || tiling == 10u) {
+        if (bytes == 1u) index = x0 | (x1 << 1) | (x2 << 2) | (y1 << 3) | (y0 << 4) | (y2 << 5);
+        else if (bytes == 2u) index = x0 | (x1 << 1) | (x2 << 2) | (y0 << 3) | (y1 << 4) | (y2 << 5);
+        else if (bytes == 4u) index = x0 | (x1 << 1) | (y0 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+        else if (bytes == 8u) index = x0 | (y0 << 1) | (x1 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+        else index = y0 | (x0 << 1) | (x1 << 2) | (x2 << 3) | (y1 << 4) | (y2 << 5);
+    }
+    return index;
+}
+GCN_FN ulong gcn_macro_offset(uint tiling, uint x, uint y, uint pitch, uint bytes) {
+    uint mp = gcn_macro_pitch(bytes); uint mh = gcn_macro_height(bytes); uint banks = gcn_macro_banks(bytes); uint bh = gcn_macro_bank_height(bytes);
+    ulong element = ulong(gcn_micro_index(tiling, x, y, bytes)) * bytes;
+    ulong perRow = (pitch + mp - 1u) / mp;
+    ulong total = (ulong(y / mh) * perRow + x / mp) * gcn_macro_share(bytes) + element + ulong((y / 8u) % bh) * 64ul * bytes;
+    uint tx = x / 8u; uint ty = y / 8u;
+    uint pipe = ((tx ^ ty ^ (tx >> 1)) & 1u) | ((((tx >> 1) ^ (ty >> 1)) & 1u) << 1) | ((((tx >> 2) ^ (ty >> 2)) & 1u) << 2);
+    uint bx = x / 64u; uint by = y / 8u / bh;
+    uint bank = 0u; uint bankBits = 4u;
+    if (banks == 16u) {
+        bank = (((bx) ^ (by >> 3)) & 1u) | ((((bx >> 1) ^ (by >> 2) ^ (by >> 3)) & 1u) << 1) | ((((bx >> 2) ^ (by >> 1)) & 1u) << 2) |
+               ((((bx >> 3) ^ by) & 1u) << 3);
+    } else {
+        bank = (((bx) ^ (by >> 2)) & 1u) | ((((bx >> 1) ^ (by >> 1) ^ (by >> 2)) & 1u) << 1) | ((((bx >> 2) ^ by) & 1u) << 2);
+        bankBits = 3u;
+    }
+    return (total & 255ul) | (ulong(pipe) << 8) | (ulong(bank) << 11) | ((total >> 8) << (11u + bankBits));
+}
 GCN_FN ulong gcn_element_offset(uint tiling, uint x, uint y, uint pitch, uint bytes) {
+    if (gcn_macro_tiled(tiling, bytes)) return gcn_macro_offset(tiling, x, y, pitch, bytes);
     if (!gcn_micro_tiled(tiling)) return (ulong(y) * pitch + x) * bytes;
     uint x0 = x & 1u; uint x1 = (x >> 1) & 1u; uint x2 = (x >> 2) & 1u;
     uint y0 = y & 1u; uint y1 = (y >> 1) & 1u; uint y2 = (y >> 2) & 1u;
@@ -240,6 +289,9 @@ GCN_FN ulong gcn_element_offset(uint tiling, uint x, uint y, uint pitch, uint by
     return (tile * 64ul + index) * bytes;
 }
 GCN_FN ulong gcn_surface_bytes(uint tiling, uint pitch, uint height, uint bytes) {
+    if (gcn_macro_tiled(tiling, bytes))
+        return ulong((pitch + gcn_macro_pitch(bytes) - 1u) / gcn_macro_pitch(bytes)) * ((height + gcn_macro_height(bytes) - 1u) / gcn_macro_height(bytes)) *
+               gcn_macro_share(bytes) * 8ul * gcn_macro_banks(bytes);
     if (!gcn_micro_tiled(tiling)) return ulong(pitch) * height * bytes;
     return ulong((pitch + 7u) >> 3) * ((height + 7u) >> 3) * 64ul * bytes;
 }
@@ -279,7 +331,7 @@ GCN_FN float4 gcn_texel_at(GCNMemory M, GCNRes8 t, int x, int y, bool resolved, 
     ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
     uint dfmt = (t.d[1] >> 20) & 0x3fu; uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     uint tiling = (t.d[3] >> 20) & 0x1fu;
-    if (tiling != 8u && !gcn_micro_tiled(tiling)) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (tiling != 8u && !gcn_micro_tiled(tiling) && tiling != 10u && tiling != 14u) return float4(0.0f, 0.0f, 0.0f, 0.0f);
     if (dfmt >= 35u && dfmt <= 39u) {
         uint number = (t.d[1] >> 26) & 15u;
         if ((number != 0u && !(dfmt >= 38u && number == 1u) && !(dfmt <= 37u && number == 9u)) || pitch < (t.d[2] & 0x3fffu) + 1u)
@@ -416,7 +468,7 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
     ulong offset = 0ul;
     // A tiled T# reads only through a native texture (a colour target), else as 0.
     uint tiling = (t.d[3] >> 20) & 0x1fu;
-    if (tiling != 8u && !gcn_micro_tiled(tiling)) {
+    if (tiling != 8u && !gcn_micro_tiled(tiling) && tiling != 10u && tiling != 14u) {
         if (!gcn_native_texel(M, t, 0, 0, filtered)) return float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
         ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
@@ -428,7 +480,7 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
         // truncated resources retain the original checked-load path and zero reads.
         bool blocks = dfmt >= 35u && dfmt <= 39u;
         uint blockBytes = (dfmt == 35u || dfmt == 38u) ? 8u : 16u;
-        ulong footprint = gcn_micro_tiled(tiling)
+        ulong footprint = (gcn_micro_tiled(tiling) || tiling == 10u || tiling == 14u)
             ? (blocks ? gcn_surface_bytes(tiling, (pitch + 3u) / 4u, (height + 3u) / 4u, blockBytes) : gcn_surface_bytes(tiling, pitch, height, bytes))
             : blocks
             ? (ulong((height + 3u) / 4u - 1u) * ((pitch + 3u) / 4u) + (width + 3u) / 4u) * ulong(blockBytes)
