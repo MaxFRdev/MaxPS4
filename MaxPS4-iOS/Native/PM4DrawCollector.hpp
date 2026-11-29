@@ -253,28 +253,36 @@ public:
                 runDispatch(groups[0], groups[1], groups[2], true, dispatch);
                 break;
             }
-            case 0x24: case 0x25: {
+            case 0x24: case 0x25: case 0x2c: case 0x38: {
                 // DRAW_INDIRECT (vertices, instances, first vertex, first instance)
                 // and DRAW_INDEX_INDIRECT (indices, instances, first index, base
                 // vertex, first instance): the counts from memory; the base
                 // vertex and first instance go to the user SGPRs named by
                 // BASE_VTX_LOC and START_INST_LOC, as the CP writes them.
-                const bool indexed = packet.opcode == 0x25;
-                std::uint32_t args[5] = {};
-                if (n < 3 || !indirectBase_ || !memory_.read(indirectBase_ + data[0], args, indexed ? 20 : 16)) {
-                    ++stats_.ignored[packet.opcode]; break;
+                // DRAW_INDIRECT_MULTI (0x2c) and DRAW_INDEX_INDIRECT_MULTI (0x38):
+                // `count` such records, `stride` bytes apart (DW4, DW5).
+                const bool indexed = packet.opcode == 0x25 || packet.opcode == 0x38;
+                const bool multi = packet.opcode == 0x2c || packet.opcode == 0x38;
+                if (n < 3 || !indirectBase_ || (multi && n < 5)) { ++stats_.ignored[packet.opcode]; break; }
+                const std::uint32_t count = multi ? std::min(data[3], 4096u) : 1u;
+                const std::uint32_t stride = multi ? std::max(data[4], indexed ? 20u : 16u) : 0u;
+                for (std::uint32_t k = 0; k < count; ++k) {
+                    std::uint32_t args[5] = {};
+                    if (!memory_.read(indirectBase_ + data[0] + std::uint64_t(k) * stride, args, indexed ? 20 : 16)) {
+                        ++stats_.ignored[packet.opcode]; break;
+                    }
+                    ++stats_.indirectCalls;
+                    if (!args[0] || !args[1]) continue;
+                    const std::uint32_t base = indexed ? args[3] : args[2], first = indexed ? args[4] : args[3];
+                    // Both offsets count from the SH register base (0x2c00).
+                    if ((data[1] & 0xffff) && (data[1] & 0xffff) < shader_.size()) shader_[data[1] & 0xffff] = base;
+                    if ((data[2] & 0xffff) && (data[2] & 0xffff) < shader_.size()) shader_[data[2] & 0xffff] = first;
+                    const std::uint32_t saved = instances_;
+                    instances_ = std::max(1u, std::min(args[1], 1u << 16));
+                    if (indexed) collect(args[0], true, indexBase_ + std::uint64_t(args[2]) * indexBytes_, draw);
+                    else collect(args[0], false, 0, draw);
+                    instances_ = saved;
                 }
-                ++stats_.indirectCalls;
-                if (!args[0] || !args[1]) break;
-                const std::uint32_t base = indexed ? args[3] : args[2], first = indexed ? args[4] : args[3];
-                // Both offsets count from the SH register base (0x2c00).
-                if ((data[1] & 0xffff) && (data[1] & 0xffff) < shader_.size()) shader_[data[1] & 0xffff] = base;
-                if ((data[2] & 0xffff) && (data[2] & 0xffff) < shader_.size()) shader_[data[2] & 0xffff] = first;
-                const std::uint32_t saved = instances_;
-                instances_ = std::max(1u, std::min(args[1], 1u << 16));
-                if (indexed) collect(args[0], true, indexBase_ + std::uint64_t(args[2]) * indexBytes_, draw);
-                else collect(args[0], false, 0, draw);
-                instances_ = saved;
                 break;
             }
             // NUM_INSTANCES: the draws after it run that many instances (the

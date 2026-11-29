@@ -98,6 +98,30 @@ int main() {
         std::puts("PASS indirect draws read their counts, base vertex and first instance from memory");
     }
     {
+        // DRAW_INDIRECT_MULTI and DRAW_INDEX_INDIRECT_MULTI: `count` records
+        // `stride` bytes apart, each one draw (a zero count draws nothing).
+        Fixture f;
+        f.bytes.resize(256);
+        const std::uint32_t plain[12] = {3, 1, 0, 0,  3, 2, 4, 1,  0, 1, 0, 0};
+        std::memcpy(f.bytes.data(), plain, sizeof plain);
+        const std::uint32_t indexed[10] = {3, 1, 0, 6, 0,  3, 1, 1, 8, 2};
+        std::memcpy(f.bytes.data() + 64, indexed, sizeof indexed);
+        const std::uint16_t indices[4] = {20, 21, 22, 23};
+        std::memcpy(f.bytes.data() + 128, indices, sizeof indices);
+        f.run({0xc0021100, 1, 0x10000, 0,                   // SET_BASE
+               0xc0052c00, 0, 0x4d, 0x4e, 3, 16, 2,         // DRAW_INDIRECT_MULTI: 3 records, 16 bytes apart
+               0xc0002a00, 0,                               // INDEX_TYPE 16-bit
+               0xc0012600, 0x10000 + 128, 0,                // INDEX_BASE
+               0xc0053800, 64, 0x4d, 0x4e, 2, 20, 0});      // DRAW_INDEX_INDIRECT_MULTI: 2 records, 20 bytes apart
+        assert(f.stats.failed == 0 && f.stats.ignored[0x2c] == 0 && f.stats.ignored[0x38] == 0 && f.stats.indirectCalls == 5);
+        assert(f.draws.size() == 4);
+        assert(f.draws[0] == std::vector<std::uint32_t>({0, 1, 2}) && f.full[0].instances == 1 && f.full[0].vsUser[1] == 0);
+        assert(f.full[1].instances == 2 && f.full[1].vsUser[1] == 4 && f.full[1].vsUser[2] == 1);
+        assert(f.draws[2] == std::vector<std::uint32_t>({20, 21, 22}) && f.full[2].vsUser[1] == 6);
+        assert(f.draws[3] == std::vector<std::uint32_t>({21, 22, 23}) && f.full[3].vsUser[1] == 8 && f.full[3].vsUser[2] == 2);
+        std::puts("PASS multi indirect draws run each record of their table");
+    }
+    {
         // The constant engine stream (a NOP marked ceMarker, as PS4GnmQueue
         // puts the CCBs first) runs to its next counter at each DE wait: the
         // first dump is read by the DMA between the waits, before the second.
