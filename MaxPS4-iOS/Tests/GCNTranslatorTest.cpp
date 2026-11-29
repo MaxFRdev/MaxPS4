@@ -146,6 +146,13 @@ int main(int argc, char** argv) {
         if (!added) std::printf("%s\n", added.error.c_str());
         assert(added && added.stores && added.source.find("v3 = gcn_buffer_atomic(M, r, v4, 0u, ") != std::string::npos &&
                added.source.find(", 2u, v3, 0u); }") != std::string::npos);
+        // image_atomic_add v3, v[6:7], s[8:15] dmask:0x1 glc.
+        arena.code(atomicCS + 0x40, {0xf0442100, 0x00020306, 0xbf810000});
+        const auto imaged = translateGCN(arena.memory, atomicCS + 0x40, cs);
+        if (!imaged) std::printf("%s\n", imaged.error.c_str());
+        assert(imaged && imaged.stores && imaged.source.find("v3 = gcn_image_atomic(M, t, v6, v7, 2u, v3, 0u); }") != std::string::npos);
+        const auto imageDropped = translateGCN(arena.memory, atomicCS + 0x40, csAsPixel);
+        assert(imageDropped && !imageDropped.stores && imageDropped.source.find("v3 = 0u;") != std::string::npos);
         const auto dropped = translateGCN(arena.memory, atomicCS, csAsPixel);
         assert(dropped && !dropped.stores && dropped.source.find("v3 = 0u;") != std::string::npos &&
                dropped.source.find("gcn_buffer_atomic(") == std::string::npos);

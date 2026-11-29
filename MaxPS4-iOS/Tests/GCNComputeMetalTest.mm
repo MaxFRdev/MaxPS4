@@ -177,6 +177,9 @@ int main() {
                 0x7e060281,             // v_mov_b32 v3, 1
                 0xe0c84000, 0x80010300, // buffer_atomic_add v3, off, s[4:7], 0 glc
                 0xe0e00004, 0x80010000, // buffer_atomic_umax v0, off, s[4:7], 0 offset:4
+                0x7e0c0280,             // v_mov_b32 v6, 0
+                0x7e0e0280,             // v_mov_b32 v7, 0
+                0xf0440100, 0x00020306, // image_atomic_add v3, v[6:7], s[8:15] dmask:0x1 (v3: the counter before, 1000-1063)
                 0xbf810000});           // s_endpgm
             actual.put(computeBuffer, 1000); actual.put(computeBuffer + 4, 7);
             GCNTranslateOptions options;
@@ -192,6 +195,7 @@ int main() {
             DispatchState state{};
             state.base = Arena::start; state.size = actual.bytes.size();
             for (unsigned k = 0; k < 16; ++k) state.user[k] = computeSgprs[k];
+            state.user[9] = 4u << 20; // the T# as 32-bit texels (format 4): image_atomic_add's image
             state.userCount = 16; state.rsrc2 = 0x80;
             id<MTLCommandBuffer> run = [queue commandBuffer];
             id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
@@ -207,7 +211,11 @@ int main() {
             std::memcpy(&counter, static_cast<const std::uint8_t*>(output.contents) + computeBuffer - Arena::start, 4);
             std::memcpy(&highest, static_cast<const std::uint8_t*>(output.contents) + computeBuffer + 4 - Arena::start, 4);
             if (counter != 1064 || highest != 31) { std::printf("FAIL atomics: counter %u (1064 expected), umax %u (31 expected)\n", counter, highest); return 1; }
-            std::puts("PASS GCN compute on Metal: buffer_atomic_add from 64 threads and buffer_atomic_umax");
+            // Texel (0, 0) received each thread's counter value before its add: 1000 + ... + 1063.
+            std::uint32_t texel;
+            std::memcpy(&texel, static_cast<const std::uint8_t*>(output.contents) + computeImage - Arena::start, 4);
+            if (texel != 64 * 1000 + 63 * 64 / 2) { std::printf("FAIL image atomic: texel %u (%u expected)\n", texel, 64 * 1000 + 63 * 64 / 2); return 1; }
+            std::puts("PASS GCN compute on Metal: buffer_atomic_add from 64 threads, buffer_atomic_umax and image_atomic_add");
         }
     }
     return 0;

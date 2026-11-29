@@ -459,6 +459,16 @@ GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u,
     if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
     return gcn_sample_software(M, t, s, unorm, u, v);
 }
+// image_atomic_* on texel (x, y) of a 2D image of 32-bit texels (formats 4,
+// 32 bits one channel), stored linearly like gcn_image_store; 0 outside it
+// or in another format.
+GCN_FN uint gcn_image_atomic(GCNMemory M, GCNRes8 t, uint x, uint y, uint kind, uint src, uint cmp) {
+    uint w = (t.d[2] & 0x3fffu) + 1u; uint h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
+    if (x >= w || y >= h || ((t.d[1] >> 20) & 0x3fu) != 4u) return 0u;
+    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
+    return gcn_atomic32(M, base + (ulong(y) * pitch + x) * 4ul, kind, src, cmp);
+}
 // image_store to a 2D image: components in channel order, those outside
 // `dmask` stored as 0. Every tile mode is stored linearly (rows of `pitch`
 // texels): the renderer holds a tiled image the kernel stores as a colour

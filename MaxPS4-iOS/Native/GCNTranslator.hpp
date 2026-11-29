@@ -1061,6 +1061,24 @@ private:
             body_ += "}";
             sregs_.insert(126);
             return out_.error.empty();
+        } else if (op >= 15 && op <= 31 && op != 19) {
+            // image_atomic_* on a 2D image of 32-bit texels (its x, y in vaddr),
+            // the GCNAtomic kinds of buffer_atomic_*: in compute kernels only,
+            // dropped elsewhere (a returning one gives 0) like stores.
+            static const unsigned kinds[17] = {0, 1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+            const unsigned kind = kinds[op - 15];
+            const bool returns = (w >> 13) & 1, swap = kind == 1 || kind == 13;
+            if (options_.stage != GCNStage::compute) {
+                body_ += "/* " + in.name + " dropped outside a compute program */";
+                if (returns) body_ += " if (" + std::string(ex()) + ") " + v(vdata) + " = 0u;";
+                sregs_.insert(126);
+                return out_.error.empty();
+            }
+            out_.stores = true;
+            body_ += "if (" + std::string(ex()) + ") { " + res + (returns ? v(vdata) + " = " : std::string()) + "gcn_image_atomic(M, t, " + v(vaddr) + ", " +
+                     v(vaddr + 1) + ", " + std::to_string(kind) + "u, " + v(vdata) + ", " + (swap ? v(vdata + 1) : std::string("0u")) + "); }";
+            sregs_.insert(126);
+            return out_.error.empty();
         } else return fail("unsupported image access " + in.name + " (opcode " + std::to_string(raw) + ")");
         body_ += "if (" + std::string(ex()) + ") { " + res + "float4 c = " + call + "; ";
         if (gather) {
