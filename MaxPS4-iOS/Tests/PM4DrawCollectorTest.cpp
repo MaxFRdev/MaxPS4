@@ -451,7 +451,22 @@ int main() {
         f.run({0xc0016900, 0x103, 99, 0xc0016900, 0x2a5, 1, 0xc0042700, 3, 0x10000, 0, 3, 0});
         assert(f.stats.failed == 0 && f.draws.size() == 1); // No marker: an enabled triangle list still draws.
     }
-    reject({0xc0017900, 0x242, 0x13, 0xc0012d00, 4, 2}, "primitive type 19");
+    reject({0xc0017900, 0x242, 1, 0xc0012d00, 4, 2}, "primitive type 1"); // points: the VS's size is not read
+    {
+        // Quad lists as two triangles each, polygons as fans, line strips as
+        // line lists (primitive 2, drawn as Metal lines), an odd line list's last
+        // vertex dropped.
+        auto drawn = [](std::uint32_t topology, std::uint32_t count) {
+            Fixture f;
+            f.run({0xc0017900, 0x242, topology, 0xc0012d00, count, 2});
+            assert(f.stats.failed == 0 && f.draws.size() == 1);
+            return std::make_pair(f.draws[0], f.full[0].primitive);
+        };
+        assert(drawn(0x13, 8) == std::make_pair(std::vector<std::uint32_t>({0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7}), 4u));
+        assert(drawn(0x15, 4) == std::make_pair(std::vector<std::uint32_t>({0, 1, 2, 0, 2, 3}), 4u));
+        assert(drawn(3, 3) == std::make_pair(std::vector<std::uint32_t>({0, 1, 1, 2}), 2u));
+        assert(drawn(2, 5) == std::make_pair(std::vector<std::uint32_t>({0, 1, 2, 3}), 2u));
+    }
     reject({0xc0033500, 3, 0, 3, 0}, "index offset draw range"); // No base.
     reject({0xc0012600, 0x10001, 0, 0xc0033500, 3, 0, 3, 0}, "index offset draw range");
     reject({0xc0012600, 0x10000, 0, 0xc0033500, 2, 0, 3, 0}, "index offset draw range");

@@ -115,7 +115,7 @@ struct PM4Draw {
     unsigned vsUserCount = 0, psUserCount = 0;
     std::uint32_t psInputAddr = 0;                    // SPI_PS_INPUT_ADDR (or _ENA)
     std::uint32_t inputCntl[32] = {};                 // SPI_PS_INPUT_CNTL_n
-    unsigned primitive = 4;                           // 4 list (also normalized fans), 6 strip, 0x11 rect list
+    unsigned primitive = 4;                           // 4 list (also normalized fans and quads), 6 strip, 0x11 rect list, 2 line list
     std::vector<std::uint32_t> indices;               // VGT_INDX_OFFSET applied
     std::uint32_t vte = 0;                            // PA_CL_VTE_CNTL
     float viewport[6] = {};                           // X/Y/Z scale and offset
@@ -632,11 +632,16 @@ private:
         d.instances = instances_;
         d.stepRate[0] = std::max(1u, context_[0x2a8]); d.stepRate[1] = std::max(1u, context_[0x2a9]);
         if (instances_ > 1) ++stats_.instancedDraws;
-        if (d.primitive != 4 && d.primitive != 5 && d.primitive != 6 && d.primitive != 0x11) {
+        // Lists (4), fans (5) and polygons (0x15) as fans, strips (6), rect lists
+        // (0x11), quad lists (0x13, two triangles each), lines (2 list, 3 strip:
+        // drawn as Metal line lists). Points (1) need the VS's point size: refused.
+        const unsigned topology = d.primitive;
+        if (topology != 2 && topology != 3 && topology != 4 && topology != 5 && topology != 6 && topology != 0x11 && topology != 0x13 &&
+            topology != 0x15) {
             stats_.fail("primitive type " + std::to_string(d.primitive)); return;
         }
         if (!count || count > (1u << 20)) { stats_.fail("draw count"); return; }
-        const bool fan = d.primitive == 5;
+        const bool fan = d.primitive == 5 || d.primitive == 0x15;
         const bool restart = indexed && (context_[0x2a5] & 1);
         const bool split = restart && (fan || d.primitive == 6);
         const std::uint32_t marker = context_[0x103] & (indexBytes_ == 2 ? 0xffffu : 0xffffffffu);
@@ -686,6 +691,21 @@ private:
             d.indices = std::move(triangles);
             d.primitive = 4;
         } else if (indexed) for (auto& value : d.indices) value += context_[0x102];
+        if (topology == 0x13 || topology == 3 || topology == 2) {
+            std::vector<std::uint32_t> list;
+            if (topology == 0x13) {
+                for (std::size_t k = 0; k + 3 < d.indices.size(); k += 4)
+                    list.insert(list.end(), {d.indices[k], d.indices[k + 1], d.indices[k + 2], d.indices[k], d.indices[k + 2], d.indices[k + 3]});
+            } else if (topology == 3) {
+                for (std::size_t k = 0; k + 1 < d.indices.size(); ++k) list.insert(list.end(), {d.indices[k], d.indices[k + 1]});
+            } else {
+                list.assign(d.indices.begin(), d.indices.begin() + (d.indices.size() & ~std::size_t(1)));
+            }
+            if (list.empty()) { ++stats_.skipped; return; }
+            if (list.size() > (1u << 20)) { stats_.fail("expanded draw count"); return; }
+            d.indices = std::move(list);
+            d.primitive = topology == 0x13 ? 4 : 2;
+        }
         d.vs = (std::uint64_t(shader_[0x48]) | std::uint64_t(shader_[0x49]) << 32) << 8;
         d.ps = (std::uint64_t(shader_[0x08]) | std::uint64_t(shader_[0x09]) << 32) << 8;
         d.vsUserCount = std::min(16u, (shader_[0x4b] >> 1) & 0x1f);
