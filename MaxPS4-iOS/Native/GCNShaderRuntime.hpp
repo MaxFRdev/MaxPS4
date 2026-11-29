@@ -11,6 +11,7 @@
 // operations) are made per 2x2 quad through gcn_quad_any, so the four lanes
 // of a quad always take the same path, as derivatives require.
 #include <cmath>
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
 #include <cstring>
@@ -118,6 +119,36 @@ GCN_FN uint gcn_packed16(GCNMemory M, ulong o) { std::uint16_t v; std::memcpy(&v
 GCN_FN uint gcn_packed8(GCNMemory M, ulong o) { return M.p[o]; }
 // Stores (compute programs): the memory they are given is writable.
 GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o; if (gcn_locate(M, a, 4, o)) std::memcpy(const_cast<unsigned char*>(M.p) + o, &v, 4); }
+// gcn_atomic32 of the Metal runtime, one lane at a time.
+GCN_FN uint gcn_atomic32(GCNMemory M, ulong a, uint kind, uint src, uint cmp) {
+    ulong o;
+    if ((a & 3u) != 0u || !gcn_locate(M, a, 4, o)) return 0u;
+    unsigned char* p = const_cast<unsigned char*>(M.p) + o;
+    uint old; std::memcpy(&old, p, 4);
+    float fo, fs, fc; std::memcpy(&fo, &old, 4); std::memcpy(&fs, &src, 4); std::memcpy(&fc, &cmp, 4);
+    uint next = old;
+    switch (kind) {
+    case 0u: next = src; break;
+    case 1u: if (old == cmp) next = src; break;
+    case 2u: next = old + src; break;
+    case 3u: next = old - src; break;
+    case 4u: next = uint(std::min(int(old), int(src))); break;
+    case 5u: next = std::min(old, src); break;
+    case 6u: next = uint(std::max(int(old), int(src))); break;
+    case 7u: next = std::max(old, src); break;
+    case 8u: next = old & src; break;
+    case 9u: next = old | src; break;
+    case 10u: next = old ^ src; break;
+    case 11u: next = old >= src ? 0u : old + 1u; break;
+    case 12u: next = (old == 0u || old > src) ? src : old - 1u; break;
+    case 13u: if (fo == fc) next = src; break;
+    case 14u: { float f = std::fmin(fo, fs); std::memcpy(&next, &f, 4); break; }
+    case 15u: { float f = std::fmax(fo, fs); std::memcpy(&next, &f, 4); break; }
+    default: break;
+    }
+    std::memcpy(p, &next, 4);
+    return old;
+}
 GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o; std::uint16_t h = std::uint16_t(v); if (gcn_locate(M, a, 2, o)) std::memcpy(const_cast<unsigned char*>(M.p) + o, &h, 2); }
 GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o; if (gcn_locate(M, a, 1, o)) const_cast<unsigned char*>(M.p)[o] = (unsigned char)v; }
 GCN_FN bool gcn_native_texel(GCNMemory, GCNRes8, int, int, float4&) { return false; }

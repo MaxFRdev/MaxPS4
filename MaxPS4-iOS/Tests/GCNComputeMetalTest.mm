@@ -168,6 +168,47 @@ int main() {
             assert(last == 62);
             std::puts("PASS GCN compute on Metal: LDS exchanged across a 64-thread group through s_barrier");
         }
+        // Buffer atomics: 64 threads add 1 to one counter (returning the value
+        // before) and take the umax of their lane id into the next word.
+        {
+            Arena actual;
+            constexpr std::uint64_t atomicCS = 0x11a00;
+            actual.code(atomicCS, {
+                0x7e060281,             // v_mov_b32 v3, 1
+                0xe0c84000, 0x80010300, // buffer_atomic_add v3, off, s[4:7], 0 glc
+                0xe0e00004, 0x80010000, // buffer_atomic_umax v0, off, s[4:7], 0 offset:4
+                0xbf810000});           // s_endpgm
+            actual.put(computeBuffer, 1000); actual.put(computeBuffer + 4, 7);
+            GCNTranslateOptions options;
+            options.stage = GCNStage::compute; options.name = "cs_atomic"; options.userCount = 16;
+            const auto cs = translateGCN(actual.memory, atomicCS, options);
+            if (!cs || !cs.stores) { std::printf("FAIL atomic translation: %s\n", cs.error.c_str()); return 1; }
+            const std::string text = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_atomic");
+            id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:nil error:&error];
+            if (!kernels) { std::printf("FAIL atomic MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
+            if (!pipeline) { std::printf("FAIL atomic pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLBuffer> output = [device newBufferWithBytes:actual.bytes.data() length:actual.bytes.size() options:MTLResourceStorageModeShared];
+            DispatchState state{};
+            state.base = Arena::start; state.size = actual.bytes.size();
+            for (unsigned k = 0; k < 16; ++k) state.user[k] = computeSgprs[k];
+            state.userCount = 16; state.rsrc2 = 0x80;
+            id<MTLCommandBuffer> run = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+            [stage setComputePipelineState:pipeline];
+            [stage setBuffer:output offset:0 atIndex:0];
+            [stage setBytes:&state length:sizeof state atIndex:1];
+            [stage dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [stage endEncoding];
+            [run commit];
+            [run waitUntilCompleted];
+            if (run.error) { std::printf("FAIL atomic GPU: %s\n", run.error.localizedDescription.UTF8String); return 1; }
+            std::uint32_t counter, highest;
+            std::memcpy(&counter, static_cast<const std::uint8_t*>(output.contents) + computeBuffer - Arena::start, 4);
+            std::memcpy(&highest, static_cast<const std::uint8_t*>(output.contents) + computeBuffer + 4 - Arena::start, 4);
+            if (counter != 1064 || highest != 31) { std::printf("FAIL atomics: counter %u (1064 expected), umax %u (31 expected)\n", counter, highest); return 1; }
+            std::puts("PASS GCN compute on Metal: buffer_atomic_add from 64 threads and buffer_atomic_umax");
+        }
     }
     return 0;
 }

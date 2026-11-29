@@ -135,8 +135,21 @@ int main(int argc, char** argv) {
     const auto copied = translateGCN(arena.memory, computeCS, cs);
     if (!copied) std::printf("%s\n", copied.error.c_str());
     assert(copied && copied.stores);
+    // Outside a compute program stores are dropped, the rest translated.
     GCNTranslateOptions csAsPixel = cs; csAsPixel.stage = GCNStage::pixel;
-    assert(translateGCN(arena.memory, computeCS, csAsPixel).error.find("buffer store outside a compute program") == 0);
+    const auto storesDropped = translateGCN(arena.memory, computeCS, csAsPixel);
+    assert(storesDropped && !storesDropped.stores && storesDropped.source.find("dropped outside a compute program") != std::string::npos);
+    { // buffer_atomic_add v3, v4, s[4:7] idxen glc: a returning atomic in a kernel; 0, nothing written, in a pixel program.
+        constexpr std::uint64_t atomicCS = 0x1f800;
+        arena.code(atomicCS, {0xe0c86000, 0x80010304, 0xbf810000});
+        const auto added = translateGCN(arena.memory, atomicCS, cs);
+        if (!added) std::printf("%s\n", added.error.c_str());
+        assert(added && added.stores && added.source.find("v3 = gcn_buffer_atomic(M, r, v4, 0u, ") != std::string::npos &&
+               added.source.find(", 2u, v3, 0u); }") != std::string::npos);
+        const auto dropped = translateGCN(arena.memory, atomicCS, csAsPixel);
+        assert(dropped && !dropped.stores && dropped.source.find("v3 = 0u;") != std::string::npos &&
+               dropped.source.find("gcn_buffer_atomic(") == std::string::npos);
+    }
     assert(gcnMetalComputeEntry("cs_copy").find("kernel void gcn_compute(") != std::string::npos);
     // LDS and s_barrier: the group's LDS after Q, branches decided for the group.
     loadLdsCS(arena);

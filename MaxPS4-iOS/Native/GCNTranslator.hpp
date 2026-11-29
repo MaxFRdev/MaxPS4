@@ -928,14 +928,27 @@ private:
         const bool offen = (w >> 12) & 1, idxen = (w >> 13) & 1;
         if ((w >> 15) & 1) return fail("addr64 buffer access");
         const unsigned op = i.opcode;
-        unsigned count;
+        unsigned count = 1;
         const bool store = (op >= 4 && op <= 7) || op == 24 || op == 26 || (op >= 28 && op <= 31);
-        if (op <= 3) count = op + 1;
+        // buffer_atomic_* (48-64, 32-bit; no rsub): GCNAtomic kinds 0-15.
+        static const int atomicKind[17] = {0, 1, 2, 3, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const int atomic = op >= 48 && op <= 64 ? atomicKind[op - 48] : -1;
+        if (atomic >= 0) count = 1;
+        else if (op <= 3) count = op + 1;
         else if (op >= 4 && op <= 7) count = op - 3;
         else if (op == 12 || op == 24 || op == 26 || op == 28) count = 1;
         else if (op == 13 || op == 29) count = 2; else if (op == 14 || op == 30) count = 4; else if (op == 15 || op == 31) count = 3;
         else return fail("unsupported buffer access");
-        if (store && options_.stage != GCNStage::compute) return fail("buffer store outside a compute program");
+        // Outside a compute kernel guest memory is read-only: a store or atomic
+        // is dropped (an atomic returning its value gives 0), the rest of the
+        // program runs. Refusing it lost the whole draw.
+        if ((store || atomic >= 0) && options_.stage != GCNStage::compute) {
+            const bool returns = atomic >= 0 && ((w >> 14) & 1);
+            body_ += "/* " + in.name + " dropped outside a compute program */";
+            if (returns) body_ += " if (" + std::string(ex()) + ") " + v(vdata) + " = 0u;";
+            sregs_.insert(126);
+            return out_.error.empty();
+        }
         // tbuffer_*_format (MTBUF, opcodes 0-7 like MUBUF's format ones): the
         // instruction's DFMT (bits 19-22) and NFMT (23-25) replace the V#'s
         // NUM_FORMAT (word 3 bits 12-14) and DATA_FORMAT (15-18).
@@ -947,6 +960,14 @@ private:
         const std::string args = index + ", " + voffset + ", " + scalar(w1 >> 24, i) + ", " + std::to_string(w & 0xfff) + "u, " +
                                  (idxen ? "true" : "false") + ", " + (offen ? "true" : "false");
         body_ += "if (" + std::string(ex()) + ") { " + res;
+        if (atomic >= 0) {
+            out_.stores = true;
+            const bool returns = (w >> 14) & 1, swap = atomic == 1 || atomic == 13;
+            body_ += std::string(returns ? v(vdata) + " = " : "") + "gcn_buffer_atomic(M, r, " + args + ", " + std::to_string(atomic) + "u, " + v(vdata) +
+                     ", " + (swap ? v(vdata + 1) : std::string("0u")) + "); }";
+            sregs_.insert(126);
+            return out_.error.empty();
+        }
         if (store) {
             out_.stores = true;
             if (op <= 7) {
@@ -1024,7 +1045,7 @@ private:
             return out_.error.empty();
         } else if (op == 8 || op == 9) {
             // image_store(_mip): the enabled components, in order, from vdata.
-            if (options_.stage != GCNStage::compute) return fail("image store outside a compute program");
+            if (options_.stage != GCNStage::compute) { body_ += "/* " + in.name + " dropped outside a compute program */"; return out_.error.empty(); }
             out_.stores = true;
             body_ += "if (" + std::string(ex()) + ") { " + res + "gcn_image_store(M, t, " + v(vaddr) + ", " + v(vaddr + 1) + ", uint4(";
             for (unsigned n = 0, in = 0; n < 4; ++n)
@@ -1364,6 +1385,42 @@ GCN_FN uint gcn_packed16(GCNMemory M, ulong o) { return uint(*(device const usho
 GCN_FN uint gcn_packed8(GCNMemory M, ulong o) { return uint(*gcn_at(M, o)); }
 // Stores, from compute kernels only, whose memory buffer (never a slot) is writable.
 GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 4ul, o)) *(device uint*)(M.p + o) = v; }
+// A 32-bit atomic on guest memory (compute kernels: their memory buffer is
+// writable), the value before it returned; 0 and nothing done outside the
+// draw's ranges or unaligned. `kind`: GCNAtomic (see gcn_buffer_atomic).
+GCN_FN float gcn_atomic_float(uint kind, float old, float src) { return kind == 14u ? min(old, src) : max(old, src); }
+GCN_FN uint gcn_atomic32(GCNMemory M, ulong a, uint kind, uint src, uint cmp) {
+    ulong o = 0ul;
+    if ((a & 3ul) != 0ul || !gcn_locate(M, a, 4ul, o) || (o >> 48) != 0ul) return 0u;
+    device atomic_uint* p = (device atomic_uint*)(M.p + o);
+    device atomic_int* q = (device atomic_int*)(M.p + o);
+    switch (kind) {
+    case 0u: return atomic_exchange_explicit(p, src, memory_order_relaxed);
+    case 2u: return atomic_fetch_add_explicit(p, src, memory_order_relaxed);
+    case 3u: return atomic_fetch_sub_explicit(p, src, memory_order_relaxed);
+    case 4u: return uint(atomic_fetch_min_explicit(q, int(src), memory_order_relaxed));
+    case 5u: return atomic_fetch_min_explicit(p, src, memory_order_relaxed);
+    case 6u: return uint(atomic_fetch_max_explicit(q, int(src), memory_order_relaxed));
+    case 7u: return atomic_fetch_max_explicit(p, src, memory_order_relaxed);
+    case 8u: return atomic_fetch_and_explicit(p, src, memory_order_relaxed);
+    case 9u: return atomic_fetch_or_explicit(p, src, memory_order_relaxed);
+    case 10u: return atomic_fetch_xor_explicit(p, src, memory_order_relaxed);
+    default: break;
+    }
+    // Compare-and-swap (1, 13 by float value) and read-modify-write loops.
+    uint old = atomic_load_explicit(p, memory_order_relaxed);
+    for (uint tries = 0u; tries < 1024u; ++tries) {
+        uint next = old;
+        if (kind == 1u) { if (old != cmp) return old; next = src; }
+        else if (kind == 13u) { if (as_type<float>(old) != as_type<float>(cmp)) return old; next = src; }
+        else if (kind == 11u) next = old >= src ? 0u : old + 1u;
+        else if (kind == 12u) next = (old == 0u || old > src) ? src : old - 1u;
+        else if (kind == 14u || kind == 15u) next = as_type<uint>(gcn_atomic_float(kind, as_type<float>(old), as_type<float>(src)));
+        else return old;
+        if (atomic_compare_exchange_weak_explicit(p, &old, next, memory_order_relaxed, memory_order_relaxed)) return old;
+    }
+    return old;
+}
 GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 2ul, o)) *(device ushort*)(M.p + o) = ushort(v); }
 GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 1ul, o)) *(device uchar*)(M.p + o) = uchar(v); }
 #if GCN_NATIVE_TEXTURES

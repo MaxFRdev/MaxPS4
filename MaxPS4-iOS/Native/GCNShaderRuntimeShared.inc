@@ -196,6 +196,19 @@ GCN_FN void gcn_buffer_store_dword(GCNMemory M, GCNRes4 r, uint index, uint voff
     bool inside = stride != 0u ? idx < records : ulong(inst) + off < ulong(records);
     if (inside) gcn_st32(M, base + soffset + inst + ulong(idx) * stride + off + 4u * n, value);
 }
+// buffer_atomic_* on one dword, the value before it returned (0 outside the
+// buffer). GCNAtomic kinds: 0 swap, 1 cmpswap (cmp = the second data
+// register), 2 add, 3 sub, 4 smin, 5 umin, 6 smax, 7 umax, 8 and, 9 or,
+// 10 xor, 11 inc, 12 dec, 13 fcmpswap, 14 fmin, 15 fmax.
+GCN_FN uint gcn_buffer_atomic(GCNMemory M, GCNRes4 r, uint index, uint voffset, uint soffset, uint inst, bool idxen, bool offen,
+                              uint kind, uint src, uint cmp) {
+    ulong base = ulong(r.d[0]) | (ulong(r.d[1] & 0xfffu) << 32);
+    uint stride = (r.d[1] >> 16) & 0x3fffu; uint records = r.d[2];
+    uint idx = idxen ? index : 0u; uint off = offen ? voffset : 0u;
+    bool inside = stride != 0u ? idx < records : ulong(inst) + off < ulong(records);
+    if (!inside) return 0u;
+    return gcn_atomic32(M, base + soffset + inst + ulong(idx) * stride + off, kind, src, cmp);
+}
 GCN_FN void gcn_buffer_store_bytes(GCNMemory M, GCNRes4 r, uint index, uint voffset, uint soffset, uint inst, bool idxen, bool offen,
                                    uint value, uint bytes) {
     ulong base = ulong(r.d[0]) | (ulong(r.d[1] & 0xfffu) << 32); // 44 bits, then the memory type
