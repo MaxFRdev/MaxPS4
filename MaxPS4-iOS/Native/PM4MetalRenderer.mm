@@ -1086,15 +1086,16 @@ void PM4MetalRenderer::keepDecoded(const DecodedKey& key, id<MTLTexture> texture
     decodedBytes_ += bytes;
 }
 
-id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt, bool snorm) {
+id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt, bool snorm,
+                                            unsigned tiling) {
     const std::uint64_t blockBytes = dfmt == 35 || dfmt == 38 ? 8 : 16;
     // BC4 decodes to one channel, BC5 to two, the others to RGBA8.
     const std::uint64_t pixelBytes = dfmt == 38 ? 1 : dfmt == 39 ? 2 : 4;
     const std::uint64_t blocksWide = (pitch + 3) / 4, blocksHigh = (height + 3) / 4;
-    const std::uint64_t tilesWide = (blocksWide + 7) / 8, tilesHigh = (blocksHigh + 7) / 8;
-    const std::uint64_t bytes = tilesWide * tilesHigh * 64 * blockBytes;
+    // Blocks in 8x8 micro tiles (tiling 13), or 2D macro tiles (10, 14): gcnElementOffset.
+    const std::uint64_t bytes = gcnSurfaceBytes(tiling, unsigned(blocksWide), unsigned(blocksHigh), unsigned(blockBytes));
     if (!bytes || bytes > (64ull << 20)) return nil;
-    const DecodedKey key = std::make_tuple(base, width | std::uint64_t(dfmt) << 32 | std::uint64_t(snorm) << 40, height);
+    const DecodedKey key = std::make_tuple(base, width | std::uint64_t(dfmt) << 32 | std::uint64_t(snorm) << 40 | std::uint64_t(tiling) << 48, height);
     std::uint64_t mark = 0;
     if (id<MTLTexture> kept = decodedTexture(key, base, bytes, mark)) return kept;
     Stopwatch watch{textureMs};
@@ -1104,8 +1105,7 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
     const std::uint64_t rowBytes = blocksWide * 4 * pixelBytes;
     std::vector<std::uint8_t> pixels(rowBytes * blocksHigh * 4);
     for (std::uint64_t y = 0; y < blocksHigh; ++y) for (std::uint64_t x = 0; x < blocksWide; ++x) {
-        const std::uint64_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
-        const std::uint64_t at = ((y / 8 * tilesWide + x / 8) * 64 + morton) * blockBytes;
+        const std::uint64_t at = gcnElementOffset(tiling, unsigned(x), unsigned(y), unsigned(blocksWide), unsigned(blockBytes));
         auto* out = pixels.data() + y * 4 * rowBytes + x * 4 * pixelBytes;
         switch (dfmt) {
         case 38:
@@ -1170,12 +1170,12 @@ MTLPixelFormat PM4MetalRenderer::nativeFormat(unsigned dfmt, unsigned nfmt, unsi
 }
 
 id<MTLTexture> PM4MetalRenderer::thinTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt,
-                                             MTLPixelFormat format, unsigned pixelBytesIn) {
+                                             MTLPixelFormat format, unsigned pixelBytesIn, unsigned tiling) {
     const std::uint64_t pixelBytes = pixelBytesIn;
-    const std::uint64_t tilesWide = (pitch + 7) / 8, tilesHigh = (height + 7) / 8;
-    const std::uint64_t bytes = tilesWide * tilesHigh * 64 * pixelBytes;
+    // 8x8 micro tiles (tiling 13) or 2D macro tiles (10, 14): gcnElementOffset.
+    const std::uint64_t bytes = gcnSurfaceBytes(tiling, unsigned(pitch), unsigned(height), unsigned(pixelBytes));
     if (!bytes || bytes > (64ull << 20) || width > pitch) return nil;
-    const DecodedKey key = std::make_tuple(base, width | std::uint64_t(dfmt) << 32 | std::uint64_t(format) << 40, height);
+    const DecodedKey key = std::make_tuple(base, width | std::uint64_t(dfmt) << 32 | std::uint64_t(format) << 40 | std::uint64_t(tiling) << 56, height);
     std::uint64_t mark = 0;
     if (id<MTLTexture> kept = decodedTexture(key, base, bytes, mark)) return kept;
     Stopwatch watch{textureMs};
@@ -1185,8 +1185,7 @@ id<MTLTexture> PM4MetalRenderer::thinTexture(std::uint64_t base, std::uint64_t w
     const std::uint64_t rowBytes = width * pixelBytes;
     std::vector<std::uint8_t> pixels(rowBytes * height);
     for (std::uint64_t y = 0; y < height; ++y) for (std::uint64_t x = 0; x < width; ++x) {
-        const std::uint64_t morton = (x & 1) | (y & 1) << 1 | (x & 2) << 1 | (y & 2) << 2 | (x & 4) << 2 | (y & 4) << 3;
-        const std::uint64_t at = ((y / 8 * tilesWide + x / 8) * 64 + morton) * pixelBytes;
+        const std::uint64_t at = gcnElementOffset(tiling, unsigned(x), unsigned(y), unsigned(pitch), unsigned(pixelBytes));
         std::memcpy(pixels.data() + y * rowBytes + x * pixelBytes, tiled.data() + at, pixelBytes);
     }
     auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width height:height mipmapped:NO];
@@ -1245,8 +1244,9 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
         // NFMT 0 unorm; BC4/BC5 also 1 snorm (normal maps), the others 9 sRGB.
         const unsigned nfmt = (t[1] >> 26) & 15;
         const bool snorm = (nfmt == 1 && (dfmt == 38 || dfmt == 39)) || (nfmt == 9 && dfmt != 38 && dfmt != 39);
-        if (((t[3] >> 20) & 31) != 13 || (nfmt != 0 && !snorm)) return miss(1, nfmt);
-        id<MTLTexture> decoded = bc7Texture(base, width, height, pitch, dfmt, snorm);
+        const unsigned blockTiling = (t[3] >> 20) & 31;
+        if ((blockTiling != 13 && !gcnMacroTiled(blockTiling)) || (nfmt != 0 && !snorm)) return miss(1, nfmt);
+        id<MTLTexture> decoded = bc7Texture(base, width, height, pitch, dfmt, snorm, blockTiling);
         return decoded ? decoded : miss(4, 0);
     }
     // Unorm and float formats (nativeFormat). Programs with many samples
@@ -1258,8 +1258,9 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
     if (format == MTLPixelFormatInvalid) return miss(1, nfmt);
     // Tile mode 13: 8x8 pixel micro tiles, Morton order inside, decoded once
     // (CoD's menu frames and gradients). 5_6_5 and 4_4_4_4 stay linear only.
-    if (tiling == 13 && dfmt != 16 && dfmt != 19) {
-        id<MTLTexture> decoded = thinTexture(base, width, height, pitch, dfmt, format, pixelBytes);
+    // 2D macro tiles (10, 14): the same decode through AddrLib's macro address.
+    if ((tiling == 13 || (gcnMacroTiled(tiling) && gcnMacroElement(pixelBytes))) && dfmt != 16 && dfmt != 19) {
+        id<MTLTexture> decoded = thinTexture(base, width, height, pitch, dfmt, format, pixelBytes, tiling);
         return decoded ? decoded : miss(4, 0);
     }
     // Linear (tile mode 8): read, and filtered by Metal's sampler, through a view.

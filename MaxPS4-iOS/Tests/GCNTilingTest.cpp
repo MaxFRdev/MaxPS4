@@ -31,5 +31,28 @@ int main() {
         assert(offsets.size() == 24 * 16); // no two elements share bytes
         assert(gcnSurfaceBytes(tiling, 24, 16, bytes) == gcnrt::gcn_surface_bytes(tiling, 24, 16, bytes));
     }
+    // 2D thin macro tiling (10, 14): shadPS4's macro tile extents per element
+    // size, every element of a padded surface at its own offset inside it, and
+    // the pipe interleave (256 bytes, then the next pipe).
+    {
+        const unsigned sizes[5] = {1, 2, 4, 8, 16}, pitches[5] = {256, 128, 128, 128, 64}, heights[5] = {128, 128, 64, 64, 64};
+        for (unsigned k = 0; k < 5; ++k) {
+            const GCNMacroTile m = gcnMacroTile(sizes[k]);
+            assert(m.pitch == pitches[k] && m.height == heights[k]);
+            for (const unsigned tiling : {10u, 14u}) {
+                const unsigned pitch = 2 * m.pitch, height = 2 * m.height;
+                const std::uint64_t total = gcnSurfaceBytes(tiling, pitch, height, sizes[k]);
+                assert(total == std::uint64_t(pitch) * height * sizes[k]);
+                std::set<std::uint64_t> seen;
+                for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < pitch; ++x) {
+                    const std::uint64_t at = gcnElementOffset(tiling, x, y, pitch, sizes[k]);
+                    assert(at % sizes[k] == 0 && at + sizes[k] <= total && seen.insert(at).second);
+                }
+            }
+        }
+        assert(gcnElementOffset(14, 0, 0, 128, 4) == 0 && gcnElementOffset(14, 1, 0, 128, 4) == 4 && gcnElementOffset(14, 0, 1, 128, 4) == 8);
+        assert(gcnElementOffset(14, 8, 0, 128, 4) == 256);       // next micro tile in x: pipe 1
+        assert(gcnElementOffset(14, 8, 8, 128, 4) == 8u << 11);  // pipe x3^y3^x4 = 0; bank: y3 = 1 gives b3, bank 8
+    }
     std::puts("PASS GCN 1D micro tiling: AddrLib element orders, tile rows, padding, shader and CPU agree");
 }
