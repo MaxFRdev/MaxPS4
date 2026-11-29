@@ -101,6 +101,9 @@ jobs:
           xcrun clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Werror MaxPS4-iOS/Tests/GCNNativeSamplingMetalTest.mm \
             -framework Foundation -framework Metal -o build/pm4/gcn-native-sampling-test
           build/pm4/gcn-native-sampling-test
+          xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror MaxPS4-iOS/Tests/BC6HMetalTest.mm \
+            -framework Foundation -framework Metal -o build/pm4/bc6h-metal-test
+          build/pm4/bc6h-metal-test
           xcrun clang++ -std=c++17 -fobjc-arc -Wall -Wextra -Werror MaxPS4-iOS/Native/PM4MetalRenderer.mm \
             MaxPS4-iOS/Native/PM4GameMetalBridge.mm \
             MaxPS4-iOS/Tests/PM4MetalRendererTest.mm -framework Foundation -framework Metal -o build/pm4/pm4-metal-renderer-test

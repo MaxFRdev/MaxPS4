@@ -1090,7 +1090,8 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
                                             unsigned tiling) {
     const std::uint64_t blockBytes = dfmt == 35 || dfmt == 38 ? 8 : 16;
     // BC4 decodes to one channel, BC5 to two, the others to RGBA8.
-    const std::uint64_t pixelBytes = dfmt == 38 ? 1 : dfmt == 39 ? 2 : 4;
+    // BC6H (40) decodes to RGBA16Float (its RGB halves, alpha 1).
+    const std::uint64_t pixelBytes = dfmt == 38 ? 1 : dfmt == 39 ? 2 : dfmt == 40 ? 8 : 4;
     const std::uint64_t blocksWide = (pitch + 3) / 4, blocksHigh = (height + 3) / 4;
     // Blocks in 8x8 micro tiles (tiling 13), or 2D macro tiles (10, 14): gcnElementOffset.
     const std::uint64_t bytes = gcnSurfaceBytes(tiling, unsigned(blocksWide), unsigned(blocksHigh), unsigned(blockBytes));
@@ -1119,10 +1120,20 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
         case 35: bcdec_bc1(blocks.data() + at, out, int(rowBytes)); break;
         case 36: bcdec_bc2(blocks.data() + at, out, int(rowBytes)); break;
         case 37: bcdec_bc3(blocks.data() + at, out, int(rowBytes)); break;
+        case 40: { // BC6H: `snorm` means the signed variant (SF16)
+            std::uint16_t rgb[48];
+            bcdec_bc6h_half(blocks.data() + at, rgb, 12, snorm ? 1 : 0);
+            for (unsigned row = 0; row < 4; ++row) for (unsigned column = 0; column < 4; ++column) {
+                const std::uint16_t texel[4] = {rgb[row * 12 + column * 3], rgb[row * 12 + column * 3 + 1], rgb[row * 12 + column * 3 + 2], 0x3c00};
+                std::memcpy(out + row * rowBytes + column * 8, texel, 8);
+            }
+            break;
+        }
         default: bcdec_bc7(blocks.data() + at, out, int(rowBytes)); break;
         }
     }
-    const MTLPixelFormat pixelFormat = dfmt == 38 ? (snorm ? MTLPixelFormatR8Snorm : MTLPixelFormatR8Unorm)
+    const MTLPixelFormat pixelFormat = dfmt == 40 ? MTLPixelFormatRGBA16Float
+                                     : dfmt == 38 ? (snorm ? MTLPixelFormatR8Snorm : MTLPixelFormatR8Unorm)
                                      : dfmt == 39 ? (snorm ? MTLPixelFormatRG8Snorm : MTLPixelFormatRG8Unorm)
                                      // BC1-3 and BC7: `snorm` means sRGB (NFMT 9), converted to linear when sampled.
                                      : snorm ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
@@ -1240,12 +1251,15 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
             return texture;
         }
     }
-    if (dfmt == 41 || (dfmt >= 35 && dfmt <= 39)) {
+    if (dfmt >= 35 && dfmt <= 41) {
         // NFMT 0 unorm; BC4/BC5 also 1 snorm (normal maps), the others 9 sRGB.
+        // BC6H (40, HDR): float (7) or 0 unsigned, 1 signed.
         const unsigned nfmt = (t[1] >> 26) & 15;
-        const bool snorm = (nfmt == 1 && (dfmt == 38 || dfmt == 39)) || (nfmt == 9 && dfmt != 38 && dfmt != 39);
+        const bool snorm = dfmt == 40 ? nfmt == 1 : (nfmt == 1 && (dfmt == 38 || dfmt == 39)) || (nfmt == 9 && dfmt != 38 && dfmt != 39);
         const unsigned blockTiling = (t[3] >> 20) & 31;
-        if ((blockTiling != 13 && !gcnMacroTiled(blockTiling)) || (nfmt != 0 && !snorm)) return miss(1, nfmt);
+        // Linear (8), 1D micro (13) or 2D macro (10, 14) tiled blocks: gcnElementOffset reads each.
+        if ((blockTiling != 8 && blockTiling != 13 && !gcnMacroTiled(blockTiling)) || (nfmt != 0 && !snorm && !(dfmt == 40 && nfmt == 7)))
+            return miss(1, nfmt);
         id<MTLTexture> decoded = bc7Texture(base, width, height, pitch, dfmt, snorm, blockTiling);
         return decoded ? decoded : miss(4, 0);
     }
