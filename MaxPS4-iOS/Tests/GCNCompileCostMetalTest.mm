@@ -71,12 +71,7 @@ int main() {
             if (at != std::string::npos) source.replace(at, from.size(), to);
             return source;
         };
-        auto nativeOnly = [](std::string source) { // as the renderer's nativeSamplesOnly
-            const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
-            for (auto at = source.find(sample); at != std::string::npos; at = source.find(sample, at + sample.size()))
-                source.insert(at + sample.size(), "\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
-            return source;
-        };
+        auto nativeOnly = [](std::string source) { return gcnNativeOnlyMetal(std::move(source)); }; // as the renderer's
         struct Case { const char* name; std::string source; bool fragment; bool size; bool trial = false; };
         const std::vector<Case> cases = {
             {"PS 1800 in order, size", program(vs, ps1800), true, true},

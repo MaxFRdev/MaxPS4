@@ -221,10 +221,9 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     for (std::size_t at = 0; (at = ps.source.find("gcn_sample(M", at)) != std::string::npos; ++at) ++sampleSites;
     if (native_ && (nativeSamplesOnly || sampleSites >= manySamples)) {
         if (!nativeSamplesOnly) ++nativeOnlyPrograms;
-        // Both forms of gcn_sample (two and three coordinates) carry the check.
-        const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
-        for (auto at = source.find(sample); at != std::string::npos; at = source.find(sample, at + sample.size()))
-            source.insert(at + sample.size(), "\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+        // Both forms of gcn_sample (two and three coordinates), the software
+        // sampler dropped from the source (gcnNativeOnlyMetal).
+        source = gcnNativeOnlyMetal(std::move(source));
     }
     // Only the functions the program reaches: Metal compiles all of them.
     mslBytes += source.size();

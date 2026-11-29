@@ -1828,6 +1828,21 @@ inline std::string gcnOutlineMetal(std::string source, GCNOutline outline) {
     mark(outline.native, "bool gcn_native_sample(");
     return source;
 }
+// Native-only sampling: each gcn_sample returns 0 where Metal's sampler
+// cannot read the texture, instead of filtering in software. The software
+// calls go too, not only behind an always-taken return: gcnPruneMetal keeps
+// whatever is named, and the software sampler (every format, tiling, BC
+// blocks: 24 KB) stayed in each pipeline. CoD's oldest pending pipeline was
+// 82 KB of MSL, half of it runtime, still compiling after 137 s.
+inline std::string gcnNativeOnlyMetal(std::string source) {
+    const std::string check = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
+    const std::string zero = "float4(0.0f, 0.0f, 0.0f, 0.0f)";
+    for (auto at = source.find(check); at != std::string::npos; at = source.find(check, at + check.size()))
+        source.insert(at + check.size(), "\n    if (true) return " + zero + ";");
+    for (const std::string call : {"gcn_sample_software(M, t, s, unorm, u, v)", "gcn_sample_software(M, gcn_slice_at(t, at), s, unorm, u, v)"})
+        for (auto at = source.find(call); at != std::string::npos; at = source.find(call, at + zero.size())) source.replace(at, call.size(), zero);
+    return source;
+}
 // Metal compiles every function of a library's source: the prelude (47 KB:
 // the software sampler, tiling, every format) went into each pipeline, a
 // depth-only vertex program of 2 KB included. Keeps the functions (GCN_FN or

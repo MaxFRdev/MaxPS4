@@ -208,6 +208,16 @@ int main(int argc, char** argv) {
         assert(marked.find("__attribute__((noinline)) bool gcn_native_sample(") != std::string::npos);
         assert(gcnOutlineMetal(prelude, GCNOutline{}) == prelude);
     }
+    { // Native-only sampling drops the software sampler from the source, not only from the path.
+        const std::string use = "kernel void gcn_compute(uint i [[thread_position_in_grid]]) { (void)gcn_sample; }\n";
+        const std::string both = gcnPruneMetal(gcnMetalPrelude(true) + use);
+        const std::string only = gcnPruneMetal(gcnNativeOnlyMetal(gcnMetalPrelude(true)) + use);
+        assert(both.find("gcn_sample_software(") != std::string::npos);
+        assert(only.find("gcn_sample_software") == std::string::npos && only.find("gcn_slice_at") == std::string::npos);
+        assert(only.find("GCN_FN float4 gcn_sample(") != std::string::npos && only.find("bool gcn_native_sample(") != std::string::npos);
+        assert(only.find("gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)") != std::string::npos);
+        assert(only.size() < both.size() / 2);
+    }
     assert(gcnPruneMetal("GCN_FN uint f(uint a) { return a; ") == "GCN_FN uint f(uint a) { return a; ");
     {
         const std::string vsOnly = prelude + straight.source + gcnMetalComputeEntry("vs_straight");
