@@ -528,10 +528,15 @@ GCN_FN uint gcn_image_atomic(GCNMemory M, GCNRes8 t, uint x, uint y, uint kind, 
     return gcn_atomic32(M, base + (ulong(y) * pitch + x) * 4ul, kind, src, cmp);
 }
 // gcn_sample with the third coordinate: a 3D image (T# TYPE 10, colour
-// grading tables) samples its two nearest depth slices in 2D and blends them
-// (by the S#'s xy filter), clamped to its depth. Other types sample in 2D as
-// before; one gcn_sample in a loop, for the compile cost (gcn_sample_at).
+// grading tables) is never a native texture; in software it samples its two
+// nearest depth slices in 2D and blends them (by the S#'s xy filter), clamped
+// to its depth. Other types as gcn_sample. The native check runs once, on the
+// T# itself, and one gcn_sample_software sits in the slice loop: a whole
+// gcn_sample per slice (its eight-way native choice on a moved T#) made the
+// first draw of MK1's PS 1800 seven times slower on the CI's GPU.
 GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w) {
+    float4 filtered;
+    if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
     uint depth = (t.d[3] >> 28) == 10u ? (t.d[4] & 0x1fffu) + 1u : 1u;
     bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
@@ -545,7 +550,7 @@ GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u,
         int slice = first + int(n);
         uint at = slice <= 0 ? 0u : uint(slice) >= depth ? depth - 1u : uint(slice);
         float weight = taps == 1u ? 1.0f : n == 0u ? 1.0f - blend : blend;
-        float4 c = gcn_sample(M, gcn_slice_at(t, at), s, unorm, u, v);
+        float4 c = gcn_sample_software(M, gcn_slice_at(t, at), s, unorm, u, v);
         for (uint q = 0u; q < 4u; ++q) r[q] += weight * c[q];
     }
     return r;

@@ -73,8 +73,8 @@ int main() {
         };
         auto nativeOnly = [](std::string source) { // as the renderer's nativeSamplesOnly
             const std::string sample = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
-            const auto at = source.find(sample);
-            if (at != std::string::npos) source.insert(at + sample.size(), "\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+            for (auto at = source.find(sample); at != std::string::npos; at = source.find(sample, at + sample.size()))
+                source.insert(at + sample.size(), "\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
             return source;
         };
         struct Case { const char* name; std::string source; bool fragment; bool size; bool trial = false; };
