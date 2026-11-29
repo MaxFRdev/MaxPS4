@@ -1907,6 +1907,8 @@ MTLClearColor PM4MetalRenderer::fastClearColour(unsigned format, unsigned number
 MTLPixelFormat PM4MetalRenderer::targetFormat(unsigned format, unsigned number, unsigned swap) {
     if (format == 0xa && swap == 1) // 8_8_8_8 with COMP_SWAP ALT: BGRA in memory.
         return number == 0 ? MTLPixelFormatBGRA8Unorm : number == 6 ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatInvalid;
+    if (format == 0x9 && swap == 1) // 2_10_10_10 with COMP_SWAP ALT: B in the low 10 bits (G-buffer normals).
+        return number == 0 ? MTLPixelFormatBGR10A2Unorm : MTLPixelFormatInvalid;
     if (swap != 0) return MTLPixelFormatInvalid;
     // Integer targets (NUMBER_TYPE 4 uint, 5 sint): the program's raw bits.
     if (number == 4 || number == 5) {
