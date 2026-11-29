@@ -225,6 +225,7 @@ struct GameMetalState {
                        std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>{}), device(device),
           queue([device newCommandQueue]), displayEvent([device newSharedEvent]), nativeTextures(nativeTextures) {
         collector.depthOnlyDraws = true; // Depth pre-passes and clears reach the renderer.
+        renderer.manySamples = 1; // Every textured program native only: see PM4MetalRenderer::manySamples.
         collector.otherTargetFormats = true; // 16-bit float and other targets too.
     }
 };

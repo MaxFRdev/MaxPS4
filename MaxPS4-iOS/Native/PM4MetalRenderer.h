@@ -80,7 +80,11 @@ public:
     // the Metal compile slow, and CoD's libraries queued by the hundred (547
     // waiting in a mission); native textures now cover almost every T# (64475
     // bound, 2252 refused), so only single-sample programs keep the fallback.
-    static constexpr std::size_t manySamples = 2;
+    // The game sets 1 (PM4GameMetalBridge): with 2D macro tiling and BC6H
+    // native too (300 refused of 97132), CoD's single-sample programs were the
+    // slow ones, one of 39 words still waiting after 134 s, its 42 KB of Metal
+    // half software sampler. Linear BC1-5 then decode on the CPU (nativeTexture).
+    std::size_t manySamples = 2;
     unsigned nativeOnlyPrograms = 0;
     void listCostly(std::uint64_t address); // Adds a program's words to programListings, once.
     const std::string& lastDispatchNote() const { return lastDispatchNote_; }
