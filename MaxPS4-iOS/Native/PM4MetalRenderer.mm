@@ -538,7 +538,7 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     const unsigned ldsBytes = ((c.rsrc2 >> 15) & 0x1ff) * 512;
     if (cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength)
         { fail("compute LDS of " + std::to_string(ldsBytes) + " bytes, over Metal's threadgroup memory"); return nil; }
-    id<MTLLibrary> library = this->library(gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds), outline)));
+    id<MTLLibrary> library = this->library(gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true), outline)));
     if (!library) return nil;
     NSError* failure = nil;
     id<MTLComputePipelineState> state = [device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"]
@@ -788,6 +788,11 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     if (total > (256ull << 20)) return fail("compute reads more than 256 MiB");
     id<MTLBuffer> memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
     if (!memory) return fail("compute memory buffer");
+    // One bit per 4 KiB page of `memory`, set by the kernel's stores: only those go back.
+    const std::uint64_t dirtyBytes = std::max<std::uint64_t>(((std::max<std::uint64_t>(total, 256) + 4095) / 4096 + 31) / 32 * 4, 16);
+    id<MTLBuffer> dirty = uploadBuffer(dirtyBytes, commands);
+    if (!dirty) return fail("compute page buffer");
+    std::memset(dirty.contents, 0, dirtyBytes);
     DispatchState dispatchState{};
     const auto copyStarted = std::chrono::steady_clock::now();
     std::uint64_t offset = 0;
@@ -842,7 +847,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     for (const auto& span : guestWrites) {
         std::uint64_t at = 0;
         if (!locate(span.base, span.size, at)) return fail("compute guest write is outside copied memory ranges");
-        pending.push_back({span.base, span.size, std::size_t(at), memory});
+        pending.push_back({span.base, span.size, std::size_t(at), memory, dirty});
     }
     if (!pending.empty() && !writeGuest_) return fail("compute guest-memory writeback is unavailable");
     if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
@@ -868,6 +873,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         [compute setThreadgroupMemoryLength:(16 + lds->second + 15) & ~15u atIndex:0];
     }
     [compute setBytes:&dispatchState length:sizeof dispatchState atIndex:1];
+    [compute setBuffer:dirty offset:0 atIndex:2];
     [compute dispatchThreadgroups:MTLSizeMake(c.groups[0], c.groups[1], c.groups[2])
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
     [compute endEncoding];
@@ -922,7 +928,24 @@ bool PM4MetalRenderer::writebackGuestWrites() {
     if (pendingGuestWrites_.empty()) return true;
     if (!writeGuest_) return fail("compute guest-memory writeback is unavailable");
     const auto writeStarted = std::chrono::steady_clock::now();
-    for (const auto& write : pendingGuestWrites_) {
+    // Only the runs of pages the kernel stored to (PendingGuestWrite::dirty).
+    std::vector<PendingGuestWrite> runs;
+    for (const auto& whole : pendingGuestWrites_) {
+        if (!whole.size) continue;
+        if (!whole.dirty) { runs.push_back(whole); continue; }
+        const auto* bits = static_cast<const std::uint32_t*>(whole.dirty.contents);
+        auto stored = [&](std::uint64_t page) { return ((bits[page >> 5] >> (page & 31)) & 1) != 0; };
+        const std::uint64_t end = whole.offset + whole.size, lastPage = (end - 1) >> 12;
+        for (std::uint64_t page = whole.offset >> 12; page <= lastPage;) {
+            if (!stored(page)) { ++page; continue; }
+            std::uint64_t last = page;
+            while (last < lastPage && stored(last + 1)) ++last;
+            const std::uint64_t from = std::max(page << 12, whole.offset), to = std::min((last + 1) << 12, end);
+            runs.push_back({whole.address + (from - whole.offset), to - from, from, whole.buffer, nil});
+            page = last + 1;
+        }
+    }
+    for (const auto& write : runs) {
         const auto* source = static_cast<const std::uint8_t*>(write.buffer.contents) + write.offset;
         writebackBytes += write.size;
         std::uint64_t failedAddress = write.address;

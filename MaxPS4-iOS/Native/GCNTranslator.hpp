@@ -1220,10 +1220,15 @@ inline GCNTranslation translateGCN(const GCNMemory& memory, std::uint64_t entry,
 // With `lds` (GCNTranslation::lds): threadgroup memory 0 holds 16 bytes for
 // gcn_group_any, then the program's LDS, of `ldsBytes` (the state's last
 // 32-bit word before the ranges) bytes.
-inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false) {
+// `dirty`: buffer(2) holds one bit per 4 KiB page of the memory buffer, set
+// by the kernel's stores (GCNMemory::dirty): only those pages go back to
+// guest memory, not every buffer the kernel may store to (CoD's kernels
+// copied 16 MiB back each, 252 GB in a session).
+inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false) {
     return "struct GCNDispatchState { ulong base; ulong size; uint user[16]; uint userCount; uint rsrc2; uint rangeCount; uint ldsBytes; ulong ranges[48]; };\n"
            "kernel void gcn_compute(uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]],\n"
            "    device uchar* mem [[buffer(0)]], constant GCNDispatchState& D [[buffer(1)]]" +
+           std::string(dirty ? ", device atomic_uint* gcn_dirty [[buffer(2)]]" : "") +
            std::string(lds ? ", threadgroup atomic_uint* gcn_group [[threadgroup(0)]]" : "") + ") {\n"
            "    GCNLane L; gcn_lane_init(L);\n"
            "    uint n = min(D.userCount, 16u);\n"
@@ -1232,7 +1237,8 @@ inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = fals
            "    if ((D.rsrc2 & 0x100u) != 0u && n < 20u) L.user[n++] = group.y;\n"
            "    if ((D.rsrc2 & 0x200u) != 0u && n < 20u) L.user[n++] = group.z;\n"
            "    L.vinit[0] = local.x; L.vinit[1] = local.y; L.vinit[2] = local.z;\n"
-           "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n"
+           "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n" +
+           std::string(dirty ? "    M.dirty = gcn_dirty;\n" : "") +
            "    " + name + (lds ? "(L, M, Q, gcn_group + 4, D.ldsBytes);\n}\n" : "(L, M, Q);\n}\n");
 }
 
@@ -1317,6 +1323,7 @@ struct GCNMemory { device const uchar* p; ulong base; ulong size; constant ulong
 #endif
     GCNSlots s;
     constant uint* u; // The draw's table of scalar values, or null.
+    device atomic_uint* dirty; // A kernel's stored pages, one bit per 4 KiB (gcnMetalComputeEntry), or null.
 };
 GCN_FN device const uchar* gcn_at(GCNMemory M, ulong o) {
     uint k = uint(o >> 48); o &= 0xfffffffffffful;
@@ -1483,7 +1490,19 @@ GCN_FN uint gcn_packed32(GCNMemory M, ulong o) { return *(device const uint*)gcn
 GCN_FN uint gcn_packed16(GCNMemory M, ulong o) { return uint(*(device const ushort*)gcn_at(M, o)); }
 GCN_FN uint gcn_packed8(GCNMemory M, ulong o) { return uint(*gcn_at(M, o)); }
 // Stores, from compute kernels only, whose memory buffer (never a slot) is writable.
-GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 4ul, o)) *(device uint*)(M.p + o) = v; }
+// The pages of `n` bytes stored at memory-buffer offset `o` (gcnMetalComputeEntry's
+// `dirty`): read first, most stores land on a page already marked.
+GCN_FN void gcn_mark_page(device atomic_uint* dirty, uint page) {
+    device atomic_uint* word = dirty + (page >> 5);
+    const uint bit = 1u << (page & 31u);
+    if ((atomic_load_explicit(word, memory_order_relaxed) & bit) == 0u) atomic_fetch_or_explicit(word, bit, memory_order_relaxed);
+}
+GCN_FN void gcn_mark(GCNMemory M, ulong o, ulong n) {
+    if (!M.dirty) return;
+    gcn_mark_page(M.dirty, uint(o >> 12));
+    if (((o + n - 1ul) >> 12) != (o >> 12)) gcn_mark_page(M.dirty, uint((o + n - 1ul) >> 12));
+}
+GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 4ul, o)) { *(device uint*)(M.p + o) = v; gcn_mark(M, o, 4ul); } }
 // A 32-bit atomic on guest memory (compute kernels: their memory buffer is
 // writable), the value before it returned; 0 and nothing done outside the
 // draw's ranges or unaligned. `kind`: GCNAtomic (see gcn_buffer_atomic).
@@ -1491,6 +1510,7 @@ GCN_FN float gcn_atomic_float(uint kind, float old, float src) { return kind == 
 GCN_FN uint gcn_atomic32(GCNMemory M, ulong a, uint kind, uint src, uint cmp) {
     ulong o = 0ul;
     if ((a & 3ul) != 0ul || !gcn_locate(M, a, 4ul, o) || (o >> 48) != 0ul) return 0u;
+    gcn_mark(M, o, 4ul);
     device atomic_uint* p = (device atomic_uint*)(M.p + o);
     device atomic_int* q = (device atomic_int*)(M.p + o);
     switch (kind) {
@@ -1520,8 +1540,8 @@ GCN_FN uint gcn_atomic32(GCNMemory M, ulong a, uint kind, uint src, uint cmp) {
     }
     return old;
 }
-GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 2ul, o)) *(device ushort*)(M.p + o) = ushort(v); }
-GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 1ul, o)) *(device uchar*)(M.p + o) = uchar(v); }
+GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 2ul, o)) { *(device ushort*)(M.p + o) = ushort(v); gcn_mark(M, o, 2ul); } }
+GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 1ul, o)) { *(device uchar*)(M.p + o) = uchar(v); gcn_mark(M, o, 1ul); } }
 #if GCN_NATIVE_TEXTURES
 // Which of the draw's Metal textures (0 to 7) views T# `t`, or -1. The CPU
 // binds only T#s it can serve (nativeTexture): any format it bound matches.

@@ -430,7 +430,8 @@ private:
     bool untranslated_ = false; // the last pipeline() call met a program it cannot translate
     std::set<std::pair<std::uint64_t, std::uint64_t>> untranslatedPrograms_; // (VS, PS)
     std::string lastDispatchNote_;
-    struct PendingGuestWrite { std::uint64_t address, size, offset; id<MTLBuffer> buffer; };
+    // `dirty`: the kernel's stored pages of `buffer`, one bit per 4 KiB (gcnMetalComputeEntry).
+    struct PendingGuestWrite { std::uint64_t address, size, offset; id<MTLBuffer> buffer; id<MTLBuffer> dirty; };
     std::vector<PendingGuestWrite> pendingGuestWrites_;
     bool flushWanted_ = false;
     // Whether [base, base + size) meets a pending store; if so flushWanted_ is set.

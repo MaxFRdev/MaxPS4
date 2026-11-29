@@ -61,6 +61,44 @@ int main() {
         if (different) { std::printf("FAIL GCN compute on Metal: %zu bytes differ from the interpreter\n", different); return 1; }
         assert(gpu[computeImage + 4 * (8 + 1) + 2 - Arena::start] == 32);
         std::puts("PASS GCN compute on Metal: buffer and image stores match the interpreter");
+        // The renderer's entry marks the 4 KiB pages its stores reach (buffer 2):
+        // the stored image's page, and not the pages the kernel only reads.
+        {
+            const std::string marked = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_copy", false, true);
+            id<MTLLibrary> pages = [device newLibraryWithSource:[NSString stringWithUTF8String:marked.c_str()] options:nil error:&error];
+            if (!pages) { std::printf("FAIL MSL with pages: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLComputePipelineState> paged = [device newComputePipelineStateWithFunction:[pages newFunctionWithName:@"gcn_compute"] error:&error];
+            if (!paged) { std::printf("FAIL pipeline with pages: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLBuffer> fresh = [device newBufferWithBytes:translated.bytes.data() length:translated.bytes.size() options:MTLResourceStorageModeShared];
+            const std::size_t pageCount = (translated.bytes.size() + 4095) / 4096;
+            id<MTLBuffer> bits = [device newBufferWithLength:std::max<std::size_t>((pageCount + 31) / 32 * 4, 16) options:MTLResourceStorageModeShared];
+            std::memset(bits.contents, 0, bits.length);
+            id<MTLCommandBuffer> run = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+            [stage setComputePipelineState:paged];
+            [stage setBuffer:fresh offset:0 atIndex:0];
+            [stage setBytes:&dispatch length:sizeof dispatch atIndex:1];
+            [stage setBuffer:bits offset:0 atIndex:2];
+            [stage dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [stage endEncoding];
+            [run commit];
+            [run waitUntilCompleted];
+            if (run.error) { std::printf("FAIL GPU with pages: %s\n", run.error.localizedDescription.UTF8String); return 1; }
+            const auto* word = static_cast<const std::uint32_t*>(bits.contents);
+            auto pageStored = [&](std::uint64_t address) { const std::uint64_t page = (address - Arena::start) >> 12; return ((word[page >> 5] >> (page & 31)) & 1) != 0; };
+            std::size_t storedPages = 0, changedPages = 0;
+            for (std::size_t page = 0; page < pageCount; ++page) {
+                storedPages += (word[page >> 5] >> (page & 31)) & 1;
+                bool changed = false;
+                for (std::size_t k = page * 4096; k < std::min(translated.bytes.size(), (page + 1) * 4096); ++k)
+                    changed = changed || static_cast<const std::uint8_t*>(fresh.contents)[k] != translated.bytes[k];
+                if (changed && !((word[page >> 5] >> (page & 31)) & 1)) { std::printf("FAIL page %zu changed but not marked\n", page); return 1; }
+                changedPages += changed;
+            }
+            assert(pageStored(computeImage + 4 * (8 + 1) + 2) && !pageStored(computeCS));
+            assert(changedPages > 0 && storedPages >= changedPages && storedPages < pageCount);
+            std::printf("PASS GCN compute marks its stored pages: %zu of %zu (%zu changed)\n", storedPages, pageCount, changedPages);
+        }
         // Three-operand integer instructions on hashed values, one thread per
         // 64-byte record: the kernel must store what the interpreter stores.
         {
