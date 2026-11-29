@@ -155,8 +155,8 @@ struct GameMetalState {
         if (renderer.untranslatedDraws)
             native = [NSString stringWithFormat:@"\nProgrammes non traduits : %u dessins écartés · dernier : %@ · par raison :%@%@",
                 renderer.untranslatedDraws, U(renderer.lastUntranslated), U(renderer.untranslatedSummary()), native];
-        native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot, %u pour une lecture) · remplissages %u (%u refus%@%@) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%@%@%@",
-            barriers, mostBarriers, renderer.flushesWanted, renderer.fillsDone, renderer.fillsRefused, U(renderer.fillRefusal.empty() ? "" : ", dernier : "), U(renderer.fillRefusal), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20),
+        native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot, %u pour une lecture) · remplissages %u (%u refus%@%@) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio, %u zones en place) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%@%@%@",
+            barriers, mostBarriers, renderer.flushesWanted, renderer.fillsDone, renderer.fillsRefused, U(renderer.fillRefusal.empty() ? "" : ", dernier : "), U(renderer.fillRefusal), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20), renderer.computeInPlace(),
             renderer.writebackMs, double(renderer.writebackBytes) / (1 << 20), batches, slowBatches,
             U(programCosts.empty() ? "" : "\nGPU par programme, un lot :"), U(programCosts), native];
         native = [NSString stringWithFormat:@"\nDerniers dessins dans l'image affichée 0x%llx :%@%@",

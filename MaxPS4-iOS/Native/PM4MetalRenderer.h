@@ -520,6 +520,17 @@ private:
     std::map<std::uint64_t, int> fillPrograms_;
     std::map<std::uint32_t, id<MTLBuffer>> fills_; // Immutable, by fill value.
     id<MTLCommandBuffer> sharedOwner_ = nil;
+    // Large ranges a kernel reads and stores in place (dispatch): guest
+    // memory itself through hostView, page aligned, one buffer per range and
+    // command buffer. No copy in (CoD's skinning kernels copied a 26 MB
+    // vertex buffer each, 385 GB in a session) and nothing to write back.
+    std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> hostRanges_;
+    id<MTLCommandBuffer> hostOwner_ = nil;
+    Shared hostRange(std::uint64_t base, std::uint64_t size, id<MTLCommandBuffer> commands);
+    unsigned computeRangesInPlace = 0;
+public:
+    unsigned computeInPlace() const { return computeRangesInPlace; }
+private:
     Shared sharedRange(std::uint64_t base, std::uint64_t size, bool texture, id<MTLCommandBuffer> commands);
     // Guest [address, address + size) into `out`; unreadable pages read as zero.
     void copyGuest(std::uint64_t address, std::uint8_t* out, std::uint64_t size) const;

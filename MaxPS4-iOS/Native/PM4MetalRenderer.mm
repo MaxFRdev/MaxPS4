@@ -783,8 +783,25 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     id<MTLComputePipelineState> state = kernel(c);
     if (!state) return false;
     if (tx * ty * tz > state.maxTotalThreadsPerThreadgroup) return fail("threads per group");
+    // Large ranges in place (hostRanges_), unless a colour target or an image
+    // the kernel stores lies in them: those live in their textures, copied in
+    // and out of the kernel's own buffer, never into guest memory.
+    auto holdsImage = [&](const PM4Range& r) {
+        for (const auto& [address, target] : targets_)
+            if (target.texture && address < r.base + r.size &&
+                r.base < address + std::uint64_t(target.texture.width) * target.texture.height * bytesPerPixel(target.texture.pixelFormat)) return true;
+        for (const auto& o : outputs)
+            if (o.base < r.base + r.size && r.base < o.base + std::uint64_t(o.pitch) * o.height * bytesPerPixel(o.format)) return true;
+        return false;
+    };
+    Shared placed[16] = {};
+    id<MTLBuffer> slotBuffers[slotCount] = {};
+    unsigned slotsUsed = 0;
+    for (std::size_t k = 0; k < ranges.size() && k < 16 && hostView; ++k)
+        if (ranges[k].size >= sharedRangeBytes && slotsUsed < slotCount && !holdsImage(ranges[k]))
+            if ((placed[k] = hostRange(ranges[k].base, ranges[k].size, commands)).buffer) slotBuffers[slotsUsed++] = placed[k].buffer;
     std::uint64_t total = 0;
-    for (const auto& r : ranges) total += r.size + 255;
+    for (std::size_t k = 0; k < ranges.size(); ++k) if (!placed[k].buffer) total += ranges[k].size + 255;
     if (total > (256ull << 20)) return fail("compute reads more than 256 MiB");
     id<MTLBuffer> memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
     if (!memory) return fail("compute memory buffer");
@@ -797,11 +814,12 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     const auto copyStarted = std::chrono::steady_clock::now();
     std::uint64_t offset = 0;
     auto* bytes = static_cast<std::uint8_t*>(memory.contents);
-    for (std::size_t k = 0; k < ranges.size(); ++k) {
-        offset += (ranges[k].base - offset) & 255;
-        copyGuest(ranges[k].base, bytes + offset, ranges[k].size);
+    for (std::size_t k = 0, slot = 0; k < ranges.size(); ++k) {
         dispatchState.ranges[3 * k] = ranges[k].base;
         dispatchState.ranges[3 * k + 1] = ranges[k].size;
+        if (placed[k].buffer) { dispatchState.ranges[3 * k + 2] = std::uint64_t(++slot) << 48 | placed[k].offset; ++computeRangesInPlace; continue; }
+        offset += (ranges[k].base - offset) & 255;
+        copyGuest(ranges[k].base, bytes + offset, ranges[k].size);
         dispatchState.ranges[3 * k + 2] = offset;
         offset += ranges[k].size;
     }
@@ -847,7 +865,9 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     for (const auto& span : guestWrites) {
         std::uint64_t at = 0;
         if (!locate(span.base, span.size, at)) return fail("compute guest write is outside copied memory ranges");
-        pending.push_back({span.base, span.size, std::size_t(at), memory, dirty});
+        // Stored in place: nothing to copy back, but readers still wait for the kernel.
+        if (at >> 48) pending.push_back({span.base, span.size, 0, nil, nil});
+        else pending.push_back({span.base, span.size, std::size_t(at), memory, dirty});
     }
     if (!pending.empty() && !writeGuest_) return fail("compute guest-memory writeback is unavailable");
     if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
@@ -874,6 +894,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     }
     [compute setBytes:&dispatchState length:sizeof dispatchState atIndex:1];
     [compute setBuffer:dirty offset:0 atIndex:2];
+    for (unsigned k = 0; k < slotCount; ++k) [compute setBuffer:slotBuffers[k] ? slotBuffers[k] : memory offset:0 atIndex:5 + k];
     [compute dispatchThreadgroups:MTLSizeMake(c.groups[0], c.groups[1], c.groups[2])
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
     [compute endEncoding];
@@ -931,7 +952,7 @@ bool PM4MetalRenderer::writebackGuestWrites() {
     // Only the runs of pages the kernel stored to (PendingGuestWrite::dirty).
     std::vector<PendingGuestWrite> runs;
     for (const auto& whole : pendingGuestWrites_) {
-        if (!whole.size) continue;
+        if (!whole.size || !whole.buffer) continue; // stored in place
         if (!whole.dirty) { runs.push_back(whole); continue; }
         const auto* bits = static_cast<const std::uint32_t*>(whole.dirty.contents);
         auto stored = [&](std::uint64_t page) { return ((bits[page >> 5] >> (page & 31)) & 1) != 0; };
@@ -1005,6 +1026,20 @@ void PM4MetalRenderer::copyGuest(std::uint64_t address, std::uint8_t* out, std::
         if (!code_.read(address + done, out + done, chunk)) std::memset(out + done, 0, chunk);
         done += chunk;
     }
+}
+
+PM4MetalRenderer::Shared PM4MetalRenderer::hostRange(std::uint64_t base, std::uint64_t size, id<MTLCommandBuffer> commands) {
+    if (commands != hostOwner_) { hostRanges_.clear(); hostOwner_ = commands; }
+    const auto found = hostRanges_.find({base, size});
+    if (found != hostRanges_.end()) return found->second;
+    Shared shared{nil, 0};
+    const std::uint64_t page = getpagesize(), start = base & ~(page - 1), end = (base + size + page - 1) & ~(page - 1);
+    const void* host = hostView ? hostView(start, end - start) : nullptr;
+    if (host && reinterpret_cast<std::uintptr_t>(host) % page == 0)
+        shared = {[device_ newBufferWithBytesNoCopy:const_cast<void*>(host) length:end - start
+                                            options:MTLResourceStorageModeShared deallocator:nil], base - start};
+    if (shared.buffer) hostRanges_[{base, size}] = shared;
+    return shared;
 }
 
 PM4MetalRenderer::Shared PM4MetalRenderer::sharedRange(std::uint64_t base, std::uint64_t size, bool texture,

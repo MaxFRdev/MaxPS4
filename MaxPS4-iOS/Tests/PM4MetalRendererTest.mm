@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <atomic>
 #include <tuple>
 #include <dispatch/dispatch.h>
@@ -914,6 +915,52 @@ int main() {
         if (![barrier.report containsString:@"remplissages 3 "]) std::printf("FAIL multiplying fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"remplissages 3 "]);
         std::puts("PASS fill dispatches reach guest memory and targets without a kernel");
+        // A kernel's large range (1 MiB and more) is read and stored in place,
+        // in the host memory under guest memory (hostView): the same records
+        // as through a copy, and nothing written back.
+        {
+            constexpr std::uint64_t placedDestination = 0x200000;
+            std::uint32_t sgprs[16]; std::memcpy(sgprs, computeSgprs, sizeof sgprs);
+            sgprs[4] = std::uint32_t(placedDestination); sgprs[6] = 0x40000; // 1 MiB of 4-byte records
+            PM4Dispatch c;
+            c.program = computeCS; std::memcpy(c.user, sgprs, sizeof sgprs); c.userCount = 16; c.rsrc2 = 0xa0;
+            c.threads[0] = 32; c.threads[1] = c.threads[2] = 1; c.groups[0] = 2; c.groups[1] = c.groups[2] = 1;
+            Arena copiedArena, placedArena;
+            for (Arena* a : {&copiedArena, &placedArena}) { a->bytes.resize(0x400000); loadComputeCS(*a); }
+            auto run = [&](PM4MetalRenderer& renderer) {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                const bool ran = renderer.dispatch(c, commands);
+                if (!ran) std::printf("FAIL dispatch: %s\n", renderer.error.c_str());
+                assert(ran);
+                [commands commit]; [commands waitUntilCompleted];
+                assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+                assert(renderer.writebackGuestWrites());
+            };
+            Arena* copiedMemory = &copiedArena;
+            PM4MetalRenderer copying(device, copiedArena.memory, nil, 0, false,
+                [copiedMemory](std::uint64_t a, const void* d, std::size_t n, std::uint64_t*) -> std::int32_t { return copiedMemory->memory.write(a, d, n) ? 0 : -1; });
+            run(copying);
+            assert(copying.computeInPlace() == 0);
+            const std::size_t page = getpagesize(), hostBytes = placedArena.bytes.size();
+            void* host = nullptr;
+            assert(posix_memalign(&host, page, hostBytes) == 0);
+            std::memcpy(host, placedArena.bytes.data(), hostBytes);
+            std::atomic<unsigned> writtenBack{0}; auto* writes = &writtenBack;
+            PM4MetalRenderer placing(device, placedArena.memory, nil, 0, false,
+                [writes](std::uint64_t, const void*, std::size_t n, std::uint64_t*) -> std::int32_t { *writes += unsigned(n); return 0; });
+            placing.hostView = [host, hostBytes](std::uint64_t a, std::size_t n) -> const void* {
+                return a >= Arena::start && a - Arena::start + n <= hostBytes ? static_cast<std::uint8_t*>(host) + (a - Arena::start) : nullptr;
+            };
+            run(placing);
+            if (placing.computeInPlace() != 1) std::printf("FAIL %u ranges in place\n", placing.computeInPlace());
+            assert(placing.computeInPlace() == 1 && writtenBack.load() == 0);
+            const std::uint8_t* stored = static_cast<const std::uint8_t*>(host) + (placedDestination - Arena::start);
+            const std::uint8_t* expected = copiedArena.bytes.data() + (placedDestination - Arena::start);
+            assert(std::any_of(expected, expected + 4 * 64, [](std::uint8_t b) { return b != 0; }));
+            assert(std::memcmp(stored, expected, 4 * 64) == 0);
+            free(host);
+            std::puts("PASS a kernel stores its large range in place: the same records, nothing copied back");
+        }
         // An unreadable stream is left out and reported; the game keeps running
         // (40a2d326: CoD's loading screens ended on one unreadable draw).
         const uint32_t bad[]={0};

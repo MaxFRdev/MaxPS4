@@ -79,6 +79,7 @@ int main() {
             [stage setBuffer:fresh offset:0 atIndex:0];
             [stage setBytes:&dispatch length:sizeof dispatch atIndex:1];
             [stage setBuffer:bits offset:0 atIndex:2];
+            for (unsigned k = 5; k <= 10; ++k) [stage setBuffer:fresh offset:0 atIndex:k]; // slots, unused (offsets have no slot bits)
             [stage dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
             [stage endEncoding];
             [run commit];
