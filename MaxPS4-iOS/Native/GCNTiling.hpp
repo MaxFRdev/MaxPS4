@@ -80,4 +80,28 @@ inline std::uint64_t gcnSurfaceBytes(unsigned tiling, unsigned pitch, unsigned h
     if (!gcnMicroTiled(tiling)) return std::uint64_t(pitch) * height * bytes;
     return std::uint64_t((pitch + 7) >> 3) * ((height + 7) >> 3) * 64 * bytes;
 }
+// 3D images (T# TYPE 10): element (x, y, z). Tile mode 19 (Thick_1dThick):
+// 8x8x4 micro tiles (shadPS4's tiling.comp, thick branch), four slices to a
+// tile row; other tilings: each slice a 2D surface rounded to 256 bytes.
+inline unsigned gcnThickIndex(unsigned x, unsigned y, unsigned z, unsigned bytes) {
+    const unsigned x0 = x & 1, x1 = (x >> 1) & 1, x2 = (x >> 2) & 1, y0 = y & 1, y1 = (y >> 1) & 1, y2 = (y >> 2) & 1, z0 = z & 1, z1 = (z >> 1) & 1;
+    unsigned low;
+    if (bytes <= 2) low = x0 | y0 << 1 | x1 << 2 | y1 << 3 | z0 << 4 | z1 << 5;
+    else if (bytes == 4) low = x0 | y0 << 1 | x1 << 2 | z0 << 3 | y1 << 4 | z1 << 5;
+    else low = x0 | y0 << 1 | z0 << 2 | x1 << 3 | y1 << 4 | z1 << 5;
+    return low | x2 << 6 | y2 << 7;
+}
+inline std::uint64_t gcnSliceBytes(unsigned tiling, unsigned pitch, unsigned height, unsigned bytes) {
+    return (gcnSurfaceBytes(tiling, pitch, height, bytes) + 255) & ~std::uint64_t(255);
+}
+inline std::uint64_t gcnVolumeOffset(unsigned tiling, unsigned x, unsigned y, unsigned z, unsigned pitch, unsigned height, unsigned bytes) {
+    if (tiling != 19) return z * gcnSliceBytes(tiling, pitch, height, bytes) + gcnElementOffset(tiling, x, y, pitch, bytes);
+    const std::uint64_t tilesWide = (pitch + 7) / 8, tilesHigh = (height + 7) / 8, microBytes = 256ull * bytes;
+    return std::uint64_t(z / 4) * tilesWide * tilesHigh * microBytes + (std::uint64_t(y / 8) * tilesWide + x / 8) * microBytes +
+           std::uint64_t(gcnThickIndex(x, y, z, bytes)) * bytes;
+}
+inline std::uint64_t gcnVolumeBytes(unsigned tiling, unsigned pitch, unsigned height, unsigned depth, unsigned bytes) {
+    if (tiling != 19) return depth * gcnSliceBytes(tiling, pitch, height, bytes);
+    return std::uint64_t((depth + 3) / 4) * ((pitch + 7) / 8) * ((height + 7) / 8) * 256ull * bytes;
+}
 } // namespace maxps4::gpu

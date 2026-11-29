@@ -1618,6 +1618,39 @@ GCN_FN bool gcn_native_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, flo
     return false;
 #endif
 }
+// A 3D image (T# TYPE 10, CoD's 32x32x32 colour grading table) bound as its
+// slices side by side in one 2D texture (nativeTexture): the two slices
+// around the depth coordinate filtered by Metal's sampler, x kept inside its
+// slice, then blended (nearest: one slice).
+GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w, thread float4& value) {
+#if GCN_NATIVE_TEXTURES
+    const int k = gcn_native_match(M, t);
+    if (k < 0) return false;
+    const uint4 sd = uint4(s.d[0], s.d[1], s.d[2], s.d[3]);
+    const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
+                       k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
+    const bool usable = ((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) != 0u && all(sd == want);
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
+                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
+    if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
+    const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+    const bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
+    const float fw = float(width), fd = float(depth);
+    const float x = clamp(un ? u : u * fw, 0.5f, fw - 0.5f), y = un ? v / float(height) : v;
+    float z = (un ? w : w * fd) - (linear ? 0.5f : 0.0f);
+    const float k0 = floor(z), blend = linear ? z - k0 : 0.0f;
+    const float s0 = clamp(k0, 0.0f, fd - 1.0f), s1 = clamp(k0 + 1.0f, 0.0f, fd - 1.0f);
+    const float4 a = image.sample(q, float2((s0 * fw + x) / (fw * fd), y), level(0.0f));
+    const float4 b = image.sample(q, float2((s1 * fw + x) / (fw * fd), y), level(0.0f));
+    value = gcn_native_order(t, a + (b - a) * blend);
+    return true;
+#else
+    return false;
+#endif
+}
 // Attributes arrive interpolated by Metal: p1 is a no-op, p2 the value.
 GCN_FN float gcn_interp1(thread GCNLane& L, uint attr, uint chan, float i) { return 0.0f; }
 GCN_FN float gcn_interp2(thread GCNLane& L, uint attr, uint chan, float j, float previous) { return L.attr[min(attr, GCN_ATTRS - 1u)][chan & 3u]; }

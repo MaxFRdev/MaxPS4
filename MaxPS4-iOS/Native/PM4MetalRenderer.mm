@@ -1217,6 +1217,34 @@ id<MTLTexture> PM4MetalRenderer::thinTexture(std::uint64_t base, std::uint64_t w
     return texture;
 }
 
+id<MTLTexture> PM4MetalRenderer::volumeTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t depth,
+                                               std::uint64_t pitch, unsigned dfmt, MTLPixelFormat format, unsigned pixelBytes, unsigned tiling) {
+    if (width > pitch || width * depth > 16384 || (tiling != 8 && tiling != 13 && tiling != 19 && !gcnMacroTiled(tiling))) return nil;
+    const std::uint64_t bytes = gcnVolumeBytes(tiling, unsigned(pitch), unsigned(height), unsigned(depth), pixelBytes);
+    if (!bytes || bytes > (64ull << 20)) return nil;
+    const DecodedKey key = std::make_tuple(base, width | std::uint64_t(dfmt) << 32 | std::uint64_t(format) << 40 | std::uint64_t(tiling) << 56,
+                                           height | depth << 32);
+    std::uint64_t mark = 0;
+    if (id<MTLTexture> kept = decodedTexture(key, base, bytes, mark)) return kept;
+    Stopwatch watch{textureMs};
+    ++texturesDecoded;
+    std::vector<std::uint8_t> tiled(bytes);
+    copyGuest(base, tiled.data(), bytes);
+    const std::uint64_t rowBytes = width * depth * pixelBytes;
+    std::vector<std::uint8_t> pixels(rowBytes * height);
+    for (std::uint64_t z = 0; z < depth; ++z) for (std::uint64_t y = 0; y < height; ++y) for (std::uint64_t x = 0; x < width; ++x) {
+        const std::uint64_t at = gcnVolumeOffset(tiling, unsigned(x), unsigned(y), unsigned(z), unsigned(pitch), unsigned(height), pixelBytes);
+        std::memcpy(pixels.data() + y * rowBytes + (z * width + x) * pixelBytes, tiled.data() + at, pixelBytes);
+    }
+    auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:width * depth height:height mipmapped:NO];
+    descriptor.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> texture = [device_ newTextureWithDescriptor:descriptor];
+    if (!texture) return nil;
+    [texture replaceRegion:MTLRegionMake2D(0, 0, width * depth, height) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
+    keepDecoded(key, texture, mark, pixels.size());
+    return texture;
+}
+
 id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8>& t, id<MTLBuffer> memory, id<MTLBuffer> const* slots,
                                                const std::uint64_t* ranges, unsigned rangeCount, id<MTLTexture> drawing) {
     // dfmt 8_8_8_8 or 5_6_5 (gcn_texel_at reads both as unorm whatever the nfmt), linear tiling.
@@ -1259,6 +1287,15 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
             ++targetReads;
             return texture;
         }
+    }
+    // A 3D image (TYPE 10: CoD's 32x32x32 colour grading table in tile mode 19,
+    // refused before, so its final image read the table as zero).
+    if ((t[3] >> 28) == 10) {
+        unsigned pixelBytes = 0;
+        const MTLPixelFormat format = nativeFormat(dfmt, (t[1] >> 26) & 15, pixelBytes);
+        if (format == MTLPixelFormatInvalid) return miss(1, (t[1] >> 26) & 15);
+        id<MTLTexture> volume = volumeTexture(base, width, height, (t[4] & 0x1fff) + 1, pitch, dfmt, format, pixelBytes, (t[3] >> 20) & 31);
+        return volume ? volume : miss(4, 0);
     }
     if (dfmt >= 35 && dfmt <= 41) {
         // NFMT 0 unorm; BC4/BC5 also 1 snorm (normal maps), the others 9 sRGB.

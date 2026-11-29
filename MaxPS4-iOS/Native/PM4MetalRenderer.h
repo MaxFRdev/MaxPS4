@@ -486,6 +486,10 @@ private:
                               unsigned tiling = 13);
     id<MTLTexture> thinTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt,
                                MTLPixelFormat format, unsigned pixelBytes, unsigned tiling = 13);
+    // A 3D image (T# TYPE 10): its slices side by side in one 2D texture, as
+    // gcn_native_sample3 samples it; tile mode 19 (thick), linear or 2D tilings.
+    id<MTLTexture> volumeTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t depth, std::uint64_t pitch,
+                                 unsigned dfmt, MTLPixelFormat format, unsigned pixelBytes, unsigned tiling);
     // The Metal format a T#'s DFMT/NFMT reads as through texture2d<float>
     // (unorm or float only), and its bytes per pixel; Invalid when none.
     MTLPixelFormat nativeFormat(unsigned dfmt, unsigned nfmt, unsigned& pixelBytes) const;

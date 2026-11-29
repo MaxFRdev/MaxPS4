@@ -61,5 +61,20 @@ int main() {
         for (unsigned y = 0; y < height; y += 3) for (unsigned x = 0; x < pitch; x += 5)
             assert(gcnrt::gcn_element_offset(tiling, x, y, pitch, bytes) == gcnElementOffset(tiling, x, y, pitch, bytes));
     }
+    // 3D images: tile mode 19 (8x8x4 thick micro tiles) and the linear and
+    // 2D tilings slice by slice: every element of a volume at its own offset,
+    // inside gcnVolumeBytes; the thick order's known bits for 4-byte elements.
+    for (const unsigned bytes : {1u, 2u, 4u, 8u, 16u}) for (const unsigned tiling : {8u, 13u, 14u, 19u}) {
+        if (tiling == 14 && !gcnMacroElement(bytes)) continue;
+        const unsigned pitch = tiling == 14 ? gcnMacroTile(bytes).pitch : 16, height = tiling == 14 ? gcnMacroTile(bytes).height : 16, depth = 8;
+        const std::uint64_t total = gcnVolumeBytes(tiling, pitch, height, depth, bytes);
+        std::set<std::uint64_t> seen;
+        for (unsigned z = 0; z < depth; ++z) for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < pitch; ++x) {
+            const std::uint64_t at = gcnVolumeOffset(tiling, x, y, z, pitch, height, bytes);
+            assert(at % bytes == 0 && at + bytes <= total && seen.insert(at).second);
+        }
+    }
+    assert(gcnThickIndex(1, 0, 0, 4) == 1 && gcnThickIndex(0, 1, 0, 4) == 2 && gcnThickIndex(2, 0, 0, 4) == 4 && gcnThickIndex(0, 0, 1, 4) == 8);
+    assert(gcnVolumeOffset(19, 0, 0, 4, 32, 32, 4) == 16 * 256 * 4); // the second group of four slices after 4x4 thick tiles
     std::puts("PASS GCN 1D micro tiling: AddrLib element orders, tile rows, padding, shader and CPU agree");
 }
