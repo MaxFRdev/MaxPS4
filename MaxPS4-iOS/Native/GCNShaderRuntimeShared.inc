@@ -254,7 +254,9 @@ GCN_FN uint gcn_micro_index(uint tiling, uint x, uint y, uint bytes) {
     }
     return index;
 }
-GCN_FN ulong gcn_macro_offset(uint tiling, uint x, uint y, uint pitch, uint bytes) {
+// Out of line: inlined at every texel read it made the software sampler 70%
+// slower to compile at first draw on the CI's GPU; only macro-tiled reads call it.
+GCN_OUTLINE ulong gcn_macro_offset(uint tiling, uint x, uint y, uint pitch, uint bytes) {
     uint mp = gcn_macro_pitch(bytes); uint mh = gcn_macro_height(bytes); uint banks = gcn_macro_banks(bytes); uint bh = gcn_macro_bank_height(bytes);
     ulong element = ulong(gcn_micro_index(tiling, x, y, bytes)) * bytes;
     ulong perRow = (pitch + mp - 1u) / mp;

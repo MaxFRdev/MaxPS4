@@ -1251,6 +1251,8 @@ using namespace metal;
 #define GCN_NATIVE_TEXTURES 0
 #define GCN_THREAD thread
 #define GCN_FN inline
+// Rarely taken runtime paths kept out of line (one copy, called), for the compile cost.
+#define GCN_OUTLINE __attribute__((noinline))
 struct GCNRes8 { uint d[8]; };
 struct GCNRes4 { uint d[4]; };
 #if GCN_NATIVE_TEXTURES
@@ -1839,7 +1841,8 @@ inline std::string gcnPruneMetal(const std::string& in) {
         if (c == '#' && lineStart(i)) { i = directiveEnd(i); continue; }
         if (c == '{') ++depth;
         else if (c == '}') { if (--depth < 0) return in; }
-        else if (depth == 0 && (s.compare(i, 7, "GCN_FN ") == 0 || s.compare(i, 7, "inline ") == 0 || s.compare(i, outline.size(), outline) == 0) &&
+        else if (depth == 0 && (s.compare(i, 7, "GCN_FN ") == 0 || s.compare(i, 7, "inline ") == 0 || s.compare(i, outline.size(), outline) == 0 ||
+                                s.compare(i, 12, "GCN_OUTLINE ") == 0) &&
                  (i == 0 || !word(s[i - 1]))) {
             // An out-of-line definition: its name follows the attribute's parentheses.
             const std::size_t from = s.compare(i, outline.size(), outline) == 0 ? i + outline.size() : i;

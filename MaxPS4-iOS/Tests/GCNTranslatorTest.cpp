@@ -196,6 +196,9 @@ int main(int argc, char** argv) {
             "__attribute__((noinline)) uint gcn_used(uint a) { return a; }\n__attribute__((noinline)) uint gcn_unused(uint a) { return a; }\n"
             "kernel void gcn_compute(uint i [[thread_position_in_grid]]) { (void)gcn_used(i); }\n");
         assert(outlined.find("gcn_used(uint a)") != std::string::npos && outlined.find("gcn_unused") == std::string::npos);
+        const std::string marked = gcnPruneMetal("GCN_OUTLINE uint gcn_kept(uint a) { return a; }\nGCN_OUTLINE uint gcn_dropped(uint a) { return a; }\n"
+                                                 "kernel void gcn_compute(uint i [[thread_position_in_grid]]) { (void)gcn_kept(i); }\n");
+        assert(marked.find("gcn_kept(uint a)") != std::string::npos && marked.find("gcn_dropped") == std::string::npos);
     }
     { // gcnOutlineMetal marks the three runtime functions; the native one exists only with native textures.
         GCNOutline all; all.loads = all.software = all.native = true;

@@ -19,6 +19,7 @@
 
 #define GCN_THREAD
 #define GCN_FN inline
+#define GCN_OUTLINE inline
 
 namespace maxps4::gpu::gcnrt {
 typedef std::uint32_t uint;
