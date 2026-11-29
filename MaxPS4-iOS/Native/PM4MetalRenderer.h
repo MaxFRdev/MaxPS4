@@ -90,6 +90,14 @@ public:
     const std::string& lastDispatchNote() const { return lastDispatchNote_; }
     bool hasPendingGuestWrites() const { return !pendingGuestWrites_.empty(); }
     bool writebackGuestWrites();
+    // A compute kernel's guest-memory stores are written back once its command
+    // buffer completed, which the caller waits for. Not after every dispatch
+    // (9970 waits in a CoD session, the renderer at 1.2 images/s): when a
+    // draw or dispatch reads memory a pending store covers, encode() or
+    // dispatch() encode nothing, return false and set this; the caller waits,
+    // writes back (writebackGuestWrites) and calls again. Read once: it clears.
+    bool takeFlushWanted() { const bool wanted = flushWanted_; flushWanted_ = false; return wanted; }
+    unsigned flushesWanted = 0; // such waits, for the report
     // The draws of the current batch, described for the session report, and
     // the disassembly of the first programs drawn (VS and PS, with user SGPRs).
     std::string batchDraws, programListings;
@@ -424,6 +432,9 @@ private:
     std::string lastDispatchNote_;
     struct PendingGuestWrite { std::uint64_t address, size, offset; id<MTLBuffer> buffer; };
     std::vector<PendingGuestWrite> pendingGuestWrites_;
+    bool flushWanted_ = false;
+    // Whether [base, base + size) meets a pending store; if so flushWanted_ is set.
+    bool pendingOverlap(std::uint64_t base, std::uint64_t size);
     static MTLCompileOptions* compileOptions();
     std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernels_;
     std::map<std::pair<std::uint64_t, std::uint32_t>, std::string> kernelFailures_; // a program that cannot be a kernel: its error, once

@@ -690,6 +690,8 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     const std::uint64_t tx = std::max(1u, c.threads[0]), ty = std::max(1u, c.threads[1]), tz = std::max(1u, c.threads[2]);
     // Copies of the ranges the program addresses, as for a draw (copy mode only).
     if (guest_) return fail("compute with a guest memory window");
+    // A fill writes guest memory at once: stores still pending go back first.
+    if (!pendingGuestWrites_.empty() && fillProgram(c.program)) { flushWanted_ = true; ++flushesWanted; return false; }
     if (fillDispatch(c, commands)) return true;
     const auto& scanned = scanner_.scan(c);
     if (!scanner_.dispatchError().empty())
@@ -750,6 +752,10 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     }
     if (wanted.empty() && !scanner_.stored().empty()) return fail("compute program addresses no memory");
     if (wanted.empty()) { ++dispatchesWithoutEffect; lastDispatchNote_ = "aucune mémoire adressée"; return true; }
+    // Memory an earlier kernel stored, its results not back yet: see takeFlushWanted.
+    bool reads = false;
+    for (const auto& r : wanted) reads = reads || pendingOverlap(r.base, r.size);
+    if (reads) return false;
     // As for draws: over 16 ranges, joined across their smallest gaps, unless
     // that copies 8 MiB more than the kernel's own ranges.
     const std::vector<PM4Range> ranges = wanted.size() > 16 ? coalesceRanges(wanted, 16) : wanted;
@@ -900,6 +906,16 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     lastDispatchNote_ = note;
     pendingGuestWrites_.insert(pendingGuestWrites_.end(), pending.begin(), pending.end());
     return true;
+}
+
+bool PM4MetalRenderer::pendingOverlap(std::uint64_t base, std::uint64_t size) {
+    for (const auto& write : pendingGuestWrites_)
+        if (base < write.address + write.size && write.address < base + std::max<std::uint64_t>(size, 1)) {
+            flushWanted_ = true;
+            ++flushesWanted;
+            return true;
+        }
+    return false;
 }
 
 bool PM4MetalRenderer::writebackGuestWrites() {
@@ -1458,6 +1474,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // (up to 256 bytes) holds in the buffer: a T# base inside a merged range
         // stays aligned for a native texture view.
         const auto& scanned = [&]() -> const auto& { Stopwatch watch{scanMs}; return scanner_.scan(d); }();
+        // Memory a compute kernel stored and its results are not back yet
+        // (takeFlushWanted): the caller waits for them and encodes this again.
+        if (!pendingGuestWrites_.empty()) {
+            bool wanted = false;
+            for (const auto& r : scanned) wanted = wanted || pendingOverlap(r.base, r.size);
+            for (const auto& t : scanner_.images()) {
+                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+                const std::uint64_t rows = ((t[2] >> 14) & 0x3fff) + 1, pitch = ((t[4] >> 13) & 0x3fff) + 1, depth = (t[4] & 0x1fff) + 1;
+                wanted = wanted || pendingOverlap(image, rows * pitch * depth * 16);
+            }
+            if (wanted) { --encodedDraws; return false; }
+        }
         // The draw state holds 16 ranges: more are joined across their
         // smallest gaps (CoD's scene draws read more, and the refusal stopped
         // the whole renderer). The 256 MiB check below still bounds the copy.

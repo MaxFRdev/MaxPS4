@@ -380,6 +380,8 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             [command commit];
             [command waitUntilCompleted];
             if (gpuMs(command) >= 0) { drawCosts[program].first += gpuMs(command); ++drawCosts[program].second; }
+            // Its upload buffers are free again once it completed: pending stores go back now.
+            if (!s.renderer.writebackGuestWrites()) { s.error = s.renderer.error; barrierFailure = true; return; }
             command = [s.queue commandBuffer];
             if (!command) { s.error = "Metal command buffer allocation after a timed draw"; barrierFailure = true; return; }
             segmentEncoded = false;
@@ -394,7 +396,14 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
             if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
-            if (s.renderer.encode(draw, command)) { ++s.stats.rendered; segmentEncoded = true; if (timing) timeDraw(draw.ps); }
+            // It reads what a compute kernel stored: wait for those results, then encode it.
+            bool encoded = s.renderer.encode(draw, command);
+            if (!encoded && s.renderer.takeFlushWanted()) {
+                flushComputeWrites();
+                if (barrierFailure) return;
+                encoded = s.renderer.encode(draw, command);
+            }
+            if (encoded) { ++s.stats.rendered; segmentEncoded = true; if (timing) timeDraw(draw.ps); }
             else {
                 char where[96];
                 std::snprintf(where, sizeof where, " (VS 0x%llx, PS 0x%llx, cible 0x%llx)", (unsigned long long)draw.vs,
@@ -408,10 +417,17 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             // its state may be misread, and the next one starts afresh.
             if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
             const unsigned encodedBefore = s.renderer.dispatchesEncoded;
-            if (s.renderer.dispatch(dispatch, command)) {
+            // Its guest-memory stores go back when something reads them, or
+            // at the end of the submission (PM4MetalRenderer::takeFlushWanted).
+            bool ran = s.renderer.dispatch(dispatch, command);
+            if (!ran && s.renderer.takeFlushWanted()) {
+                flushComputeWrites();
+                if (barrierFailure) return;
+                ran = s.renderer.dispatch(dispatch, command);
+            }
+            if (ran) {
                 ++s.computeRun;
                 if (s.renderer.dispatchesEncoded != encodedBefore) segmentEncoded = true;
-                if (s.renderer.hasPendingGuestWrites()) flushComputeWrites();
             }
             else {
                 ++s.computeRefused; s.computeError = s.renderer.error;
@@ -420,6 +436,8 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 if (s.computeReasons.size() < 32 || s.computeReasons.count(reason)) ++s.computeReasons[reason];
             }
         });
+        // Stores still pending go back before the queue retires the submission's labels.
+        if (!barrierFailure && s.renderer.hasPendingGuestWrites()) flushComputeWrites();
         s.enter(4);
         s.renderer.endBatch();
         if (!s.renderer.batchDraws.empty()) s.lastDraws = s.renderer.batchDraws;
