@@ -521,9 +521,16 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     const auto key = std::make_pair(c.program, c.rsrc2);
     const auto found = kernels_.find(key);
     if (found != kernels_.end()) return found->second;
+    // Refused once, refused again: not translated at every dispatch (CoD's
+    // missions retranslated one 8176 times).
+    if (const auto failed = kernelFailures_.find(key); failed != kernelFailures_.end()) { fail(failed->second); return nil; }
+    struct Remember {
+        PM4MetalRenderer& r; std::pair<std::uint64_t, std::uint32_t> key; bool done = false;
+        ~Remember() { if (!done && !r.error.empty()) r.kernelFailures_[key] = r.error; }
+    } remember{*this, key};
     GCNTranslateOptions options;
     options.stage = GCNStage::compute; options.name = "cs_program"; options.userCount = c.userCount;
-    options.maxInstructions = 1024;
+    // The translator's own limit: 1024 refused CoD's larger kernels (lighting, post-processing).
     for (unsigned k = 0; k < 16; ++k) options.userData[k] = c.user[k];
     compiling = 3;
     const auto cs = translateGCN(code_, c.program, options);
@@ -542,6 +549,7 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     if (cs.lds) { ldsKernels_[key] = ldsBytes; ++ldsKernelsBuilt; }
     if (kernelsBuilt <= 4) listProgram("CS", c.program, c.user, c.userCount, true);
     kernels_[key] = state;
+    remember.done = true;
     return state;
 }
 

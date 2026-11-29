@@ -422,6 +422,7 @@ private:
     std::vector<PendingGuestWrite> pendingGuestWrites_;
     static MTLCompileOptions* compileOptions();
     std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernels_;
+    std::map<std::pair<std::uint64_t, std::uint32_t>, std::string> kernelFailures_; // a program that cannot be a kernel: its error, once
     // Kernels using LDS (GCNTranslation::lds), with its size in bytes (from
     // COMPUTE_PGM_RSRC2.LDS_SIZE, 512-byte units): threadgroup memory 0.
     std::map<std::pair<std::uint64_t, std::uint32_t>, unsigned> ldsKernels_;
