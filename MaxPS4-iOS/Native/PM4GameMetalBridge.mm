@@ -97,6 +97,9 @@ struct GameMetalState {
     // Waits for compute results inside submissions, and how long batches took.
     unsigned barriers = 0, batchBarriers = 0, mostBarriers = 0, batches = 0, slowBatches = 0;
     double barrierMs = 0;
+    // Where the submissions' time goes: the whole collector pass, and inside
+    // it the draw and dispatch callbacks (encoding, copies, waits included).
+    double executeMs = 0, drawCallMs = 0, dispatchCallMs = 0;
     std::string programCosts; // GPU time per pixel program in the last timed batch.
     Clock::time_point nextTiming{};
     bool programProfiling = false;
@@ -155,6 +158,8 @@ struct GameMetalState {
         if (renderer.untranslatedDraws)
             native = [NSString stringWithFormat:@"\nProgrammes non traduits : %u dessins écartés · dernier : %@ · par raison :%@%@",
                 renderer.untranslatedDraws, U(renderer.lastUntranslated), U(renderer.untranslatedSummary()), native];
+        native = [NSString stringWithFormat:@"\nSoumissions : %.0f ms en tout · lecture des commandes %.0f ms · dessins %.0f ms · calculs %.0f ms (attentes comprises)%@",
+            executeMs, std::max(0.0, executeMs - drawCallMs - dispatchCallMs), drawCallMs, dispatchCallMs, native];
         native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot, %u pour une lecture, %u lectures en place sans attente) · remplissages %u (%u refus%@%@) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio, %u zones en place) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%@%@%@",
             barriers, mostBarriers, renderer.flushesWanted, renderer.readsInPlace, renderer.fillsDone, renderer.fillsRefused, U(renderer.fillRefusal.empty() ? "" : ", dernier : "), U(renderer.fillRefusal), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20), renderer.computeInPlace(),
             renderer.writebackMs, double(renderer.writebackBytes) / (1 << 20), batches, slowBatches,
@@ -391,7 +396,9 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.phaseDraw = 0; s.phasePS = 0;
         s.batchBarriers = 0;
         s.enter(3);
+        const auto executeStarted = Clock::now();
         s.collector.execute(words, count, [&](const PM4Draw& draw) {
+            struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDraw{s.drawCallMs};
             ++s.phaseDraw; s.phasePS = draw.ps;
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
@@ -412,6 +419,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 encodeFailure = true;
             }
         }, [&](const PM4Dispatch& dispatch) {
+            struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDispatch{s.dispatchCallMs};
             // A dispatch that cannot run is skipped, as before compute support.
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
@@ -438,6 +446,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         });
         // Stores still pending go back before the queue retires the submission's labels.
         if (!barrierFailure && s.renderer.hasPendingGuestWrites()) flushComputeWrites();
+        s.executeMs += elapsedMs(executeStarted);
         s.enter(4);
         s.renderer.endBatch();
         if (!s.renderer.batchDraws.empty()) s.lastDraws = s.renderer.batchDraws;
