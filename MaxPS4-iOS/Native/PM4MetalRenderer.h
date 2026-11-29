@@ -480,7 +480,7 @@ private:
     id<MTLTexture> bc7Texture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt, bool snorm = false,
                               unsigned tiling = 13);
     id<MTLTexture> thinTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt,
-                               MTLPixelFormat format, unsigned pixelBytes), unsigned tiling = 13;
+                               MTLPixelFormat format, unsigned pixelBytes, unsigned tiling = 13);
     // The Metal format a T#'s DFMT/NFMT reads as through texture2d<float>
     // (unorm or float only), and its bytes per pixel; Invalid when none.
     MTLPixelFormat nativeFormat(unsigned dfmt, unsigned nfmt, unsigned& pixelBytes) const;
