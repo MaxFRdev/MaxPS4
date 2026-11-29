@@ -92,6 +92,7 @@ GCN_FN uint gcn_popcount(uint v) { uint n = 0; for (; v; v &= v - 1) ++n; return
 GCN_FN uint gcn_bfrev(uint a) { uint r = 0; for (uint b = 0; b < 32; ++b) r |= ((a >> b) & 1u) << (31 - b); return r; }
 GCN_FN uint gcn_ffbh(uint a) { if (!a) return 0xffffffffu; uint n = 0; while (!((a << n) & 0x80000000u)) ++n; return n; }
 GCN_FN uint gcn_ffbl(uint a) { if (!a) return 0xffffffffu; uint n = 0; while (!((a >> n) & 1u)) ++n; return n; }
+GCN_FN uint gcn_ffbh_i32(uint a) { return gcn_ffbh(int(a) < 0 ? ~a : a); }
 // Guest address `a`, `n` bytes long, as an offset into M.p: either the one
 // window [base, base + size) at p[0], or one of `count` ranges given as
 // (guest start, length, offset in p) triples.

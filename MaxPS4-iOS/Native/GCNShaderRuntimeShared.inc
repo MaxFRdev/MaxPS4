@@ -526,4 +526,38 @@ GCN_FN float4 gcn_depth_compare(float4 c, float q, uint f) {
     float r = p ? 1.0f : 0.0f;
     return float4(r, r, r, r);
 }
+// Byte and half-word sums of absolute differences, byte averages (v_sad_*, v_lerp_u8).
+GCN_FN uint gcn_sad_u8(uint a, uint b) {
+    uint r = 0u;
+    for (uint k = 0u; k < 32u; k += 8u) { uint x = (a >> k) & 0xffu, y = (b >> k) & 0xffu; r += x > y ? x - y : y - x; }
+    return r;
+}
+GCN_FN uint gcn_sad_u16(uint a, uint b) {
+    uint r = 0u;
+    for (uint k = 0u; k < 32u; k += 16u) { uint x = (a >> k) & 0xffffu, y = (b >> k) & 0xffffu; r += x > y ? x - y : y - x; }
+    return r;
+}
+GCN_FN uint gcn_lerp_u8(uint a, uint b, uint c) {
+    uint r = 0u;
+    for (uint k = 0u; k < 32u; k += 8u) r |= ((((a >> k) & 0xffu) + ((b >> k) & 0xffu) + ((c >> k) & 1u)) >> 1) << k;
+    return r;
+}
+// v_frexp_exp_i32_f32 / v_frexp_mant_f32: f = mant * 2^exp, mant in [0.5, 1);
+// zero, infinities and NaN give exponent 0 and themselves as mantissa
+// (denormals are read as zero, like the rest of the float arithmetic here).
+GCN_FN uint gcn_frexp_exp(float f) {
+    uint u = gu(f), e = (u >> 23) & 0xffu;
+    return e == 0u || e == 255u ? 0u : uint(int(e) - 126);
+}
+GCN_FN float gcn_frexp_mant(float f) {
+    uint u = gu(f), e = (u >> 23) & 0xffu;
+    return e == 0u ? gf(u & 0x80000000u) : e == 255u ? f : gf((u & 0x807fffffu) | (126u << 23));
+}
+// v_cvt_pknorm_*: two floats as 16-bit normalized integers, the first in the low half.
+GCN_FN uint gcn_pknorm(float x, float y, bool sign) {
+    float lo = sign ? -1.0f : 0.0f, scale = sign ? 32767.0f : 65535.0f;
+    uint p = uint(int(gcn_rint(gcn_fmin(gcn_fmax(x, lo), 1.0f) * scale))) & 0xffffu;
+    uint q = uint(int(gcn_rint(gcn_fmin(gcn_fmax(y, lo), 1.0f) * scale))) & 0xffffu;
+    return p | (q << 16);
+}
 )

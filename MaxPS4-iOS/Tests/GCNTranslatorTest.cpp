@@ -212,7 +212,13 @@ int main(int argc, char** argv) {
         assert(kept.size() < vsOnly.size() / 2 && kept.find("GCN_FN float4 gcn_sample(") == std::string::npos);
         assert(kept.find("GCN_FN void vs_straight(") != std::string::npos);
     }
+    // 64-bit scalar and bit instructions, division and byte VALU (stage 2 runs it).
+    loadBitsCS(arena);
+    GCNTranslateOptions bitsOptions = cs; bitsOptions.name = "cs_bits";
+    const auto bits = translateGCN(arena.memory, bitsCS, bitsOptions);
+    if (!bits) std::printf("%s\n", bits.error.c_str());
+    assert(bits && bits.stores);
     std::ofstream out(argv[1]);
-    out << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
+    out << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");
 }

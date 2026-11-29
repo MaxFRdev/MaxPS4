@@ -236,5 +236,17 @@ int main() {
         rt::gcn_image_store(T, t, width, 0, rt::uint4(bits(1.0f), 0u, 0u, 0u), 15u);
         assert(image.bytes[(base - Arena::start) + width * 4] == 0);
     }
-    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS)");
+    // cs_bits: each result against the value worked out by hand (bitsExpected).
+    {
+        Arena memory;
+        const rt::GCNMemory T = window(memory);
+        rt::GCNLane L;
+        for (unsigned k = 0; k < 16; ++k) L.user[k] = computeSgprs[k];
+        rt::cs_bits(L, T, unusedQuad);
+        for (unsigned n = 0; n < 12; ++n) {
+            std::uint32_t got; std::memcpy(&got, memory.bytes.data() + computeBuffer + 4 * n - Arena::start, 4);
+            if (got != bitsExpected[n]) { std::printf("FAIL cs_bits result %u: 0x%x, not 0x%x\n", n, got, bitsExpected[n]); return 1; }
+        }
+    }
+    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions)");
 }

@@ -404,6 +404,22 @@ private:
         case 36: setScalar(d, "((1u << (x & 31u)) - 1u) << (y & 31u)"); break;
         case 38: setScalar(d, "x * y"); break;
         case 39: r32("((y >> 16) & 0x7fu) == 0u ? 0u : ((y >> 16) & 0x7fu) >= 32u ? (x >> (y & 31u)) : ((x >> (y & 31u)) & ((1u << ((y >> 16) & 0x7fu)) - 1u))"); break;
+        // 64-bit shifts and bit fields (the shift or field from the second operand's low word).
+        case 31: case 33: case 35: case 41: case 42: {
+            body_ += "ulong X = " + scalar64(a, i) + "; uint n = y & 63u; uint width = (y >> 16) & 0x7fu; (void)n; (void)width; ulong r = ";
+            if (i.opcode == 31) body_ += "X << n; ";
+            else if (i.opcode == 33) body_ += "X >> n; ";
+            else if (i.opcode == 35) body_ += "ulong(long(X) >> n); ";
+            else if (i.opcode == 41) body_ += "width == 0u ? 0ul : width >= 64u ? (X >> n) : ((X >> n) & ((1ul << width) - 1ul)); ";
+            else body_ += "width == 0u ? 0ul : width >= 64u ? ulong(long(X) >> n) : ulong(long((X >> n) << (64u - width)) >> (64u - width)); ";
+            setScalar64(d, "r");
+            body_ += "scc = r != 0ul; ";
+            break;
+        }
+        case 37: setScalar64(d, "(x & 63u) == 0u ? 0ul : (((1ul << (x & 63u)) - 1ul) << (y & 63u))"); break;
+        case 40: r32("((y >> 16) & 0x7fu) == 0u ? 0u : ((y >> 16) & 0x7fu) >= 32u ? uint(int(x) >> (y & 31u)) : "
+                     "uint(int((x >> (y & 31u)) << (32u - ((y >> 16) & 0x7fu))) >> (32u - ((y >> 16) & 0x7fu)))"); break;
+        case 44: body_ += "int t = int(x) - int(y); uint r = uint(t < 0 ? -t : t); "; setScalar(d, "r"); body_ += "scc = r != 0u; "; break;
         default: return false;
         }
         body_ += "}";
@@ -477,6 +493,33 @@ private:
         case 39: saveexec("X & ~E"); break;
         case 40: saveexec("X | ~E"); break;
         case 52: body_ += "{ int t = int(" + scalar(a, i) + "); uint r = uint(t < 0 ? -t : t); "; setScalar(d, "r"); body_ += "scc = r != 0u; }"; break;
+        case 41: saveexec("~(X & E)"); break;
+        case 42: saveexec("~(X | E)"); break;
+        case 43: saveexec("~(X ^ E)"); break;
+        case 12: body_ += "{ ulong X = " + scalar64(a, i) + "; "; setScalar64(d, "(ulong(gcn_bfrev(uint(X))) << 32) | ulong(gcn_bfrev(uint(X >> 32)))"); body_ += "}"; break;
+        case 13: body_ += "{ uint r = 32u - gcn_popcount(" + scalar(a, i) + "); "; setScalar(d, "r"); body_ += "scc = r != 0u; }"; break;
+        case 17: setScalar(d, "gcn_ffbl(~" + scalar(a, i) + ")"); break;
+        case 23: setScalar(d, "gcn_ffbh_i32(" + scalar(a, i) + ")"); break;
+        case 28: setScalar64(d, scalar64(d, i) + " & ~(1ul << (" + scalar(a, i) + " & 63u))"); break;
+        case 30: setScalar64(d, scalar64(d, i) + " | (1ul << (" + scalar(a, i) + " & 63u))"); break;
+        case 31: setScalar64(d, hex(pc + 4ull * i.size, "ul")); break; // s_getpc_b64: the next instruction's address
+        case 14: case 16: case 18: case 20: case 22: case 24: {
+            // On a lane mask (exec, vcc) these count or find lanes of the whole
+            // wave, which one lane does not see: refused rather than wrong.
+            if (a == 106 || a == 126) return false;
+            body_ += "{ ulong X = " + scalar64(a, i) + "; uint lo = uint(X), hi = uint(X >> 32); uint r = ";
+            if (i.opcode == 14) body_ += "64u - gcn_popcount(lo) - gcn_popcount(hi); ";
+            else if (i.opcode == 16) body_ += "gcn_popcount(lo) + gcn_popcount(hi); ";
+            else if (i.opcode == 18) body_ += "~lo != 0u ? gcn_ffbl(~lo) : ~hi != 0u ? 32u + gcn_ffbl(~hi) : 0xffffffffu; ";
+            else if (i.opcode == 20) body_ += "lo != 0u ? gcn_ffbl(lo) : hi != 0u ? 32u + gcn_ffbl(hi) : 0xffffffffu; ";
+            else if (i.opcode == 22) body_ += "hi != 0u ? gcn_ffbh(hi) : lo != 0u ? 32u + gcn_ffbh(lo) : 0xffffffffu; ";
+            else body_ += "(hi == 0u && lo == 0u) || (hi == 0xffffffffu && lo == 0xffffffffu) ? 0xffffffffu : "
+                          "int(hi) < 0 ? (~hi != 0u ? gcn_ffbh(~hi) : 32u + gcn_ffbh(~lo)) : (hi != 0u ? gcn_ffbh(hi) : 32u + gcn_ffbh(lo)); ";
+            setScalar(d, "r");
+            if (i.opcode == 14 || i.opcode == 16) body_ += "scc = r != 0u; ";
+            body_ += "}";
+            break;
+        }
         default: return false;
         }
         return out_.error.empty();
@@ -489,6 +532,8 @@ private:
         else if (i.opcode < 12) body_ += "scc = " + x + " " + ops[i.opcode - 6] + " " + y + ";";
         else if (i.opcode == 12) body_ += "scc = ((" + x + " >> (" + y + " & 31u)) & 1u) == 0u;";
         else if (i.opcode == 13) body_ += "scc = ((" + x + " >> (" + y + " & 31u)) & 1u) != 0u;";
+        else if (i.opcode == 14 || i.opcode == 15)
+            body_ += "scc = ((" + scalar64(i.word0 & 0xff, i) + " >> (" + y + " & 63u)) & 1ul) " + (i.opcode == 14 ? "==" : "!=") + " 0ul;";
         else return false;
         return out_.error.empty();
     }
@@ -602,7 +647,8 @@ private:
         const bool floatIn = gcn_detail::endsWith(name, "_f32");
         const bool floatOut = (floatIn && name.compare(0, 5, "v_cmp") != 0 && name != "v_cvt_u32_f32" &&
                                name != "v_cvt_i32_f32" && name != "v_cvt_pkrtz_f16_f32" && name != "v_cvt_flr_i32_f32" &&
-                               name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32") ||
+                               name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32" &&
+                               name.compare(0, 8, "v_cvt_pk") != 0) ||
                               name.compare(0, 10, "v_cvt_f32_") == 0;
         auto operand = [&](unsigned n) {
             std::string x = source(src[n], i);
@@ -706,6 +752,9 @@ private:
         case 259: expr = "gu(fa + fb)"; break;
         case 260: expr = "gu(fa - fb)"; break;
         case 261: expr = "gu(fb - fa)"; break;
+        case 262: expr = "(fa == 0.0f || fb == 0.0f) ? " + D + " : gu(fa * fb + gf(" + D + "))"; break; // v_mac_legacy_f32
+        case 269: expr = "gu(fa < fb ? fa : fb)"; break;  // v_min_legacy_f32: the second operand when unordered
+        case 270: expr = "gu(fa >= fb ? fa : fb)"; break; // v_max_legacy_f32
         case 263: expr = "(fa == 0.0f || fb == 0.0f) ? 0u : gu(fa * fb)"; break;
         case 264: expr = "gu(fa * fb)"; break;
         case 265: expr = "uint(int(a << 8) >> 8) * uint(int(b << 8) >> 8)"; break;
@@ -746,6 +795,11 @@ private:
         case 298: carry = "ulong sub = ulong(a) + " + cin + "; r = uint(ulong(b) - sub); co = sub > ulong(b) ? 1u : 0u;"; break;
         case 299: expr = "gu(gcn_ldexp(fa, int(b)))"; break;
         case 303: expr = "gcn_f16rtz(fa) | (gcn_f16rtz(fb) << 16)"; break;
+        case 300: expr = "(" + D + " & ~(0xffu << (8u * (b & 3u)))) | (gcn_minu(gcn_cvt_u32(gcn_rint(fa)), 255u) << (8u * (b & 3u)))"; break;
+        case 301: expr = "gcn_pknorm(fa, fb, true)"; break;
+        case 302: expr = "gcn_pknorm(fa, fb, false)"; break;
+        case 304: expr = "gcn_minu(a, 65535u) | (gcn_minu(b, 65535u) << 16)"; break;
+        case 305: expr = "(uint(gcn_maxi(gcn_mini(int(a), 32767), -32768)) & 0xffffu) | (uint(gcn_maxi(gcn_mini(int(b), 32767), -32768)) << 16)"; break;
         case 320: expr = "(fa == 0.0f || fb == 0.0f) ? gu(fc) : gu(fa * fb + fc)"; break;
         case 321: expr = "gu(fa * fb + fc)"; break;
         case 322: expr = "uint(int(a << 8) >> 8) * uint(int(b << 8) >> 8) + c"; break;
@@ -767,6 +821,24 @@ private:
         case 344: expr = "uint(gcn_maxi(gcn_mini(int(a), int(b)), gcn_mini(gcn_maxi(int(a), int(b)), int(c))))"; break;
         case 345: expr = "gcn_maxu(gcn_minu(a, b), gcn_minu(gcn_maxu(a, b), c))"; break;
         case 349: expr = "(a > b ? a - b : b - a) + c"; break;
+        case 333: expr = "gcn_lerp_u8(a, b, c)"; break;
+        case 346: expr = "gcn_sad_u8(a, b) + c"; break;
+        case 347: expr = "(gcn_sad_u8(a, b) << 16) + c"; break;
+        case 348: expr = "gcn_sad_u16(a, b) + c"; break;
+        case 350: expr = "(c & ~(0xffu << (8u * (b & 3u)))) | (gcn_minu(gcn_cvt_u32(gcn_rint(fa)), 255u) << (8u * (b & 3u)))"; break;
+        // Division: v_div_scale never scales (vcc 0), so v_div_fmas is a plain
+        // fma and v_div_fixup the IEEE quotient of its numerator and denominator.
+        case 351: expr = "gu(fc / fb)"; break;
+        case 365: carry = "r = a; co = 0u;"; break;
+        case 367: expr = "gu(gcn_fma(fa, fb, fc))"; break;
+        case 353: case 354: case 355: {
+            if (!vop3) return false;
+            const std::string x64 = src[0] >= 256 ? "gcn_u64(" + v(src[0] - 256) + ", " + v(src[0] - 255) + ")" : scalar64(src[0], i);
+            const std::string shifted = op == 353 ? "x << n" : op == 354 ? "x >> n" : "ulong(long(x) >> n)";
+            body_ += "if (" + E + ") { ulong x = " + x64 + "; uint n = " + operand(1) + " & 63u; ulong t = " + shifted + "; " + D + " = uint(t); " +
+                     v(dst + 1) + " = uint(t >> 32); }";
+            return out_.error.empty();
+        }
         case 361: case 363: expr = "a * b"; break;
         case 362: expr = "uint((ulong(a) * ulong(b)) >> 32)"; break;
         case 364: expr = "uint(gcn_mul_i64(a, b) >> 32)"; break;
@@ -807,6 +879,10 @@ private:
         case 440: expr = "gcn_bfrev(a)"; break;
         case 441: expr = "gcn_ffbh(a)"; break;
         case 442: expr = "gcn_ffbl(a)"; break;
+        case 443: expr = "gcn_ffbh_i32(a)"; break;
+        case 447: expr = "gcn_frexp_exp(fa)"; break;
+        case 448: expr = "gu(gcn_frexp_mant(fa))"; break;
+        case 393: expr = "a"; break; // v_mov_fed_b32
         default: return false;
         }
         if (!carry.empty()) {
@@ -1360,6 +1436,7 @@ GCN_FN uint gcn_popcount(uint v) { return popcount(v); }
 GCN_FN uint gcn_bfrev(uint a) { return reverse_bits(a); }
 GCN_FN uint gcn_ffbh(uint a) { return a == 0u ? 0xffffffffu : clz(a); }
 GCN_FN uint gcn_ffbl(uint a) { return a == 0u ? 0xffffffffu : ctz(a); }
+GCN_FN uint gcn_ffbh_i32(uint a) { uint m = int(a) < 0 ? ~a : a; return m == 0u ? 0xffffffffu : clz(m); }
 // Ranges are sorted and disjoint (PM4ResourceScan): the last one starting at
 // or before `a` is the only one that can hold it.
 GCN_FN uint gcn_range(GCNMemory M, ulong a) {

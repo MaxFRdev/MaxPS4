@@ -158,4 +158,36 @@ inline void loadResinfoVS(Arena& arena) {
         0xf80008cf, 0x07060504, // exp pos0, v4, v5, v6, v7 done
         0xbf810000});
 }
+
+// Scalar 64-bit and bit instructions, division and byte VALU, each result
+// stored as a dword of computeSgprs' destination (stride 4) from offset 0.
+constexpr std::uint64_t bitsCS = 0x12400, bitsGetpcNext = bitsCS + 52;
+inline const std::uint32_t bitsExpected[12] = {0x10, 0x38, 0x38000000, 0, 0xffffffffu, 4, 4, 30, std::uint32_t(bitsGetpcNext),
+                                               0x40600000, 3, 224};
+inline void loadBitsCS(Arena& arena) {
+    std::vector<std::uint32_t> code = {
+        0xbe9403ff, 0x80000001, // s_mov_b32 s20, 0x80000001
+        0xbe950383,             // s_mov_b32 s21, 3
+        0x8f968414,             // s_lshl_b64 s[22:23], s[20:21], 4
+        0x90988414,             // s_lshr_b64 s[24:25], s[20:21], 4
+        0xbe9a03ff, 0x00000f00, // s_mov_b32 s26, 0xf00
+        0x941aff1a, 0x00040008, // s_bfe_i32 s26, s26, 0x40008 (4 bits from bit 8, sign-extended)
+        0xbe9b1014,             // s_bcnt1_i32_b64 s27, s[20:21]
+        0xbe9c1416,             // s_ff1_i32_b64 s28, s[22:23]
+        0xbe9d1614,             // s_flbit_i32_b64 s29, s[20:21]
+        0xbe9e1f00,             // s_getpc_b64 s[30:31]
+        0x7e0402ff, 0x40e00000, // v_mov_b32 v2, 7.0
+        0x7e0602f4,             // v_mov_b32 v3, 2.0
+        0xd2be0004, 0x040a0702, // v_div_fixup_f32 v4, v2, v3, v2: 7 / 2
+        0x7e0a7f02,             // v_frexp_exp_i32_f32 v5, v2: 7 = 0.875 * 2^3
+        0xd2b40006, 0x02020702, // v_sad_u8 v6, v2, v3, 0: |0xe0 - 0| = 224
+    };
+    const unsigned scalars[9] = {22, 23, 24, 25, 26, 27, 28, 29, 30};
+    unsigned offset = 0;
+    for (unsigned n : scalars) { code.push_back(0x7e020200u | n); code.push_back(0xe0700000u | offset); code.push_back(0x80010100u); offset += 4; }
+    for (unsigned n = 4; n <= 6; ++n) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | n << 8); offset += 4; }
+    code.push_back(0xbf810000); // s_endpgm
+    std::uint64_t at = bitsCS;
+    for (const auto w : code) { arena.put(at, w); at += 4; }
+}
 } // namespace gcn_test

@@ -217,6 +217,42 @@ int main() {
             if (texel != 64 * 1000 + 63 * 64 / 2) { std::printf("FAIL image atomic: texel %u (%u expected)\n", texel, 64 * 1000 + 63 * 64 / 2); return 1; }
             std::puts("PASS GCN compute on Metal: buffer_atomic_add from 64 threads, buffer_atomic_umax and image_atomic_add");
         }
+        // 64-bit scalar and bit instructions, division and byte VALU: one
+        // thread stores each result (bitsExpected, worked out by hand).
+        {
+            Arena actual;
+            loadBitsCS(actual);
+            GCNTranslateOptions options;
+            options.stage = GCNStage::compute; options.name = "cs_bits"; options.userCount = 16;
+            const auto cs = translateGCN(actual.memory, bitsCS, options);
+            if (!cs) { std::printf("FAIL bits translation: %s\n", cs.error.c_str()); return 1; }
+            const std::string text = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_bits");
+            id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:nil error:&error];
+            if (!kernels) { std::printf("FAIL bits MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
+            if (!pipeline) { std::printf("FAIL bits pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLBuffer> output = [device newBufferWithBytes:actual.bytes.data() length:actual.bytes.size() options:MTLResourceStorageModeShared];
+            DispatchState state{};
+            state.base = Arena::start; state.size = actual.bytes.size();
+            for (unsigned k = 0; k < 16; ++k) state.user[k] = computeSgprs[k];
+            state.userCount = 16; state.rsrc2 = 0x80;
+            id<MTLCommandBuffer> run = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+            [stage setComputePipelineState:pipeline];
+            [stage setBuffer:output offset:0 atIndex:0];
+            [stage setBytes:&state length:sizeof state atIndex:1];
+            [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+            [stage endEncoding];
+            [run commit];
+            [run waitUntilCompleted];
+            if (run.error) { std::printf("FAIL bits GPU: %s\n", run.error.localizedDescription.UTF8String); return 1; }
+            for (unsigned n = 0; n < 12; ++n) {
+                std::uint32_t got;
+                std::memcpy(&got, static_cast<const std::uint8_t*>(output.contents) + computeBuffer + 4 * n - Arena::start, 4);
+                if (got != bitsExpected[n]) { std::printf("FAIL bits result %u: 0x%x, not 0x%x\n", n, got, bitsExpected[n]); return 1; }
+            }
+            std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division and byte VALU");
+        }
     }
     return 0;
 }
