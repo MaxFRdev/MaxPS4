@@ -339,9 +339,19 @@ struct MaxPS4GameView: View {
 #endif
     }
     // The pause menu, a Liquid Glass bubble: resume or quit, who plays in a
-    // two-player mode, and the session report in developer mode. Options are
-    // in Réglages › Jeux.
+    // two-player mode, and the session report (to send with a problem).
+    // Options are in Réglages › Jeux. In landscape the bubble can be taller
+    // than the screen: it scrolls then, so the report stays reachable.
     private var pauseBubble: some View {
+        ViewThatFits(in: .vertical) {
+            pauseBubbleContent
+            ScrollView { pauseBubbleContent }.scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxWidth: 420)
+        .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
+        .padding(24)
+    }
+    private var pauseBubbleContent: some View {
         VStack(spacing: 14) {
             Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
             Button { withAnimation(.spring(duration: 0.3)) { showingMenu = false } } label: {
@@ -360,7 +370,6 @@ struct MaxPS4GameView: View {
             }
             // A snapshot of the report, refreshed on demand: the live
             // report changes every second while the game runs.
-            if developer {
             DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
                 VStack(alignment: .leading, spacing: 12) {
                     // One lazily laid-out view per line: a single Text of
@@ -381,11 +390,8 @@ struct MaxPS4GameView: View {
             }
             .tint(.cyan)
             .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
-            }
 #endif
         }
-        .padding(24).frame(maxWidth: 420)
-        .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
         .padding(24)
     }
 #if MAXPS4_FEX_APP
