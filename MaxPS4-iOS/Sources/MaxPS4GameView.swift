@@ -271,7 +271,8 @@ struct MaxPS4GameView: View {
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.headline).frame(width: 44, height: 44)
-                            .maxGlass(Circle(), tint: nil, interactive: true, fallbackStyle: Color.black.opacity(0.35))
+                            .maxGlass(Circle(), tint: nil, fallbackStyle: Color.black.opacity(0.35))
+                            .contentShape(Circle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Menu du jeu")

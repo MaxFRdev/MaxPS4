@@ -181,7 +181,7 @@ struct MaxPS4HomeView: View {
                         Label("JIT", systemImage: "bolt.fill")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14).padding(.vertical, 8)
-                            .maxGlass(Capsule(), interactive: true, fallback: 0.08)
+                            .maxGlass(Capsule(), fallback: 0.08)
                     }
                     .tint(.cyan)
                     .accessibilityLabel("Activer le JIT")
@@ -236,7 +236,7 @@ struct MaxPS4HomeView: View {
                 } label: {
                     Label("Ajouter un jeu", systemImage: "plus")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .maxGlass(RoundedRectangle(cornerRadius: 18), interactive: true, fallback: 0.05)
+                        .maxGlass(RoundedRectangle(cornerRadius: 18), fallback: 0.05)
                 }
                 .tint(.cyan)
                 .accessibilityIdentifier("maxps4.openGameDirectory")
@@ -544,7 +544,6 @@ struct MaxPS4HomeView: View {
             .maxGlass(
                 RoundedRectangle(cornerRadius: 24),
                 tint: Color(red: 0.0, green: 0.45, blue: 1.0).opacity(0.8),
-                interactive: true,
                 fallbackStyle: LinearGradient(
                     colors: [
                         Color(red: 0.02, green: 0.31, blue: 0.95),
@@ -621,7 +620,7 @@ struct MaxPS4HomeView: View {
             }
             .foregroundStyle(.white)
             .padding(18)
-            .maxGlass(RoundedRectangle(cornerRadius: 24), interactive: true, fallback: 0.045)
+            .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.045)
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
                     .stroke(.blue.opacity(0.22), lineWidth: 1)

@@ -4,13 +4,14 @@ import SwiftUI
 // app's own cards, panels and buttons. Built with an older SDK, or run on an
 // older iOS, each falls back to the translucent fill the views had before.
 extension View {
-    /// The view's background in `shape`: glass (optionally tinted and reacting
-    /// to touches), else white at `fallback` opacity.
+    /// The view's background in `shape`: glass (optionally tinted), else white
+    /// at `fallback` opacity. Never interactive glass: on a button's label it
+    /// took the touches and the button never fired (the game's menu button).
     @ViewBuilder
-    func maxGlass<S: Shape>(_ shape: S, tint: Color? = nil, interactive: Bool = false, fallback: Double = 0.06) -> some View {
+    func maxGlass<S: Shape>(_ shape: S, tint: Color? = nil, fallback: Double = 0.06) -> some View {
 #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
-            self.glassEffect(Glass.regular.tint(tint).interactive(interactive), in: shape)
+            self.glassEffect(Glass.regular.tint(tint), in: shape)
         } else {
             self.background(.white.opacity(fallback), in: shape)
         }
@@ -21,10 +22,10 @@ extension View {
 
     /// The same with any fill before iOS 26 (a gradient, a colour).
     @ViewBuilder
-    func maxGlass<S: Shape, F: ShapeStyle>(_ shape: S, tint: Color?, interactive: Bool = false, fallbackStyle: F) -> some View {
+    func maxGlass<S: Shape, F: ShapeStyle>(_ shape: S, tint: Color?, fallbackStyle: F) -> some View {
 #if compiler(>=6.2)
         if #available(iOS 26.0, macOS 26.0, *) {
-            self.glassEffect(Glass.regular.tint(tint).interactive(interactive), in: shape)
+            self.glassEffect(Glass.regular.tint(tint), in: shape)
         } else {
             self.background(fallbackStyle, in: shape)
         }
