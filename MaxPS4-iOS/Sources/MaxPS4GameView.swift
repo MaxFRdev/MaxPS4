@@ -290,76 +290,58 @@ struct MaxPS4GameView: View {
         .persistentSystemOverlays(.hidden)
         // Controls sit near the edges: touches there reach them first, not the system.
         .defersSystemGestures(on: .all)
+        // The pause menu: resume or quit, who plays in a two-player mode, and
+        // the session report in developer mode. Options are in Réglages › Jeux.
         .sheet(isPresented: $showingMenu) {
-            NavigationStack {
-                ZStack {
-                    MaxPS4Background()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 22) {
-                            Text(directory.lastPathComponent).font(.title2.bold())
-                            Button("Revenir au jeu") { showingMenu = false }
-                                .maxGlassButton(prominent: true).tint(.cyan)
+            ZStack {
+                MaxPS4Background()
+                ScrollView {
+                    VStack(spacing: 14) {
+                        Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
+                        Button { showingMenu = false } label: {
+                            Label("Reprendre", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+                        }.maxGlassButton(prominent: true).tint(.cyan)
+                        Button(role: .destructive) { dismiss() } label: {
+                            Label("Quitter le jeu", systemImage: "xmark").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+                        }.maxGlassButton()
 #if MAXPS4_FEX_APP
-                            // The options live in Réglages › Jeux; the menu shows who plays.
-                            if padMode != .solo {
-                                VStack(alignment: .leading, spacing: 10) {
-                                    Text("Joueurs").font(.headline)
-                                    switch padMode {
-                                    case .solo:
-                                        EmptyView()
-                                    case .twoControllers:
-                                        Text("Joueur 1 : " + (playerNames[0].map { $0 + " + commandes tactiles" } ?? "commandes tactiles"))
-                                            .foregroundStyle(.secondary)
-                                        Text("Joueur 2 : " + (playerNames[1] ?? "aucune manette"))
-                                            .foregroundStyle(playerNames[1] == nil ? .orange : .secondary)
-                                        Text("La première manette connectée est le joueur 1, la deuxième le joueur 2.")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                    case .hybrid:
-                                        Text("Joueur 1 : " + (playerNames[0].map { "manette Bluetooth (" + $0 + ")" } ?? "aucune manette Bluetooth connectée"))
-                                            .foregroundStyle(playerNames[0] == nil ? .orange : .secondary)
-                                        Text("Joueur 2 : écran tactile").foregroundStyle(.secondary)
-                                        if playerNames[0] == nil {
-                                            Text("Connectez une manette Bluetooth pour le joueur 1 (Réglages iOS, Bluetooth).")
-                                                .font(.caption).foregroundStyle(.orange)
-                                        }
+                        if padMode != .solo {
+                            Text(padMode == .twoControllers
+                                 ? "J1 : " + (playerNames[0] ?? "tactile") + " · J2 : " + (playerNames[1] ?? "aucune manette")
+                                 : "J1 : " + (playerNames[0] ?? "aucune manette Bluetooth") + " · J2 : tactile")
+                                .font(.footnote)
+                                .foregroundStyle((padMode == .twoControllers ? playerNames[1] : playerNames[0]) == nil ? .orange : .secondary)
+                        }
+                        // A snapshot of the report, refreshed on demand: the live
+                        // report changes every second while the game runs.
+                        if developer {
+                        DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
+                            VStack(alignment: .leading, spacing: 12) {
+                                // One lazily laid-out view per line: a single Text of
+                                // the whole report stalled the menu while it was laid out.
+                                LazyVStack(alignment: .leading, spacing: 2) {
+                                    ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
+                                        Text(verbatim: String($0.element)).font(.footnote.monospaced())
                                     }
-                                }.font(.subheadline)
-                            }
-                            if session.running {
-                                Button("Arrêter la session", role: .destructive) {
-                                    touch = 0; leftStick = .zero; rightStick = .zero; session.stop(); showingMenu = false
                                 }
-                            }
-                            // A snapshot of the report, refreshed on demand: the live
-                            // report changes every second while the game runs.
-                            if developer {
-                            DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    // One lazily laid-out view per line: a single Text of
-                                    // the whole report stalled the menu while it was laid out.
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
-                                            Text(verbatim: String($0.element)).font(.footnote.monospaced())
-                                        }
-                                    }
-                                    HStack {
-                                        Button("Actualiser") { details = session.sharedReport }
-                                        Spacer()
-                                        ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
-                                    }
-                                }.padding(.top, 8)
-                            }
-                            .tint(.cyan)
-                            .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
-                            }
+                                HStack {
+                                    Button("Actualiser") { details = session.sharedReport }
+                                    Spacer()
+                                    ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
+                                }
+                            }.padding(.top, 8)
+                        }
+                        .tint(.cyan)
+                        .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
+                        }
 #endif
-                            Button("Quitter le jeu", role: .destructive) { dismiss() }
-                        }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
-                    }
+                    }.padding(24).frame(maxWidth: 480)
+                    .frame(maxWidth: .infinity)
                 }
-                .navigationTitle("Menu du jeu").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("Fermer") { showingMenu = false } }
-            }.preferredColorScheme(.dark)
+            }
+            .preferredColorScheme(.dark)
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
         }
 #if MAXPS4_FEX_APP
         .onReceive(poll) { _ in
