@@ -178,6 +178,10 @@ struct MaxPS4GameView: View {
     @State private var showingMenu = false
     @State private var showingDetails = false
     @State private var details = ""
+    // The same snapshot as a file in Rapports (with the build line): sharing
+    // a long text failed, a file shares and opens in Fichiers.
+    @State private var detailsFile: URL?
+    @State private var detailsCopied = false
 #if MAXPS4_FEX_APP
     @StateObject private var session = MaxPS4GameSession()
     @State private var device = MTLCreateSystemDefaultDevice()
@@ -351,6 +355,11 @@ struct MaxPS4GameView: View {
         .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
         .padding(24)
     }
+    private func refreshDetails() {
+        details = session.sharedReport
+        detailsCopied = false
+        detailsFile = MaxPS4Reports.save(details, for: directory)
+    }
     private var pauseBubbleContent: some View {
         VStack(spacing: 14) {
             Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
@@ -379,17 +388,26 @@ struct MaxPS4GameView: View {
                             ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
                                 Text(verbatim: String($0.element)).font(.footnote.monospaced())
                             }
-                        }
+                        }.textSelection(.enabled)
                     }.frame(maxHeight: 200)
                     HStack {
-                        Button("Actualiser") { details = session.sharedReport }
+                        Button("Actualiser") { refreshDetails() }
                         Spacer()
-                        ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
+                        Button {
+                            UIPasteboard.general.string = details
+                            detailsCopied = true
+                        } label: {
+                            Label(detailsCopied ? LocalizedStringKey("Copié") : "Copier", systemImage: detailsCopied ? "checkmark" : "doc.on.doc")
+                        }
+                        Spacer()
+                        if let detailsFile {
+                            ShareLink(item: detailsFile) { Label("Partager", systemImage: "square.and.arrow.up") }
+                        }
                     }
                 }.padding(.top, 8)
             }
             .tint(.cyan)
-            .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
+            .onChange(of: showingDetails) { _, open in if open { refreshDetails() } }
 #endif
         }
         .padding(24)
