@@ -179,8 +179,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         };
         const std::string entry1800 = gameEntry(game1800), entry2000 = gameEntry(game2000);
         // No software path: a T# or S# no bound texture matches reads as zero.
-        const std::string noFallback = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
-                                                "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+        const std::string noFallback = gcnNativeOnlyMetal(nativePrelude);
         // The software path out of line: one copy called from every sample.
         const std::string outlined = replaced(nativePrelude, "GCN_FN float4 gcn_sample_software(", "__attribute__((noinline)) float4 gcn_sample_software(");
         // The native path out of line: one eight-way choice of texture for every sample.
@@ -188,7 +187,9 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             return replaced(prelude, "GCN_FN bool gcn_native_sample(", "__attribute__((noinline)) bool gcn_native_sample(");
         };
         // No image read at all: what is left is the program's arithmetic and scalar loads.
-        const std::string noImages = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+        const std::string noImages = replaced(replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+                                                       "if (true) return float4(u, v, 0.5f, 1.0f);"),
+                                              "if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);",
                                               "if (true) return float4(u, v, 0.5f, 1.0f);");
         // Scalar loads read from a small constant table, no search and no pointer
         // choice: the best a table of values from the CPU scan could do.

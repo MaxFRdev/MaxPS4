@@ -1618,10 +1618,13 @@ GCN_FN bool gcn_native_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, flo
     return false;
 #endif
 }
-// A 3D image (T# TYPE 10, CoD's 32x32x32 colour grading table) bound as its
-// slices side by side in one 2D texture (nativeTexture): the two slices
-// around the depth coordinate filtered by Metal's sampler, x kept inside its
-// slice, then blended (nearest: one slice).
+// gcn_native_sample with a depth coordinate. A 3D image (T# TYPE 10, CoD's
+// 32x32x32 colour grading table) is bound as its slices side by side in one
+// 2D texture (nativeTexture): the two slices around the depth coordinate
+// filtered by Metal's sampler, x kept inside its slice, then blended
+// (nearest: one slice). Any other type as gcn_native_sample, from the same
+// texture choice: two calls made each three-coordinate sample choose among
+// the eight slots twice (every non-array sample has three coordinates).
 GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w, thread float4& value) {
 #if GCN_NATIVE_TEXTURES
     const int k = gcn_native_match(M, t);
@@ -1634,6 +1637,7 @@ GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, fl
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
                 k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    if ((t.d[3] >> 28) != 10u) return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);
     const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
     if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
@@ -1835,10 +1839,11 @@ inline std::string gcnOutlineMetal(std::string source, GCNOutline outline) {
 // blocks: 24 KB) stayed in each pipeline. CoD's oldest pending pipeline was
 // 82 KB of MSL, half of it runtime, still compiling after 137 s.
 inline std::string gcnNativeOnlyMetal(std::string source) {
-    const std::string check = "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);";
     const std::string zero = "float4(0.0f, 0.0f, 0.0f, 0.0f)";
-    for (auto at = source.find(check); at != std::string::npos; at = source.find(check, at + check.size()))
-        source.insert(at + check.size(), "\n    if (true) return " + zero + ";");
+    for (const std::string check : {"if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+                                    "if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);"})
+        for (auto at = source.find(check); at != std::string::npos; at = source.find(check, at + check.size()))
+            source.insert(at + check.size(), "\n    if (true) return " + zero + ";");
     for (const std::string call : {"gcn_sample_software(M, t, s, unorm, u, v)", "gcn_sample_software(M, gcn_slice_at(t, at), s, unorm, u, v)"})
         for (auto at = source.find(call); at != std::string::npos; at = source.find(call, at + zero.size())) source.replace(at, call.size(), zero);
     return source;

@@ -215,7 +215,7 @@ int main(int argc, char** argv) {
         assert(both.find("gcn_sample_software(") != std::string::npos);
         assert(only.find("gcn_sample_software") == std::string::npos && only.find("gcn_slice_at") == std::string::npos);
         assert(only.find("GCN_FN float4 gcn_sample(") != std::string::npos && only.find("bool gcn_native_sample(") != std::string::npos);
-        assert(only.find("gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)") != std::string::npos);
+        assert(only.find("if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);\n    if (true) return") != std::string::npos);
         assert(only.size() < both.size() / 2);
     }
     assert(gcnPruneMetal("GCN_FN uint f(uint a) { return a; ") == "GCN_FN uint f(uint a) { return a; ");

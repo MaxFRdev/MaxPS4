@@ -538,9 +538,8 @@ GCN_FN uint gcn_image_atomic(GCNMemory M, GCNRes8 t, uint x, uint y, uint kind, 
 // first draw of MK1's PS 1800 seven times slower on the CI's GPU.
 GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w) {
     float4 filtered;
-    // A 3D image natively: its slices side by side (gcn_native_sample3); never as a 2D one.
-    if ((t.d[3] >> 28) == 10u) { if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered); }
-    else if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
+    // A 3D image natively as its slices side by side, any other as gcn_native_sample (gcn_native_sample3).
+    if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);
     uint depth = (t.d[3] >> 28) == 10u ? (t.d[4] & 0x1fffu) + 1u : 1u;
     bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
