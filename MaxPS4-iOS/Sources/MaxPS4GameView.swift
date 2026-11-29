@@ -355,11 +355,13 @@ struct MaxPS4GameView: View {
         .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
         .padding(24)
     }
+#if MAXPS4_FEX_APP
     private func refreshDetails() {
         details = session.sharedReport
         detailsCopied = false
         detailsFile = MaxPS4Reports.save(details, for: directory)
     }
+#endif
     private var pauseBubbleContent: some View {
         VStack(spacing: 14) {
             Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
