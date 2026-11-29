@@ -651,7 +651,7 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         fill = fills_.insert_or_assign(value, buffer).first;
     }
     if (target) {
-        if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         if (!blit) return false;
         const std::uint64_t row = target->texture.width * bytesPerPixel(target->texture.pixelFormat);
@@ -752,10 +752,6 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     }
     if (wanted.empty() && !scanner_.stored().empty()) return fail("compute program addresses no memory");
     if (wanted.empty()) { ++dispatchesWithoutEffect; lastDispatchNote_ = "aucune mémoire adressée"; return true; }
-    // Memory an earlier kernel stored, its results not back yet: see takeFlushWanted.
-    bool reads = false;
-    for (const auto& r : wanted) reads = reads || pendingOverlap(r.base, r.size);
-    if (reads) return false;
     // As for draws: over 16 ranges, joined across their smallest gaps, unless
     // that copies 8 MiB more than the kernel's own ranges.
     const std::vector<PM4Range> ranges = wanted.size() > 16 ? coalesceRanges(wanted, 16) : wanted;
@@ -800,6 +796,13 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     for (std::size_t k = 0; k < ranges.size() && k < 16 && hostView; ++k)
         if (ranges[k].size >= sharedRangeBytes && slotsUsed < slotCount && !holdsImage(ranges[k]))
             if ((placed[k] = hostRange(ranges[k].base, ranges[k].size, commands)).buffer) slotBuffers[slotsUsed++] = placed[k].buffer;
+    // Memory an earlier kernel stored, its results not back yet (takeFlushWanted),
+    // unless it was stored in place and this kernel binds it in place too, after it.
+    for (std::size_t k = 0; k < ranges.size(); ++k) {
+        const bool fenced = placed[k].buffer && fencedCommands_ == commands;
+        if (pendingOverlap(ranges[k].base, ranges[k].size, fenced)) return false;
+        if (fenced && pendingOverlap(ranges[k].base, ranges[k].size)) { flushWanted_ = false; --flushesWanted; ++readsInPlace; }
+    }
     std::uint64_t total = 0;
     for (std::size_t k = 0; k < ranges.size(); ++k) if (!placed[k].buffer) total += ranges[k].size + 255;
     if (total > (256ull << 20)) return fail("compute reads more than 256 MiB");
@@ -870,7 +873,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         else pending.push_back({span.base, span.size, std::size_t(at), memory, dirty});
     }
     if (!pending.empty() && !writeGuest_) return fail("compute guest-memory writeback is unavailable");
-    if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     // Colour targets live in their textures: the kernel reads their current contents.
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return fail("compute blit encoder");
@@ -885,6 +888,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     [blit endEncoding];
     id<MTLComputeCommandEncoder> compute = [commands computeCommandEncoder];
     if (!compute) return fail("compute encoder");
+    if (computeFence_ && fencedCommands_ == commands) [compute waitForFence:computeFence_];
     [compute setComputePipelineState:state];
     [compute setBuffer:memory offset:0 atIndex:0];
     const auto lds = ldsKernels_.find(std::make_pair(c.program, c.rsrc2));
@@ -897,6 +901,10 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     for (unsigned k = 0; k < slotCount; ++k) [compute setBuffer:slotBuffers[k] ? slotBuffers[k] : memory offset:0 atIndex:5 + k];
     [compute dispatchThreadgroups:MTLSizeMake(c.groups[0], c.groups[1], c.groups[2])
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
+    if (slotsUsed) {
+        if (!computeFence_) computeFence_ = [device_ newFence];
+        if (computeFence_) { [compute updateFence:computeFence_]; fencedCommands_ = commands; }
+    }
     [compute endEncoding];
     ++dispatchesEncoded;
     for (const auto& o : outputs) {
@@ -935,9 +943,9 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     return true;
 }
 
-bool PM4MetalRenderer::pendingOverlap(std::uint64_t base, std::uint64_t size) {
+bool PM4MetalRenderer::pendingOverlap(std::uint64_t base, std::uint64_t size, bool inPlace) {
     for (const auto& write : pendingGuestWrites_)
-        if (base < write.address + write.size && write.address < base + std::max<std::uint64_t>(size, 1)) {
+        if (base < write.address + write.size && write.address < base + std::max<std::uint64_t>(size, 1) && (write.buffer || !inPlace)) {
             flushWanted_ = true;
             ++flushesWanted;
             return true;
@@ -1011,7 +1019,7 @@ void PM4MetalRenderer::listProgram(const char* stage, std::uint64_t address, con
 void PM4MetalRenderer::endBatch() {
     if (visibility_ && visibilityCount_) { lastVisibility = visibility_; lastVisibilityCount = visibilityCount_; }
     visibility_ = nil; visibilityCount_ = 0;
-    [encoder_ endEncoding];
+    endPass(encoder_, commands_);
     encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; batching_ = false;
 }
 
@@ -1026,6 +1034,16 @@ void PM4MetalRenderer::copyGuest(std::uint64_t address, std::uint8_t* out, std::
         if (!code_.read(address + done, out + done, chunk)) std::memset(out + done, 0, chunk);
         done += chunk;
     }
+}
+
+// Ends a render pass; after a kernel stored in place in its command buffer,
+// it first updates computeFence_, so that the next kernel waits for what the
+// pass read (a vertex buffer the next skinning dispatch rewrites).
+void PM4MetalRenderer::endPass(id<MTLRenderCommandEncoder> encoder, id<MTLCommandBuffer> commands) {
+    if (!encoder) return;
+    if (computeFence_ && fencedCommands_ && fencedCommands_ == commands)
+        [encoder updateFence:computeFence_ afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    [encoder endEncoding];
 }
 
 PM4MetalRenderer::Shared PM4MetalRenderer::hostRange(std::uint64_t base, std::uint64_t size, id<MTLCommandBuffer> commands) {
@@ -1471,7 +1489,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (!d.depthClear && !d.stencilClear) return true;
         Target& cleared = depthTargets_[d.depthTarget];
         if (cleared.texture && encoder_ && depthAttachment_ == cleared.texture) {
-            [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
+            endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
         // Depth and stencil load separately: a clear of one keeps the other.
         if (d.depthClear) depthClearTo_[d.depthTarget] = d.depthClearValue;
@@ -1510,7 +1528,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         ++fastClearsApplied;
         const auto open = targets_.find(d.target);
         if (encoder_ && open != targets_.end() && attachment_ == open->second.texture) {
-            [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
+            endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
     }
     deferred_ = false;
@@ -1536,7 +1554,6 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // (takeFlushWanted): the caller waits for them and encodes this again.
         if (!pendingGuestWrites_.empty()) {
             bool wanted = false;
-            for (const auto& r : scanned) wanted = wanted || pendingOverlap(r.base, r.size);
             for (const auto& t : scanner_.images()) {
                 const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
                 const std::uint64_t rows = ((t[2] >> 14) & 0x3fff) + 1, pitch = ((t[4] >> 13) & 0x3fff) + 1, depth = (t[4] & 0x1fff) + 1;
@@ -1568,6 +1585,25 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (ranges[k].size >= sharedRangeBytes && n < slotCount) { own[k] = true; ++n; }
             else total += ranges[k].size + 255;
         }
+        // A range a kernel stored in place is read in place too, after the
+        // kernel (computeFence_): the vertices CoD skins every frame, no
+        // wait. Other ranges meeting a pending store wait for it (takeFlushWanted).
+        Shared placed[16] = {};
+        if (!pendingGuestWrites_.empty()) {
+            bool wanted = false;
+            for (std::size_t k = 0; k < ranges.size() && !wanted; ++k) {
+                // A store to copy back first, or none at all.
+                if (pendingOverlap(ranges[k].base, ranges[k].size, true)) { wanted = true; continue; }
+                if (!pendingOverlap(ranges[k].base, ranges[k].size)) continue;
+                // Only stores made in place: read in place, without the wait just asked for.
+                if (own[k] && fencedCommands_ == commands && (placed[k] = hostRange(ranges[k].base, ranges[k].size, commands)).buffer) {
+                    flushWanted_ = false; --flushesWanted; ++readsInPlace;
+                    continue;
+                }
+                wanted = true;
+            }
+            if (wanted) { --encodedDraws; return false; }
+        }
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
         memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
         if (!memory) return fail("memory buffer");
@@ -1582,7 +1618,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                     const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
                     texture = texture || (image >= ranges[k].base && image - ranges[k].base < ranges[k].size);
                 }
-                const Shared shared = sharedRange(ranges[k].base, ranges[k].size, texture, commands);
+                const Shared shared = placed[k].buffer ? placed[k] : sharedRange(ranges[k].base, ranges[k].size, texture, commands);
                 if (!shared.buffer) return fail("shared memory buffer");
                 slots[slotsUsed] = shared.buffer;
                 drawState.ranges[3 * k + 2] = std::uint64_t(++slotsUsed) << 48 | shared.offset;
@@ -1645,7 +1681,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (depth && (d.depthWrite || d.depthClear || d.stencilClear)) ++depthVersion_[d.depthTarget];
     id<MTLTexture> depthView = depth ? depth->texture : nil;
     if (encoder_ && (commands_ != commands || attachment_ != target.texture || depthAttachment_ != depthView || !sameMore)) {
-        [encoder_ endEncoding]; encoder_ = nil;
+        endPass(encoder_, commands_); encoder_ = nil;
     }
     id<MTLRenderCommandEncoder> encoder = encoder_;
     if (!encoder) {
@@ -1683,6 +1719,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (batching_) pass.visibilityResultBuffer = visibility_;
     encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return fail("render encoder");
+    if (computeFence_ && fencedCommands_ == commands) [encoder waitForFence:computeFence_ beforeStages:MTLRenderStageVertex];
     target.fresh = false;
     for (auto* extra : more) if (extra) extra->fresh = false;
     if (depth) depth->fresh = false;
@@ -1734,7 +1771,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (length <= 4096) siteBytes = true;
         else if ((siteBuffer = uploadBuffer(length, commands))) std::memcpy(siteBuffer.contents, siteTable_.data(), length);
         else {
-            if (!batching_) [encoder endEncoding];
+            if (!batching_) endPass(encoder, commands);
             return fail("scalar value table");
         }
         drawState.flags |= scalarSites;
@@ -1805,7 +1842,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         } else {
             id<MTLBuffer> arguments = nativeArguments_ ? uploadBuffer(nativeArguments_.encodedLength, commands) : nil;
             if (!arguments) {
-                if (!batching_) [encoder endEncoding];
+                if (!batching_) endPass(encoder, commands);
                 return fail("native texture arguments");
             }
             lastNative_.arguments = arguments; lastNative_.commands = commands; lastNative_.enabled = enabled;
@@ -1837,7 +1874,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     else {
         id<MTLBuffer> indices = uploadBuffer(bytes, commands);
         if (!indices) {
-            if (!batching_) [encoder endEncoding];
+            if (!batching_) endPass(encoder, commands);
             return fail("index buffer");
         }
         std::memcpy(indices.contents, d.indices.data(), bytes);
@@ -1850,7 +1887,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 vertexStart:0 vertexCount:count
               instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
-    if (!batching_) [encoder endEncoding];
+    if (!batching_) endPass(encoder, commands);
     // The GPU's own result: a flipped buffer's centre pixel right after each
     // draw into it. The pass ends here (the next draw reopens it, loading what
     // is there) and a blit copies the pixel to a ring the report reads.
@@ -2140,7 +2177,7 @@ void PM4MetalRenderer::probe(id<MTLTexture> texture, std::uint64_t address, std:
         if (!probeRing_) return;
         std::memset(probeRing_.contents, 0xee, 16 * probeSlots);
     }
-    if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return;
     const unsigned slot = unsigned(probeNext_++ % probeSlots);
@@ -2313,7 +2350,7 @@ fragment float depth_copy_fragment(DepthCopyVertex in [[stage_in]], depth2d<floa
         copy.texture = [device_ newTextureWithDescriptor:descriptor];
         if (!copy.texture) return false;
     }
-    if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = copy.texture;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -2354,7 +2391,7 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
             part.texture = [device_ newTextureWithDescriptor:descriptor];
             if (!part.texture) return false;
         }
-        if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         if (!blit) return false;
         [blit copyFromTexture:whole.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, top, 0)
@@ -2380,7 +2417,7 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
     // Drawn with a target of another size (a depth pre-pass at the depth
     // buffer's size, then colour at the target's): keep what overlaps.
     if (depth.texture && !depth.fresh) {
-        if (encoder_) { [encoder_ endEncoding]; encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         if (texture.width > depth.texture.width || texture.height > depth.texture.height) {
             // Pixels the copy does not reach start at the clear value.
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];

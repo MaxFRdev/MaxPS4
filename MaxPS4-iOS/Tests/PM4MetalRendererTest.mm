@@ -958,6 +958,19 @@ int main() {
             const std::uint8_t* expected = copiedArena.bytes.data() + (placedDestination - Arena::start);
             assert(std::any_of(expected, expected + 4 * 64, [](std::uint8_t b) { return b != 0; }));
             assert(std::memcmp(stored, expected, 4 * 64) == 0);
+            // A second kernel in the same command buffer reading that range binds
+            // it in place after the first (computeFence_): no wait asked for.
+            {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                assert(placing.dispatch(c, commands));
+                const bool second = placing.dispatch(c, commands);
+                if (!second) std::printf("FAIL second in-place dispatch: %s\n", placing.error.c_str());
+                assert(second && !placing.takeFlushWanted() && placing.readsInPlace == 1);
+                [commands commit]; [commands waitUntilCompleted];
+                assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+                assert(placing.writebackGuestWrites() && writtenBack.load() == 0);
+                assert(std::memcmp(stored, expected, 4 * 64) == 0);
+            }
             free(host);
             std::puts("PASS a kernel stores its large range in place: the same records, nothing copied back");
         }

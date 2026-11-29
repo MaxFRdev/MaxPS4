@@ -435,7 +435,17 @@ private:
     std::vector<PendingGuestWrite> pendingGuestWrites_;
     bool flushWanted_ = false;
     // Whether [base, base + size) meets a pending store; if so flushWanted_ is set.
-    bool pendingOverlap(std::uint64_t base, std::uint64_t size);
+    // `inPlace`: the reader binds this range in place (a no-copy buffer over
+    // guest memory), after computeFence_: stores made in place need no wait then.
+    bool pendingOverlap(std::uint64_t base, std::uint64_t size, bool inPlace = false);
+    // Kernels storing in place update it; later passes of the same command
+    // buffer wait for it before reading (their buffers alias guest memory
+    // under other MTLBuffer objects, which Metal's tracking does not order).
+    id<MTLFence> computeFence_ = nil;
+    id<MTLCommandBuffer> fencedCommands_ = nil;
+public:
+    unsigned readsInPlace = 0; // draws and kernels reading in place what a kernel stored, without a wait
+private:
     static MTLCompileOptions* compileOptions();
     std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernels_;
     std::map<std::pair<std::uint64_t, std::uint32_t>, std::string> kernelFailures_; // a program that cannot be a kernel: its error, once
@@ -527,6 +537,7 @@ private:
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> hostRanges_;
     id<MTLCommandBuffer> hostOwner_ = nil;
     Shared hostRange(std::uint64_t base, std::uint64_t size, id<MTLCommandBuffer> commands);
+    void endPass(id<MTLRenderCommandEncoder> encoder, id<MTLCommandBuffer> commands);
     unsigned computeRangesInPlace = 0;
 public:
     unsigned computeInPlace() const { return computeRangesInPlace; }
