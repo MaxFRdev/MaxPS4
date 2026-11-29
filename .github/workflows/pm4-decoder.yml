@@ -56,6 +56,11 @@ jobs:
           /tmp/pm4-resource-scan-benchmark --benchmark
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Tests/GCNTranslatorTest.cpp -o /tmp/gcn-translator-test
           /tmp/gcn-translator-test /tmp/gcn-generated.inc
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Tests/PM4CaptureTest.cpp -o /tmp/pm4-capture-test
+          /tmp/pm4-capture-test /tmp/pm4-capture-test.mxcap
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -I MaxPS4-iOS MaxPS4-iOS/Tools/pm4-replay.cpp -o /tmp/pm4-replay
+          /tmp/pm4-replay /tmp/pm4-capture-test.mxcap | tee /tmp/pm4-replay.txt
+          grep -q "^draws: 1 " /tmp/pm4-replay.txt
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -pthread -fsanitize=address,undefined -fno-omit-frame-pointer \
             '-DGCN_GENERATED="/tmp/gcn-generated.inc"' MaxPS4-iOS/Tests/GCNTranslatorHarness.cpp -o /tmp/gcn-translator-harness
           /tmp/gcn-translator-harness

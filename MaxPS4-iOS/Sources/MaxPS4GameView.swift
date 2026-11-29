@@ -182,6 +182,9 @@ struct MaxPS4GameView: View {
     // a long text failed, a file shares and opens in Fichiers.
     @State private var detailsFile: URL?
     @State private var detailsCopied = false
+    // A capture of two frames' GPU work (MaxPS4GameSession.startCapture) and its state.
+    @State private var captureFile: URL?
+    @State private var captureStatus = ""
 #if MAXPS4_FEX_APP
     @StateObject private var session = MaxPS4GameSession()
     @State private var device = MTLCreateSystemDefaultDevice()
@@ -330,7 +333,10 @@ struct MaxPS4GameView: View {
         }
         // The game waits while its menu is open.
         // Keep the guest paused if iOS is inactive, even when the menu closes.
-        .onChange(of: showingMenu) { _, open in session.setPaused(open || scenePhase != .active) }
+        .onChange(of: showingMenu) { _, open in
+            session.setPaused(open || scenePhase != .active)
+            if open { captureStatus = session.captureState }
+        }
         .onDisappear { touch = 0; leftStick = .zero; rightStick = .zero; session.stop(); UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: scenePhase) { _, phase in
             // An interruption, Control Center included (it reached .background on an
@@ -357,6 +363,7 @@ struct MaxPS4GameView: View {
     }
 #if MAXPS4_FEX_APP
     private func refreshDetails() {
+        captureStatus = session.captureState
         details = session.sharedReport
         detailsCopied = false
         detailsFile = MaxPS4Reports.save(details, for: directory)
@@ -405,6 +412,22 @@ struct MaxPS4GameView: View {
                         if let detailsFile {
                             ShareLink(item: detailsFile) { Label("Partager", systemImage: "square.and.arrow.up") }
                         }
+                    }
+                    // Two frames of the game's GPU work, to replay away from the iPhone:
+                    // recorded once the menu is closed.
+                    HStack {
+                        Button {
+                            captureFile = session.startCapture(game: directory)
+                            captureStatus = session.captureState
+                            withAnimation(.spring(duration: 0.3)) { showingMenu = false }
+                        } label: { Label("Capturer 2 images", systemImage: "record.circle") }
+                        Spacer()
+                        if let captureFile, captureStatus.hasPrefix("terminée") {
+                            ShareLink(item: captureFile) { Label("Partager", systemImage: "square.and.arrow.up") }
+                        }
+                    }
+                    if !captureStatus.isEmpty {
+                        Text("Capture : " + captureStatus).font(.caption2).foregroundStyle(.secondary)
                     }
                 }.padding(.top, 8)
             }

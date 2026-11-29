@@ -154,7 +154,7 @@ struct MaxPS4GameDirectoryView: View {
             guard depth < 6 else { return }
             for entry in entries where walked.count < 400
                 && (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-                && !["Fichiers importés", "MaxPS4Games", "Sauvegardes", "Rapports"].contains(entry.lastPathComponent) {
+                && !["Fichiers importés", "MaxPS4Games", "Sauvegardes", "Rapports", "Captures"].contains(entry.lastPathComponent) {
                 visit(entry, depth: depth + 1)
             }
         }

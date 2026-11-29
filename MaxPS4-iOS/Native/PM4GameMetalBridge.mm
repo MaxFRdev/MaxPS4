@@ -1,5 +1,6 @@
 #import "PM4GameMetalBridge.h"
 #include "PM4MetalRenderer.h"
+#include "PM4Capture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -100,6 +101,25 @@ struct GameMetalState {
     // Where the submissions' time goes: the whole collector pass, and inside
     // it the draw and dispatch callbacks (encoding, copies, waits included).
     double executeMs = 0, drawCallMs = 0, dispatchCallMs = 0;
+    // A capture (PM4Capture.hpp): armed until the next displayed frame, then
+    // recording until `captureFrames` more were displayed. Under `mutex`.
+    std::unique_ptr<PM4CaptureWriter> capture;
+    std::string capturePath, captureState;
+    unsigned captureFrames = 0, captureFlips = 0;
+    bool captureArmed = false;
+    MaxPS4GameMemoryReader captureReader = nil;
+    void endCapture(const std::string& why) {
+        if (!capture) return;
+        if (!why.empty()) capture->note(why);
+        const bool ok = capture->ok();
+        const double megabytes = double(capture->bytes()) / (1 << 20);
+        capture->close();
+        capture.reset();
+        char text[160];
+        std::snprintf(text, sizeof text, "%s%.1f Mo, %u images%s%s", ok ? "terminée : " : "échouée (écriture) : ", megabytes, captureFlips,
+                      why.empty() ? "" : " · ", why.c_str());
+        captureState = text;
+    }
     std::string programCosts; // GPU time per pixel program in the last timed batch.
     Clock::time_point nextTiming{};
     bool programProfiling = false;
@@ -217,7 +237,10 @@ struct GameMetalState {
     }
     GameMetalState(id<MTLDevice> device, MaxPS4GameMemoryReader reader,
                    MaxPS4GameMemoryWriter writer, bool nativeTextures)
-        : memory{[reader](uint64_t a, void* d, size_t n) { return bool(reader(a,d,n)); },
+        : memory{[this, reader](uint64_t a, void* d, size_t n) {
+                     const bool read = reader(a,d,n);
+                     if (read && capture) capture->touch(a, n); // the page as it was at its first read
+                     return read; },
                  // DMA_DATA packets copy guest memory in submission order (PM4DrawCollector::dmaData).
                  // The renderer's copies of what they overwrite are dropped.
                  writer ? std::function<bool(uint64_t, const void*, size_t)>([this, writer](uint64_t a, const void* d, size_t n) {
@@ -229,6 +252,7 @@ struct GameMetalState {
               writer ? std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>([writer](uint64_t a, const void* d, size_t n, uint64_t* f) { return int32_t(writer(a,d,n,f)); }) :
                        std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>{}), device(device),
           queue([device newCommandQueue]), displayEvent([device newSharedEvent]), nativeTextures(nativeTextures) {
+        captureReader = reader;
         collector.depthOnlyDraws = true; // Depth pre-passes and clears reach the renderer.
         renderer.manySamples = 1; // Every textured program native only: see PM4MetalRenderer::manySamples.
         collector.otherTargetFormats = true; // 16-bit float and other targets too.
@@ -278,10 +302,28 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         if (!state_->queue) return nil;
         if (view) {
             MaxPS4GameMemoryView held = [view copy];
-            state_->renderer.hostView = [held](uint64_t a, size_t n) { return held(a, n); };
+            GameMetalState* state = state_.get();
+            state_->renderer.hostView = [held, state](uint64_t a, size_t n) {
+                if (state->capture) state->capture->touch(a, n); // read in place: recorded as now
+                return held(a, n);
+            };
         }
     }
     return self;
+}
+- (void)startCaptureAtPath:(NSString*)path frames:(uint32_t)frames {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.endCapture("remplacée par une nouvelle capture");
+    s.capturePath = path.UTF8String;
+    s.captureFrames = std::max(1u, frames);
+    s.captureArmed = true;
+    s.captureState = "en attente de la prochaine image";
+}
+- (NSString*)captureState {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return [NSString stringWithUTF8String:s.captureState.c_str()];
 }
 - (int32_t)submit:(const uint32_t*)words count:(size_t)count {
     @autoreleasepool {
@@ -317,6 +359,10 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.enter(2);
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!s.error.empty()) return -EIO;
+        if (s.capture) {
+            s.capture->submission(words, count);
+            if (s.capture->full()) s.endCapture("limite de mémoire atteinte");
+        }
         s.waitMs = 0;
         s.throttleMs = 0;
         const bool captureFrameTiming = s.frameTimingProfiling;
@@ -510,6 +556,22 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
     if (!s.error.empty() || !width || !height || width > 1920 || height > 1080) return nil;
     id<MTLTexture> source = s.renderer.target(address);
     s.renderer.noteShown(address);
+    // A capture starts on a displayed frame and ends captureFrames later.
+    if (s.capture) {
+        s.capture->flip(address, width, height);
+        if (++s.captureFlips >= s.captureFrames) s.endCapture("");
+    } else if (s.captureArmed) {
+        s.captureArmed = false;
+        MaxPS4GameMemoryReader reader = s.captureReader;
+        s.capture = std::make_unique<PM4CaptureWriter>(s.capturePath, [reader](uint64_t a, void* d, size_t n) { return bool(reader(a, d, n)); });
+        if (!s.capture->ok()) { s.capture.reset(); s.captureState = "échouée : fichier impossible à créer"; }
+        else {
+            s.capture->state(s.collector.persistentState());
+            s.capture->flip(address, width, height);
+            s.captureFlips = 0;
+            s.captureState = "en cours";
+        }
+    }
     if (s.lastShown != address) s.otherShown = s.lastShown;
     s.lastShown = address;
     if (!source || source.width < width || source.height < height) {

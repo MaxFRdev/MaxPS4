@@ -359,6 +359,16 @@ final class MaxPS4GameSource: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
+    // The GPU work of the next displayed frames, recorded into `path`
+    // (PM4Capture.hpp) to replay it away from the iPhone (Tools/pm4-replay).
+    func startCapture(path: String, frames: UInt32) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard let bridge else { return false }
+        bridge.startCapture(path: path, frames: frames)
+        return true
+    }
+    var captureState: String { lock.lock(); defer { lock.unlock() }; return bridge?.captureState ?? "" }
+
     // Input goes straight to the engine under inputLock alone, never waiting
     // for `lock` (display copies, completions, reports). `inputEngine` is set
     // while the game runs and cleared under inputLock before the engine closes.
@@ -776,6 +786,18 @@ final class MaxPS4GameSource: @unchecked Sendable {
     // The game menu's pause: no vblank and no audio read, so a game paced on
     // them (Sonic Mania) waits where it is.
     func setPaused(_ paused: Bool) { worker?.setPaused(paused) }
+    // Test data: the next two displayed frames' GPU work, in
+    // Fichiers › MaxPS4 › Captures, to replay away from the device.
+    func startCapture(game: URL) -> URL? {
+        guard let worker else { return nil }
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Captures", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let stamp = DateFormatter(); stamp.dateFormat = "yyyyMMdd-HHmmss"; stamp.locale = Locale(identifier: "en_US_POSIX")
+        let file = folder.appendingPathComponent("\(MaxPS4Saves.gameID(for: game))-\(stamp.string(from: Date())).mxcap")
+        return worker.startCapture(path: file.path, frames: 2) ? file : nil
+    }
+    var captureState: String { worker?.captureState ?? "" }
     func stop() {
         stopping = worker == nil ? nil : generation
         if let worker { Self.draining = worker }

@@ -357,6 +357,28 @@ public:
     // Also report colour targets in formats other than 8_8_8_8 UNORM (the
     // Metal renderer decides which it can draw; the software one cannot).
     bool otherTargetFormats = false;
+    // The state that persists across submissions (registers, index type and
+    // base, instances, constant engine RAM), saved by a capture when it
+    // begins (PM4Capture.hpp) and restored to replay it.
+    std::vector<std::uint32_t> persistentState() const {
+        std::vector<std::uint32_t> words(context_.begin(), context_.end());
+        words.insert(words.end(), shader_.begin(), shader_.end());
+        words.insert(words.end(), uconfig_.begin(), uconfig_.end());
+        words.insert(words.end(), {indexBytes_, std::uint32_t(indexBase_), std::uint32_t(indexBase_ >> 32), instances_});
+        const std::size_t at = words.size();
+        words.resize(at + ceRam_.size() / 4);
+        std::memcpy(words.data() + at, ceRam_.data(), ceRam_.size());
+        return words;
+    }
+    bool restoreState(const std::vector<std::uint32_t>& words) {
+        if (words.size() != 3 * 0x400 + 4 + ceRam_.size() / 4) return false;
+        std::copy_n(words.begin(), 0x400, context_.begin());
+        std::copy_n(words.begin() + 0x400, 0x400, shader_.begin());
+        std::copy_n(words.begin() + 0x800, 0x400, uconfig_.begin());
+        indexBytes_ = words[0xc00]; indexBase_ = std::uint64_t(words[0xc01]) | std::uint64_t(words[0xc02]) << 32; instances_ = words[0xc03];
+        std::memcpy(ceRam_.data(), words.data() + 0xc04, ceRam_.size());
+        return true;
+    }
 
 private:
     template <class Dispatch> void runDispatch(std::uint32_t x, std::uint32_t y, std::uint32_t z, bool complete, Dispatch& dispatch) {
