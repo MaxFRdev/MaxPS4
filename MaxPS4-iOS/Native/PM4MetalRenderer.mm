@@ -1921,7 +1921,21 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::snprintf(line, sizeof line, "\n  - 0x%llx apres PS 0x%llx (%zu sommets, blend 0x%x, pos %.3g %.3g, param0 %.3g %.3g %.3g %.3g) :",
                       (unsigned long long)d.target, (unsigned long long)d.ps, d.indices.size(), d.blend, pos[0], pos[1],
                       colour[0], colour[1], colour[2], colour[3]);
-        probe(target.texture, d.target, line, commands);
+        // A screen pass can sample another colour target. Read the bound
+        // texture in the same blit as the output, before later draws change it.
+        id<MTLTexture> input = nil;
+        std::uint64_t inputAddress = 0;
+        if (native_ && count >= 3 && count <= 6 && !d.depthTarget && nativeBound_ == 1) {
+            const auto& t = lastNative_.descriptors[0];
+            const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+            const auto source = targets_.find(base);
+            if (source != targets_.end() && source->second.texture == lastNative_.images[0] &&
+                source->second.texture != target.texture && bytesPerPixel(source->second.texture.pixelFormat) == 4) {
+                input = source->second.texture;
+                inputAddress = base;
+            }
+        }
+        probe(target.texture, d.target, line, commands, input, inputAddress);
     }
     if (details_ && batchDraws.size() < 20000) {
         const std::size_t entryStart = batchDraws.size();
@@ -2191,23 +2205,34 @@ void PM4MetalRenderer::noteInto(std::uint64_t address, std::string line) {
     if (runs.size() > 10) runs.pop_front();
 }
 
-void PM4MetalRenderer::probe(id<MTLTexture> texture, std::uint64_t address, std::string line, id<MTLCommandBuffer> commands) {
+namespace {
+constexpr unsigned probePixelBytes = 16;
+constexpr unsigned probeStride = 2 * probePixelBytes;
+}
+
+void PM4MetalRenderer::probe(id<MTLTexture> texture, std::uint64_t address, std::string line, id<MTLCommandBuffer> commands,
+                             id<MTLTexture> input, std::uint64_t inputAddress) {
     if (!probeRing_) {
-        probeRing_ = [device_ newBufferWithLength:16 * probeSlots options:MTLResourceStorageModeShared];
+        probeRing_ = [device_ newBufferWithLength:probeStride * probeSlots options:MTLResourceStorageModeShared];
         if (!probeRing_) return;
-        std::memset(probeRing_.contents, 0xee, 16 * probeSlots);
+        std::memset(probeRing_.contents, 0xee, probeStride * probeSlots);
     }
     if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return;
     const unsigned slot = unsigned(probeNext_++ % probeSlots);
-    std::memset(static_cast<std::uint8_t*>(probeRing_.contents) + 16 * slot, 0xee, 16);
-    const std::size_t bpp = bytesPerPixel(texture.pixelFormat);
-    [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(texture.width / 2, texture.height / 2, 0)
-               sourceSize:MTLSizeMake(1, 1, 1) toBuffer:probeRing_ destinationOffset:16 * slot
-   destinationBytesPerRow:bpp ? bpp : 4 destinationBytesPerImage:bpp ? bpp : 4];
+    const NSUInteger offset = probeStride * slot;
+    std::memset(static_cast<std::uint8_t*>(probeRing_.contents) + offset, 0xee, probeStride);
+    auto copyCentre = [&](id<MTLTexture> source, NSUInteger destination) {
+        const auto bpp = bytesPerPixel(source.pixelFormat);
+        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(source.width / 2, source.height / 2, 0)
+                   sourceSize:MTLSizeMake(1, 1, 1) toBuffer:probeRing_ destinationOffset:destination
+       destinationBytesPerRow:bpp ? bpp : 4 destinationBytesPerImage:bpp ? bpp : 4];
+    };
+    if (input) copyCentre(input, offset + probePixelBytes);
+    copyCentre(texture, offset);
     [blit endEncoding];
-    probes_.push_back({slot, address, std::move(line)});
+    probes_.push_back({slot, address, input ? inputAddress : 0, std::move(line)});
     if (probes_.size() > probeSlots - 8) probes_.pop_front();
 }
 
@@ -2216,16 +2241,33 @@ std::string PM4MetalRenderer::gpuProbes() const {
     // what turned it from one colour to another.
     std::deque<std::string> changes; // the last 60
     std::map<std::uint64_t, std::uint32_t> last;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::pair<std::uint32_t, std::uint32_t>> lastPaired;
     for (const auto& p : probes_) {
-        const auto* b = static_cast<const std::uint8_t*>(probeRing_.contents) + 16 * p.slot;
-        std::uint32_t value; std::memcpy(&value, b, 4);
+        const auto* b = static_cast<const std::uint8_t*>(probeRing_.contents) + probeStride * p.slot;
+        std::uint32_t value;
+        std::memcpy(&value, b, 4);
         if (value == 0xeeeeeeeeu) continue; // not run yet
         const auto found = last.find(p.address);
-        if (found != last.end() && found->second == value) continue;
+        const bool changed = found == last.end() || found->second != value;
         last[p.address] = value;
-        char text[40];
-        std::snprintf(text, sizeof text, " %u %u %u %u", b[0], b[1], b[2], b[3]);
-        changes.push_back(p.line + text);
+        if (p.inputAddress) {
+            const auto* input = b + probePixelBytes;
+            std::uint32_t inputValue;
+            std::memcpy(&inputValue, input, 4);
+            const auto key = std::make_pair(p.address, p.inputAddress);
+            const auto pair = std::make_pair(value, inputValue);
+            const auto previous = lastPaired.find(key);
+            if (!changed && previous != lastPaired.end() && previous->second == pair) continue;
+            lastPaired[key] = pair;
+            char text[128];
+            std::snprintf(text, sizeof text, " %u %u %u %u (entrée GPU 0x%llx : %u %u %u %u)",
+                          b[0], b[1], b[2], b[3], (unsigned long long)p.inputAddress, input[0], input[1], input[2], input[3]);
+            changes.push_back(p.line + text);
+        } else if (changed) {
+            char text[40];
+            std::snprintf(text, sizeof text, " %u %u %u %u", b[0], b[1], b[2], b[3]);
+            changes.push_back(p.line + text);
+        }
         if (changes.size() > 60) changes.pop_front();
     }
     std::string out;

@@ -255,10 +255,15 @@ private:
     static constexpr unsigned probeSlots = 512;
     id<MTLBuffer> probeRing_ = nil;
     std::uint64_t probeNext_ = 0;
-    struct Probe { unsigned slot; std::uint64_t address; std::string line; };
+    struct Probe {
+        unsigned slot;
+        std::uint64_t address, inputAddress;
+        std::string line;
+    };
     std::deque<Probe> probes_;
     mutable char text_[64] = {};
-    void probe(id<MTLTexture> texture, std::uint64_t address, std::string line, id<MTLCommandBuffer> commands);
+    void probe(id<MTLTexture> texture, std::uint64_t address, std::string line, id<MTLCommandBuffer> commands,
+               id<MTLTexture> input = nil, std::uint64_t inputAddress = 0);
     std::map<std::uint64_t, std::pair<double, std::array<float, 4>>> fadeLast_; // per pixel program
     void noteInto(std::uint64_t address, std::string line);
     std::map<std::uint64_t, float> depthClearTo_; // Clears waiting for a pass, by address.

@@ -124,8 +124,10 @@ int main() {
             PM4DrawCollector collector(memory, stats);
             PM4MetalRenderer renderer(device, memory, nil, 0, native);
             id<MTLCommandBuffer> command = [queue commandBuffer];
+            PM4Draw firstDraw;
             renderer.beginBatch();
             collector.execute(s.words.data(), s.words.size(), [&](const PM4Draw& draw) {
+                firstDraw = draw;
                 if (renderer.encode(draw, command)) ++stats.rendered;
                 else stats.fail(renderer.error);
             });
@@ -148,6 +150,30 @@ int main() {
                         std::size_t(stats.rendered), (unsigned long long)samples, p[0], p[1], p[2], p[3]);
             auto near = [](unsigned a, unsigned b) { return a + 1 >= b && b + 1 >= a; };
             ok = ok && stats.rendered == 1 && samples > 0 && near(p[0], 200) && near(p[1], 100) && near(p[2], 50) && p[3] == 255;
+            if (native && !high && records == 4) {
+                // Sample the previous colour target in a display draw. The
+                // report must contain the input pixel from that same draw.
+                PM4Draw composite = std::move(firstDraw);
+                composite.target = target + 0x1000000;
+                composite.psUser[0] = std::uint32_t(target >> 8);
+                composite.psUser[1] = std::uint32_t(target >> 40) | 10u << 20;
+                composite.psUser[2] = (width - 1) | ((height - 1) << 14);
+                composite.psUser[4] = (width - 1) << 13;
+                renderer.noteShown(composite.target);
+                id<MTLCommandBuffer> finalDraw = [queue commandBuffer];
+                assert(renderer.encode(composite, finalDraw));
+                [finalDraw commit];
+                [finalDraw waitUntilCompleted];
+                assert(finalDraw.status == MTLCommandBufferStatusCompleted);
+                char expected[96];
+                std::snprintf(expected, sizeof expected, "entrée GPU 0x%llx : %u %u %u %u",
+                              (unsigned long long)target, p[0], p[1], p[2], p[3]);
+                const auto probes = renderer.gpuProbes();
+                if (probes.find(expected) == std::string::npos) {
+                    std::printf("FAIL paired colour-target probe: %s\n", probes.c_str());
+                    return 1;
+                }
+            }
         }
         }
         std::puts(ok ? "PASS full-screen quad shaped like Mortal Kombat's frame" : "FAIL full-screen quad shaped like Mortal Kombat's frame");
