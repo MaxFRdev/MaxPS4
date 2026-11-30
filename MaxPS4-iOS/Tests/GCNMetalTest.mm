@@ -180,6 +180,16 @@ int main() {
             if (!mrtPipeline) { std::printf("MRT pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
             std::puts("PASS GCN MRT exports compile to a three-target Metal pipeline");
         }
+        loadGatherPS(arena);
+        const auto gather = translateGCN(arena.memory, gatherPS, psOptions);
+        assert(gather && gather.colors == 3);
+        const auto gatherSource = gcnPruneMetal(gcnMetalPrelude(true, 32, 32, gcnHighestUsed(gather.colors)) +
+            vs.source + gather.source +
+            gcnMetalEntryPoints(vs, gather, "vs_program", "ps_program", psInputAddr, inputCntl, true, 3));
+        id<MTLLibrary> gatherLibrary = [device newLibraryWithSource:[NSString stringWithUTF8String:gatherSource.c_str()]
+                                                          options:options error:&error];
+        if (!gatherLibrary) { std::printf("Gather MSL compile failed: %s\n", error.localizedDescription.UTF8String); return 1; }
+        std::puts("PASS GCN gather variants compile as pruned native Metal source");
         std::printf("PASS GCN programs translated to Metal match the software renderer (worst channel difference %d)\n", worst);
     }
 }

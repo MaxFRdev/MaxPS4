@@ -161,7 +161,8 @@ int main(int argc, char** argv) {
                     if (const auto at = reason.find(" at 0x"); at != std::string::npos) reason.erase(at);
                     ++failures[reason];
                 } else {
-                    for (std::size_t at = 0; (at = ps.source.find("gcn_sample(M", at)) != std::string::npos; ++at) ++p.samples;
+                    for (const char* call : {"gcn_sample(M", "gcn_gather4(M"})
+                        for (std::size_t at = 0; (at = ps.source.find(call, at)) != std::string::npos; ++at) ++p.samples;
                     std::string source = gcnMetalPrelude(true, gcnHighestUsed(vs.params), gcnHighestUsed(ps.attributes), gcnHighestUsed(ps.colors)) +
                                          vs.source + ps.source + gcnMetalEntryPoints(vs, ps, "vs_program", "ps_program", d.psInputAddr, d.inputCntl, true);
                     if (p.samples) source = gcnNativeOnlyMetal(std::move(source));

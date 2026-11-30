@@ -1117,7 +1117,7 @@ private:
         const unsigned raw = i.opcode;
         // image_gather4* (64-95) address like the matching image_sample*
         // (32-63); image_sample_cd* (104-111) like image_sample_d*.
-        const bool gather = raw >= 64 && raw < 96;
+        const bool gather = gcn_detail::imageGather(raw);
         unsigned op = gather ? raw - 32 : raw;
         if (raw >= 104 && raw < 112) op = 34 + ((raw & 2) ? 8 : 0) + (raw >= 108 ? 16 : 0);
         unsigned first = 0;
@@ -1137,7 +1137,15 @@ private:
         if (array && op >= 32 && op < 64 && vaddr + first + 2 < 256) res += "t = gcn_slice(t, gf(" + v(vaddr + first + 2) + ")); ";
         else if (array && op <= 2 && vaddr + 2 < 256) res += "t = gcn_slice(t, float(" + v(vaddr + 2) + ")); ";
         std::string call;
-        if (op >= 32 && op < 64) {
+        if (gather) {
+            unsigned component = 0;
+            while (component < 3 && !((dmask >> component) & 1)) ++component;
+            res += "GCNRes4 sm = {{" + s(samp) + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
+            call = "gcn_gather4(M, t, sm, " + std::string(((w >> 12) & 1) ? "true" : "false") + ", gf(" +
+                   v(vaddr + first) + "), gf(" + v(vaddr + first + 1) + "), " +
+                   (op >= 48 ? v(vaddr) : std::string("0u")) + ", " + std::to_string(component) + "u, " +
+                   (compare ? "true, gf(" + v(vaddr + reference) + ")" : "false, 0.0f") + ")";
+        } else if (op >= 32 && op < 64) {
             // A depth-compare sample (shadow maps) reads the depth without the
             // S# comparison, then compares the reference with it by the S#
             // DEPTH_COMPARE_FUNC: 1.0 where it passes, 0.0 where not.
@@ -1198,11 +1206,7 @@ private:
         } else return fail("unsupported image access " + in.name + " (opcode " + std::to_string(raw) + ")");
         body_ += "if (" + std::string(ex()) + ") { " + res + "float4 c = " + call + "; ";
         if (gather) {
-            // image_gather4: the dmask component of the 2x2 footprint, in four
-            // registers. Approximated by the filtered sample, four times.
-            unsigned component = 0;
-            while (component < 3 && !((dmask >> component) & 1)) ++component;
-            for (unsigned n = 0; n < 4; ++n) body_ += v(vdata + n) + " = gu(c[" + std::to_string(component) + "]); ";
+            for (unsigned n = 0; n < 4; ++n) body_ += v(vdata + n) + " = gu(c[" + std::to_string(n) + "]); ";
         } else {
             for (unsigned n = 0, out = 0; n < 4; ++n)
                 if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = gu(c[" + std::to_string(n) + "]); ";

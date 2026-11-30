@@ -231,7 +231,18 @@ int main(int argc, char** argv) {
     const auto bits = translateGCN(arena.memory, bitsCS, bitsOptions);
     if (!bits) std::printf("%s\n", bits.error.c_str());
     assert(bits && bits.stores);
+    loadGatherPS(arena);
+    GCNTranslateOptions gatherOptions = ps; gatherOptions.name = "ps_gather";
+    const auto gather = translateGCN(arena.memory, gatherPS, gatherOptions);
+    assert(gather && gather.colors == 3 && gather.source.find("gcn_gather4(M") != std::string::npos);
+    assert(std::string(gcn_detail::mimg(0x49)) == "image_gather4_c_cl");
+    assert(std::string(gcn_detail::mimg(0x5f)) == "image_gather4_c_lz_o");
+    assert(std::string(gcn_detail::mimg(0x60)) == "image_get_lod");
+    const std::uint32_t gatherInputs[32] = {};
+    const auto metalGather = gcnPruneMetal(gcnMetalPrelude(false) + embedded.source + gather.source +
+        gcnMetalEntryPoints(embedded, gather, "vs_embedded", "ps_gather", 0, gatherInputs));
+    assert(metalGather.find("float4 gcn_gather4(") != std::string::npos);
     std::ofstream out(argv[1]);
-    out << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
+    out << gather.source << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");
 }

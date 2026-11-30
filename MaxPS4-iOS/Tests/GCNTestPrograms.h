@@ -190,4 +190,20 @@ inline void loadBitsCS(Arena& arena) {
     std::uint64_t at = bitsCS;
     for (const auto w : code) { arena.put(at, w); at += 4; }
 }
+constexpr std::uint64_t gatherPS = 0x1e000, gatherTexture = 0x1e100;
+inline constexpr std::uint32_t gatherSgprs[12] = {
+    std::uint32_t(gatherTexture >> 8), 10u << 20, 2 | (1u << 14), 0x90800fac, 2u << 13, 0, 0, 0,
+    0x3012, 0, 0, 0 // clamp X/Y; pass comparison when reference <= texel
+};
+inline void loadGatherPS(Arena& arena) {
+    arena.code(gatherPS, {
+        0xf1000200, 0x00400800, // image_gather4: green at (v0, v1)
+        0xf17c0200, 0x00400c02, // image_gather4_c_lz_o: offset, reference, x, y (v2..v5)
+        0xf800000f, 0x0b0a0908, // exp mrt0, v8..v11
+        0xf800081f, 0x0f0e0d0c, // exp mrt1, v12..v15 done
+        0xbf810000
+    });
+    for (unsigned n = 0; n < 6; ++n) arena.put(gatherTexture + 4 * n, 0xff000000 | ((25 + 40 * n) << 8));
+}
+
 } // namespace gcn_test

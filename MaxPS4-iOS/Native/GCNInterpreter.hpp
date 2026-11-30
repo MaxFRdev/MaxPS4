@@ -1019,7 +1019,8 @@ private:
         default: if (x < 0 || x >= size) border = true; return x < 0 ? 0 : x >= size ? size - 1 : x;
         }
     }
-    bool sample(const Image& t, const std::uint32_t* ssharp, bool unnormalized, float u, float vcoord, float out[4]) {
+    bool sample(const Image& t, const std::uint32_t* ssharp, bool unnormalized, float u, float vcoord, float out[4],
+                unsigned component = 4, std::uint32_t offset = 0, bool compare = false, float reference = 0.0f) {
         const unsigned clampX = ssharp[0] & 7, clampY = (ssharp[0] >> 3) & 7;
         const bool forceUnnorm = unnormalized || ((ssharp[0] >> 15) & 1);
         const bool linear = ((ssharp[2] >> 20) & 3) == 1 || ((ssharp[2] >> 22) & 3) == 1;
@@ -1032,6 +1033,23 @@ private:
             if (bx || by) { std::memcpy(c, borderColor[borderType], sizeof(float) * 4); return true; }
             return texel(t, ax, ay, c);
         };
+        if (component < 4) {
+            const int dx = int((offset & 63u) ^ 32u) - 32;
+            const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
+            const int x0 = int(std::floor(x - 0.5f)) + dx;
+            const int y0 = int(std::floor(y - 0.5f)) + dy;
+            const unsigned func = (ssharp[0] >> 12) & 7;
+            for (unsigned n = 0; n < 4; ++n) {
+                float c[4];
+                if (!fetchAt(x0 + int(n == 1 || n == 2), y0 + int(n < 2), c)) return false;
+                const float value = c[component];
+                const bool pass = func == 7 || (func == 1 && reference < value) || (func == 2 && reference == value) ||
+                    (func == 3 && reference <= value) || (func == 4 && reference > value) ||
+                    (func == 5 && reference != value) || (func == 6 && reference >= value);
+                out[n] = compare ? float(pass) : value;
+            }
+            return true;
+        }
         if (!linear) return fetchAt(int(std::floor(x)), int(std::floor(y)), out);
         const float fx = x - 0.5f, fy = y - 0.5f;
         const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
@@ -1046,6 +1064,10 @@ private:
         const std::uint32_t w = i.word0, w1 = i.word1;
         const unsigned vaddr = w1 & 0xff, vdata = (w1 >> 8) & 0xff;
         const unsigned rsrc = ((w1 >> 16) & 0x1f) * 4, samp = ((w1 >> 21) & 0x1f) * 4, dmask = (w >> 8) & 15;
+        const bool gather = gcn_detail::imageGather(i.opcode);
+        const unsigned op = gather ? i.opcode - 32 : i.opcode;
+        const bool sampleOp = op >= 32 && op < 64;
+        if (sampleOp && samp > s.size() - 4) return fail("image sampler register range");
         if (rsrc > s.size() - 8) return fail("image resource register range");
         const std::uint32_t* d = &s[rsrc];
         if (i.opcode == 14) {
@@ -1085,14 +1107,14 @@ private:
             // the Metal renderer holds as a texture.
             if (imageResource) {
                 imageSampler = {};
-                if (i.opcode >= 32 && i.opcode < 64 && samp <= s.size() - 4) std::copy_n(&s[samp], 4, imageSampler.begin());
+                if (sampleOp) std::copy_n(&s[samp], 4, imageSampler.begin());
                 std::array<std::uint32_t, 8> descriptor{};
                 std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
             }
             // A scan goes on: resources read after this image must still be found.
             if (tiledReadsZero) {
                 if (i.opcode == 8) return true;
-                const unsigned written = i.opcode >= 64 ? 15 : dmask;
+                const unsigned written = gather ? 15 : dmask;
                 for (unsigned lane = 0; lane < lanes_; ++lane) {
                     if (!active(lane)) continue;
                     for (unsigned n = 0, out = 0; n < 4; ++n) if ((written >> n) & 1) v(vdata + out++, lane) = 0;
@@ -1112,25 +1134,34 @@ private:
         if (i.opcode == 8 && stored) stored(t.base, imageSize(t, bytes));
         if (imageResource) {
             imageSampler = {};
-            if (i.opcode >= 32 && i.opcode < 64 && samp <= s.size() - 4) std::copy_n(&s[samp], 4, imageSampler.begin());
+            if (sampleOp) std::copy_n(&s[samp], 4, imageSampler.begin());
             std::array<std::uint32_t, 8> descriptor{};
             std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
         }
-        const unsigned op = i.opcode;
         // Address layout: [offset][bias][compare][derivatives] coordinates [lod/clamp].
         unsigned first = 0;
         if (op == 37 || op == 38 || op == 53 || op == 54) first = 1;      // bias variants
         if (op >= 48 && op < 64) first += 1;                              // _o: offsets first
         if (op == 34 || op == 35 || op == 50 || op == 51) first += 4;      // _d: ds/dx, dt/dx, ds/dy, dt/dy
-        if ((op >= 40 && op < 48) || (op >= 56 && op < 64)) return fail("depth-compare sampling");
-        const bool sampleOp = op >= 32 && op < 64, load = op == 0 || op == 1, store = op == 8;
+        const bool compare = (op >= 40 && op < 48) || (op >= 56 && op < 64);
+        if (compare && !gather) return fail("depth-compare sampling");
+        const unsigned reference = first;
+        if (compare) ++first;
+        unsigned component = 4;
+        if (gather) {
+            component = 0;
+            while (component < 3 && !((dmask >> component) & 1)) ++component;
+        }
+        const unsigned written = gather ? 15 : dmask;
+        const bool load = op == 0 || op == 1, store = op == 8;
         if (!sampleOp && !load && !store) return false;
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
             float c[4] = {0, 0, 0, 0};
             if (sampleOp) {
                 if (!sample(t, &s[samp], (w >> 12) & 1, gcn_detail::f32(v(vaddr + first, lane)),
-                            gcn_detail::f32(v(vaddr + first + 1, lane)), c)) return false;
+                            gcn_detail::f32(v(vaddr + first + 1, lane)), c, component, gather && op >= 48 ? v(vaddr, lane) : 0,
+                            compare, compare ? gcn_detail::f32(v(vaddr + reference, lane)) : 0.0f)) return false;
             } else {
                 const std::uint32_t x = v(vaddr, lane), y = v(vaddr + 1, lane);
                 if (op == 1 && v(vaddr + 2, lane)) return fail("image mip level above 0");
@@ -1150,7 +1181,7 @@ private:
                 if (!texel(t, int(x), int(y), c)) return false;
             }
             for (unsigned n = 0, out = 0; n < 4; ++n)
-                if ((dmask >> n) & 1) v(vdata + out++, lane) = gcn_detail::u32(c[n]);
+                if ((written >> n) & 1) v(vdata + out++, lane) = gcn_detail::u32(c[n]);
         }
         return true;
     }

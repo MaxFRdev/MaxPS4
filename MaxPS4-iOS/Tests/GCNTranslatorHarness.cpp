@@ -158,6 +158,33 @@ int main() {
         }
         assert(lanes[0].color[0][0] == 1.0f && lanes[0].color[0][1] == 0.5f && lanes[1].color[0][1] == 1.0f);
     }
+    // A nonuniform 3x2 texture distinguishes all four taps. A negative
+    // offset and comparison exercise the compare form's address registers.
+    {
+        loadGatherPS(arena);
+        GCNWave wave(arena.memory, 4);
+        std::copy_n(gatherSgprs, 12, wave.s.begin());
+        rt::GCNLane lanes[4];
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            const float u = (lane & 1) ? 2.0f / 3.0f : 1.0f / 3.0f;
+            const std::uint32_t coords[6] = {bits(u), bits(0.5f), 63u, bits(0.5f), bits(u), bits(0.5f)};
+            std::copy_n(gatherSgprs, 12, lanes[lane].user);
+            for (unsigned reg = 0; reg < 6; ++reg)
+                wave.v(reg, lane) = lanes[lane].vinit[reg] = coords[reg];
+        }
+        assert(wave.run(gatherPS) && wave.exports.size() == 2);
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            rt::ps_gather(lanes[lane], M, unusedQuad);
+            for (unsigned target = 0; target < 2; ++target)
+                for (unsigned c = 0; c < 4; ++c)
+                    assert(same(lanes[lane].color[target][c], gcn_detail::f32(wave.exports[target].value[c][lane])));
+        }
+        const unsigned expected[4] = {145, 185, 65, 25};
+        for (unsigned c = 0; c < 4; ++c)
+            assert(std::lround(lanes[0].color[0][c] * 255) == expected[c]);
+        assert(lanes[1].color[1][0] == 1 && lanes[1].color[1][1] == 1 &&
+               lanes[1].color[1][2] == 0 && lanes[1].color[1][3] == 0);
+    }
     // Compute: two groups of 32 threads; the stores leave identical memory.
     {
         Arena interpreted, translated;

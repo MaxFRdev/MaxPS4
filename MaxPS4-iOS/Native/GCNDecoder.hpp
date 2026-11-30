@@ -151,14 +151,19 @@ MAXPS4_GCN_TABLE(mtbuf)
     "image_sample_c_lz", "image_sample_o", "image_sample_cl_o", "image_sample_d_o", "image_sample_d_cl_o", \
     "image_sample_l_o", "image_sample_b_o", "image_sample_b_cl_o", "image_sample_lz_o", "image_sample_c_o", \
     "image_sample_c_cl_o", "image_sample_c_d_o", "image_sample_c_d_cl_o", "image_sample_c_l_o", \
-    "image_sample_c_b_o", "image_sample_c_b_cl_o", "image_sample_c_lz_o", "image_gather4", "image_gather4_cl", \
-    "image_gather4_l", "image_gather4_b", "image_gather4_b_cl", "image_gather4_lz", "image_gather4_c", \
-    "image_gather4_c_cl", "image_gather4_c_l", "image_gather4_c_b", "image_gather4_c_b_cl", "image_gather4_c_lz", \
-    "image_gather4_o", "image_gather4_cl_o", "image_gather4_l_o", "image_gather4_b_o", "image_gather4_b_cl_o", \
-    "image_gather4_lz_o", "image_gather4_c_o", "image_gather4_c_cl_o", "image_gather4_c_l_o", \
-    "image_gather4_c_b_o", "image_gather4_c_b_cl_o", "image_gather4_c_lz_o", "image_get_lod" }
+    "image_sample_c_b_o", "image_sample_c_b_cl_o", "image_sample_c_lz_o", \
+    "image_gather4", "image_gather4_cl", nullptr, nullptr, "image_gather4_l", "image_gather4_b", \
+    "image_gather4_b_cl", "image_gather4_lz", "image_gather4_c", "image_gather4_c_cl", nullptr, nullptr, \
+    "image_gather4_c_l", "image_gather4_c_b", "image_gather4_c_b_cl", "image_gather4_c_lz", \
+    "image_gather4_o", "image_gather4_cl_o", nullptr, nullptr, "image_gather4_l_o", "image_gather4_b_o", \
+    "image_gather4_b_cl_o", "image_gather4_lz_o", "image_gather4_c_o", "image_gather4_c_cl_o", nullptr, nullptr, \
+    "image_gather4_c_l_o", "image_gather4_c_b_o", "image_gather4_c_b_cl_o", "image_gather4_c_lz_o", "image_get_lod" }
 MAXPS4_GCN_TABLE(mimg)
 #undef MAXPS4_GCN_ENTRIES
+// GCN gather opcodes mirror sample opcodes with the derivative variants reserved.
+inline bool imageGather(unsigned op) {
+    return op >= 0x40 && op <= 0x5f && (op & 6u) != 2u;
+}
 #undef MAXPS4_GCN_TABLE
 
 // VOPC: opcode bits [7:4] select the type/x family, [3:0] the condition.
@@ -447,7 +452,7 @@ inline std::string gcnDisassemble(const GCNInstruction& i) {
         const unsigned dmask = (w >> 8) & 15;
         unsigned count = 0;
         for (unsigned b = 0; b < 4; ++b) count += (dmask >> b) & 1;
-        arg(range('v', (w1 >> 8) & 0xff, count ? count : 1));
+        arg(range('v', (w1 >> 8) & 0xff, imageGather(i.opcode) ? 4 : (count ? count : 1)));
         arg(operand(256 + (w1 & 0xff), i));
         arg(range('s', ((w1 >> 16) & 0x1f) * 4, (w & 0x8000) ? 4 : 8));
         if (name.compare(0, 12, "image_sample") == 0 || name.compare(0, 12, "image_gather") == 0 || name == "image_get_lod")

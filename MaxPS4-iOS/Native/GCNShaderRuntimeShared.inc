@@ -608,12 +608,32 @@ GCN_FN float4 gcn_image_load_linear(GCNMemory M, GCNRes8 t, uint x, uint y) {
 }
 // A depth-compare sample: the reference against the fetched depth by the
 // S# DEPTH_COMPARE_FUNC (0 never ... 7 always), 1.0 where it passes.
-GCN_FN float4 gcn_depth_compare(float4 c, float q, uint f) {
-    float z = c[0];
+GCN_FN float gcn_compare_depth(float z, float q, uint f) {
     bool p = f == 7u || (f == 1u && q < z) || (f == 2u && q == z) || (f == 3u && q <= z) ||
              (f == 4u && q > z) || (f == 5u && q != z) || (f == 6u && q >= z);
-    float r = p ? 1.0f : 0.0f;
+    return p ? 1.0f : 0.0f;
+}
+GCN_FN float4 gcn_depth_compare(float4 c, float q, uint f) {
+    float r = gcn_compare_depth(c[0], q, f);
     return float4(r, r, r, r);
+}
+// Gather returns the four point samples around the bilinear footprint, in
+// GCN order: lower left, lower right, upper right, upper left.
+GCN_OUTLINE float4 gcn_gather4(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
+                               uint offset, uint component, bool compare, float reference) {
+    const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+    const float width = float((t.d[2] & 0x3fffu) + 1u), height = float(((t.d[2] >> 14) & 0x3fffu) + 1u);
+    const int dx = int((offset & 63u) ^ 32u) - 32;
+    const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
+    const int x = int(gcn_floor((un ? u : u * width) - 0.5f)) + dx;
+    const int y = int(gcn_floor((un ? v : v * height) - 0.5f)) + dy;
+    float4 result;
+    for (uint n = 0u; n < 4u; ++n) {
+        const float4 texel = gcn_fetch(M, t, s, x + int(n == 1u || n == 2u), y + int(n < 2u));
+        const float value = texel[component];
+        result[n] = compare ? gcn_compare_depth(value, reference, (s.d[0] >> 12) & 7u) : value;
+    }
+    return result;
 }
 // Byte and half-word sums of absolute differences, byte averages (v_sad_*, v_lerp_u8).
 GCN_FN uint gcn_sad_u8(uint a, uint b) {
