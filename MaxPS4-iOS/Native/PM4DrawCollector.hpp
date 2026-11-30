@@ -376,7 +376,7 @@ public:
         std::copy_n(words.begin(), 0x400, context_.begin());
         std::copy_n(words.begin() + 0x400, 0x400, shader_.begin());
         std::copy_n(words.begin() + 0x800, 0x400, uconfig_.begin());
-        indexBytes_ = words[0xc00]; indexBase_ = std::uint64_t(words[0xc01]) | std::uint64_t(words[0xc02]) << 32; instances_ = words[0xc03];
+        indexBytes_ = words[0xc00] == 4 ? 4 : 2; indexBase_ = std::uint64_t(words[0xc01]) | std::uint64_t(words[0xc02]) << 32; instances_ = words[0xc03];
         std::memcpy(ceRam_.data(), words.data() + 0xc04, ceRam_.size());
         return true;
     }
@@ -542,6 +542,7 @@ private:
     PM4DrawStats& stats_;
     std::array<std::uint32_t, 0x400> context_{}, shader_{}, uconfig_{};
     unsigned indexBytes_ = 2;
+    std::vector<std::uint8_t> indexScratch_; // 16-bit indices as read, reused (collect)
     std::uint64_t indexBase_ = 0; // Persists across submissions, like INDEX_TYPE.
     std::map<std::uint64_t, std::array<std::uint32_t, 2>> pendingClears_; // by target, see PM4Draw::fastClear
     unsigned depth_ = 0; // INDIRECT_BUFFER nesting
@@ -677,17 +678,30 @@ private:
         }
         d.indices.resize(count);
         if (indexed) {
-            std::vector<std::uint8_t> bytes(std::size_t(count) * indexBytes_);
-            if (inlineIndices) std::memcpy(bytes.data(), inlineIndices, bytes.size());
-            else if (!memory_.read(indexAddress, bytes.data(), bytes.size())) {
-                char where[96];
-                std::snprintf(where, sizeof where, " 0x%llx (%u index de %u octets)", (unsigned long long)indexAddress, count, indexBytes_);
-                stats_.fail(std::string("unreadable index buffer") + where); return;
+            // Restart compares raw indices, before VGT_INDX_OFFSET. 32-bit ones
+            // are read straight in; 16-bit ones through a buffer kept across
+            // draws. A copy of each index's bytes of a variable size was a call
+            // per index (29 us for a 3000-index draw, on a desktop CPU).
+            const std::size_t bytes = std::size_t(count) * indexBytes_;
+            const std::uint8_t* from = inlineIndices;
+            if (!from) {
+                std::uint8_t* to = reinterpret_cast<std::uint8_t*>(d.indices.data());
+                if (indexBytes_ != 4) {
+                    if (indexScratch_.size() < bytes) indexScratch_.resize(bytes);
+                    to = indexScratch_.data();
+                }
+                if (!memory_.read(indexAddress, to, bytes)) {
+                    char where[96];
+                    std::snprintf(where, sizeof where, " 0x%llx (%u index de %u octets)", (unsigned long long)indexAddress, count, indexBytes_);
+                    stats_.fail(std::string("unreadable index buffer") + where); return;
+                }
+                from = to;
             }
-            for (std::uint32_t k = 0; k < count; ++k) {
-                std::uint32_t value = 0;
-                std::memcpy(&value, bytes.data() + std::size_t(k) * indexBytes_, indexBytes_);
-                d.indices[k] = value; // Restart compares raw indices, before VGT_INDX_OFFSET.
+            if (indexBytes_ == 4) { if (from != reinterpret_cast<const std::uint8_t*>(d.indices.data())) std::memcpy(d.indices.data(), from, bytes); }
+            else for (std::uint32_t k = 0; k < count; ++k) {
+                std::uint16_t value;
+                std::memcpy(&value, from + 2 * std::size_t(k), 2);
+                d.indices[k] = value;
             }
         } else for (std::uint32_t k = 0; k < count; ++k) d.indices[k] = k;
         // A retained enable bit alone does not invalidate other topologies.
