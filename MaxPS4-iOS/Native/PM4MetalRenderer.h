@@ -315,21 +315,22 @@ private:
     // Pipelines Metal is building (asyncPipelines), shared with its completion handlers.
     struct AsyncPipelines : std::enable_shared_from_this<AsyncPipelines> {
         // `wanted`: when a draw last asked for the pipeline (steady clock, ns),
-        // shared with its queued jobs: the queues start the latest wanted first.
+        // shared with its queued jobs to give recently deferred draws priority.
         using Wanted = std::shared_ptr<std::atomic<std::int64_t>>;
         static std::int64_t nowNs() {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
         struct Pending { std::chrono::steady_clock::time_point since; const char* stage; std::string programs; Wanted wanted; };
         // A queued job and the pipeline's `wanted`.
-        struct Queued { Wanted wanted; std::function<void()> job; };
+        using Clock = std::chrono::steady_clock;
+        struct Queued { Wanted wanted; std::function<void()> job; Clock::time_point enqueued = Clock::now(); };
         // The queued job whose pipeline a draw wanted last (with mutex held):
         // a loading screen's pipelines no longer drawn wait behind the frame's.
         static std::function<void()> takeNewest(std::deque<Queued>& queue) {
             auto best = queue.begin();
-            std::int64_t newest = best->wanted ? best->wanted->load() : 0;
+            std::int64_t newest = best->wanted ? best->wanted->load(std::memory_order_relaxed) : 0;
             for (auto it = queue.begin(); it != queue.end(); ++it) {
-                const std::int64_t at = it->wanted ? it->wanted->load() : 0;
+                const std::int64_t at = it->wanted ? it->wanted->load(std::memory_order_relaxed) : 0;
                 if (at > newest) { newest = at; best = it; }
             }
             std::function<void()> job = std::move(best->job);
@@ -414,21 +415,47 @@ private:
         }
         // Pipeline creations have a queue of their own: unbounded, 49 ran at once
         // and the slowest took 70 s (59 built in a session, 756 waiting);
-        // sharing the library limit starved them (38 built). Six at a time.
+        // sharing the library limit starved them (38 built).
         static constexpr unsigned pipelineLimit = 4; // four since launchQueue (see compileLimit)
         static constexpr bool kUseBinaryArchive = false; // see openArchive
         std::deque<Queued> pipelineQueue;
-        void startPipeline(std::function<void()> job, Wanted wanted = nullptr) {
+        // Preserve recency priority while guaranteeing progress for older requests.
+        static constexpr unsigned pipelineFifoInterval = 4;
+        unsigned pipelinePriorityStarts = 0;
+        struct PipelineTiming {
+            unsigned count = 0;
+            double total = 0, maximum = 0;
+            void add(Clock::duration elapsed) {
+                const double seconds = std::chrono::duration<double>(elapsed).count();
+                ++count;
+                total += seconds;
+                if (seconds > maximum) maximum = seconds;
+            }
+            double mean() const { return count ? total / count : 0; }
+        };
+        PipelineTiming pipelineWait, pipelineMetal;
+        std::multiset<Clock::time_point> pipelineActive;
+        void startPipeline(std::function<void()> job, Wanted wanted) {
             { std::lock_guard<std::mutex> lock(mutex);
               if (pipelinesRunning >= pipelineLimit) { pipelineQueue.push_back({std::move(wanted), std::move(job)}); return; }
               ++pipelinesRunning; }
             launch(std::move(job));
         }
-        void pipelineDone() {
+        void pipelineDone(Clock::time_point started, Clock::time_point finished) {
             std::function<void()> job;
-            { std::lock_guard<std::mutex> lock(mutex);
-              if (pipelineQueue.empty()) { --pipelinesRunning; return; }
-              job = takeNewest(pipelineQueue); }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                pipelineActive.erase(pipelineActive.find(started));
+                pipelineMetal.add(finished - started);
+                if (pipelineQueue.empty()) { --pipelinesRunning; return; }
+                if (++pipelinePriorityStarts == pipelineFifoInterval) {
+                    job = std::move(pipelineQueue.front().job);
+                    pipelineQueue.pop_front();
+                    pipelinePriorityStarts = 0;
+                } else {
+                    job = takeNewest(pipelineQueue);
+                }
+            }
             launch(std::move(job));
         }
         void compileDone() {

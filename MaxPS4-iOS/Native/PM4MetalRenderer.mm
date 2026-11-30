@@ -325,7 +325,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 if (!library) { finished(nil, error, fast); return; }
                 { std::lock_guard<std::mutex> lock(async->mutex);
                   const auto pending = async->pending.find(key);
-                  if (pending != async->pending.end()) pending->second.stage = "render pipeline creation"; }
+                  if (pending != async->pending.end()) pending->second.stage = "pipeline Metal (file ou création)"; }
                 MTLRenderPipelineDescriptor* own = [descriptor copy];
                 own.vertexFunction = [library newFunctionWithName:@"gcn_vertex"];
                 own.fragmentFunction = fragment ? [library newFunctionWithName:@"gcn_fragment"] : nil;
@@ -477,6 +477,17 @@ std::string PM4MetalRenderer::pipelineStatus() const {
     char queue[256];
     std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
+    const auto now = AsyncPipelines::Clock::now();
+    const double oldestQueued = async_->pipelineQueue.empty() ? 0 :
+        std::chrono::duration<double>(now - async_->pipelineQueue.front().enqueued).count();
+    const double oldestActive = async_->pipelineActive.empty() ? 0 :
+        std::chrono::duration<double>(now - *async_->pipelineActive.begin()).count();
+    std::snprintf(queue, sizeof queue,
+                  " · attente pipeline : moy. %.2f s, max %.2f s (%u départs), plus ancienne %.2f s"
+                  " · appel Metal : moy. %.2f s, max %.2f s (%u retours), plus ancien actif %.2f s",
+                  async_->pipelineWait.mean(), async_->pipelineWait.maximum, async_->pipelineWait.count, oldestQueued,
+                  async_->pipelineMetal.mean(), async_->pipelineMetal.maximum, async_->pipelineMetal.count, oldestActive);
+    defaults += queue;
     std::snprintf(queue, sizeof queue, " · builds par défaut : %zu en attente, %u inutiles (profondeur seule) · MSL : %llu Ko, %llu Ko après élagage",
                   async_->later.size(), async_->defaultsSkipped, (unsigned long long)(mslBytes >> 10), (unsigned long long)(mslPrunedBytes >> 10));
     defaults = async_->archiveReport() + defaults + queue;
@@ -2544,9 +2555,16 @@ void PM4MetalRenderer::AsyncPipelines::compile(id<MTLDevice> device, MTLRenderPi
                                                std::function<void(id<MTLRenderPipelineState>, NSError*)> done, Wanted wanted) {
     auto self = shared_from_this();
     // Through the pipeline queue (pipelineLimit), apart from library compiles.
-    startPipeline([self, device, descriptor, done] {
+    const auto requested = Clock::now();
+    startPipeline([self, device, descriptor, done, requested] {
+        const auto started = Clock::now();
+        {
+            std::lock_guard<std::mutex> lock(self->mutex);
+            self->pipelineWait.add(started - requested);
+            self->pipelineActive.insert(started);
+        }
         [device newRenderPipelineStateWithDescriptor:descriptor completionHandler:^(id<MTLRenderPipelineState> state, NSError* failed) {
-            self->pipelineDone();
+            self->pipelineDone(started, Clock::now());
             if (state) self->remember(descriptor);
             done(state, failed);
         }];
