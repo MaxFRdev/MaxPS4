@@ -342,8 +342,46 @@ private:
         // comes first, so execution starts at the entry's own block.
         head += "    bool scc = false; uint pc = " + std::to_string(index(entry)) + "u; bool running = true;\n"
                 "    (void)scc; (void)M; (void)Q; (void)running;\n";
+        body_ = groupExec(body_);
         if (inOrder) out_.source = head + body_ + "}\n";
         else out_.source = head + "    while (running) {\n    switch (pc) {\n" + body_ + "    default: running = false; break;\n    }\n    }\n}\n";
+    }
+
+    // Consecutive instructions guarded by EXEC, none of them writing it, under
+    // one test: a pixel program was hundreds of one-statement branches on the
+    // same condition (`if (((s126 & 1u) != 0u)) v4 = ...;` per line), each a
+    // block for Metal's compiler to merge back. Lines are instructions.
+    static std::string groupExec(const std::string& body) {
+        const std::string guard = "        if (" + std::string(ex()) + ") ";
+        std::string out, group;
+        unsigned grouped = 0;
+        auto flush = [&]() {
+            if (grouped == 1) out += guard + group.substr(12);
+            else if (grouped > 1) out += guard + "{\n" + group + "        }\n";
+            group.clear(); grouped = 0;
+        };
+        for (std::size_t at = 0; at < body.size();) {
+            std::size_t end = body.find('\n', at);
+            end = end == std::string::npos ? body.size() : end + 1;
+            const std::string line = body.substr(at, end - at);
+            at = end;
+            if (line.compare(0, guard.size(), guard) == 0) {
+                const std::string rest = line.substr(guard.size());
+                // A statement that writes EXEC, reads it again or has an else branch (an
+                // export's kill) stays as it was.
+                if (rest.find("s126") == std::string::npos && rest.find("s127") == std::string::npos && rest.find("else") == std::string::npos) {
+                    group += "            " + rest;
+                    ++grouped;
+                    continue;
+                }
+            }
+            // A comment line (s_waitcnt) keeps the group open.
+            if (grouped && line.find("        /*") == 0 && line.find("*/") == line.size() - 3) { group += "    " + line; continue; }
+            flush();
+            out += line;
+        }
+        flush();
+        return out;
     }
 
     bool instruction(const Inst& in, std::uint64_t pc, bool& ended) {
