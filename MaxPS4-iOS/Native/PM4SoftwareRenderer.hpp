@@ -59,6 +59,8 @@ private:
     }
 
     bool render(const PM4Draw& d) {
+        // Points are not rasterized here (the Metal renderer draws them).
+        if (d.primitive == 1) { stats.fail("primitive type 1"); return false; }
         if (!decodePM4Blend(d.blend).supported()) { stats.fail("blend mode"); return false; }
         GCNCodeCache vsCache, psCache;
         GCNImageCache images; // textures as they are for this draw

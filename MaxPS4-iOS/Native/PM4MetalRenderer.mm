@@ -65,8 +65,16 @@ std::uint32_t effectiveBlend(std::uint32_t control) {
     auto plain = [](const PM4BlendChannel& c) { return c.operation == 0 && c.source == 1 && c.destination == 0; };
     return plain(blend.rgb) && plain(blend.alpha) ? 0 : control;
 }
+// A point's size in pixels from PA_SU_POINT_SIZE: twice the larger half
+// size, 12.4 fixed point; at least one pixel.
+float pointPixels(std::uint32_t pointSize) {
+    const std::uint32_t half = std::max(pointSize & 0xffffu, pointSize >> 16);
+    return std::max(1.0f, 2.0f * float(half) / 16.0f);
+}
 std::string inputKey(const PM4Draw& d) {
     std::string key(reinterpret_cast<const char*>(d.inputCntl), sizeof d.inputCntl);
+    // Points: their size is part of the vertex stage (gcnMetalEntryPoints).
+    if (d.primitive == 1) { key += 'P'; key.append(reinterpret_cast<const char*>(&d.pointSize), sizeof d.pointSize); }
     // Colour targets 1-7: their formats, masks and blends shape the pipeline.
     for (const auto& t : d.more) {
         if (!t.base) { key += '\0'; continue; }
@@ -104,7 +112,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     }
     if (depthOnly) ++depthOnlyShared;
     const PipelineKey key = depthOnly ?
-        PipelineKey{d.vs, 0, d.vsUser[0], d.vsUser[1], 0, std::string(), unsigned(format), 0u, 0u, unsigned(depth)} :
+        PipelineKey{d.vs, 0, d.vsUser[0], d.vsUser[1], 0, d.primitive == 1 ? std::to_string(d.pointSize) : std::string(), unsigned(format), 0u, 0u, unsigned(depth)} :
         PipelineKey{d.vs, d.ps, d.vsUser[0], d.vsUser[1], d.psInputAddr, inputKey(d), unsigned(format),
                     effectiveBlend(d.blend), d.mask, unsigned(depth)};
     untranslated_ = false;
@@ -210,7 +218,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     std::string source = gcnMetalPrelude(native_, gcnHighestUsed(vs.params), gcnHighestUsed(ps.attributes), gcnHighestUsed(ps.colors)) + vs.source + ps.source +
                                gcnMetalEntryPoints(vs, ps, "vs_program", "ps_program", depthOnly ? 0u : d.psInputAddr,
                                                    depthOnly ? noInputs : d.inputCntl, native_, colourSlots(d),
-                                                   uintSlots, intSlots);
+                                                   uintSlots, intSlots, d.primitive == 1 ? pointPixels(d.pointSize) : 0.0f);
     // Tests: a sample Metal's sampler refuses reads as zero instead of filtering in
     // software, which shows whether a draw really takes the native path.
     // Programs with many samples get the same: each inlined gcn_sample carries
@@ -1520,7 +1528,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     const MTLPixelFormat depthFormat = d.depthTarget ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatInvalid;
     if (d.scissor[2] <= d.scissor[0] || d.scissor[3] <= d.scissor[1]) return true; // nothing visible
     // Front and back faces culled: no triangle is left (rectangles are never culled).
-    if (d.cull == 3 && d.primitive != 0x11 && d.primitive != 2 && !d.depthClear) { ++culledDraws; return true; }
+    if (d.cull == 3 && d.primitive != 0x11 && d.primitive != 2 && d.primitive != 1 && !d.depthClear) { ++culledDraws; return true; }
     // A fast clear due on this target (PM4Draw::fastClear) loads its next
     // pass cleared, even if this draw waits for its pipeline.
     if (d.colour && d.fastClear) {
@@ -1883,7 +1891,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     const NSUInteger count = d.primitive == 0x11 ? NSUInteger(d.indices.size() / 3 * 6) : NSUInteger(d.indices.size());
     const bool counted = batching_ && visibility_ && visibilityCount_ < 64;
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * visibilityCount_++];
-    [encoder drawPrimitives:d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
+    [encoder drawPrimitives:d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine :
+                            d.primitive == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle
                 vertexStart:0 vertexCount:count
               instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];

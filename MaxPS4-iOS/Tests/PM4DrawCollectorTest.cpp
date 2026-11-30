@@ -451,7 +451,13 @@ int main() {
         f.run({0xc0016900, 0x103, 99, 0xc0016900, 0x2a5, 1, 0xc0042700, 3, 0x10000, 0, 3, 0});
         assert(f.stats.failed == 0 && f.draws.size() == 1); // No marker: an enabled triangle list still draws.
     }
-    reject({0xc0017900, 0x242, 1, 0xc0012d00, 4, 2}, "primitive type 1"); // points: the VS's size is not read
+    {
+        // Points, with PA_SU_POINT_SIZE: one vertex each.
+        Fixture f;
+        f.run({0xc0016900, 0x280, 0x00200030, 0xc0017900, 0x242, 1, 0xc0012d00, 4, 2});
+        assert(f.stats.failed == 0 && f.full.size() == 1 && f.full[0].primitive == 1);
+        assert(f.full[0].pointSize == 0x00200030 && f.full[0].indices.size() == 4);
+    }
     {
         // Quad lists as two triangles each, polygons as fans, line strips as
         // line lists (primitive 2, drawn as Metal lines), an odd line list's last

@@ -115,7 +115,8 @@ struct PM4Draw {
     unsigned vsUserCount = 0, psUserCount = 0;
     std::uint32_t psInputAddr = 0;                    // SPI_PS_INPUT_ADDR (or _ENA)
     std::uint32_t inputCntl[32] = {};                 // SPI_PS_INPUT_CNTL_n
-    unsigned primitive = 4;                           // 4 list (also normalized fans and quads), 6 strip, 0x11 rect list, 2 line list
+    unsigned primitive = 4;                           // 4 list (also normalized fans and quads), 6 strip, 0x11 rect list, 2 line list, 1 points
+    std::uint32_t pointSize = 0;                      // points: PA_SU_POINT_SIZE (half height, half width: 12.4 fixed-point pixels)
     std::vector<std::uint32_t> indices;               // VGT_INDX_OFFSET applied
     std::uint32_t vte = 0;                            // PA_CL_VTE_CNTL
     float viewport[6] = {};                           // X/Y/Z scale and offset
@@ -656,13 +657,15 @@ private:
         if (instances_ > 1) ++stats_.instancedDraws;
         // Lists (4), fans (5) and polygons (0x15) as fans, strips (6), rect lists
         // (0x11), quad lists (0x13, two triangles each), lines (2 list, 3 strip:
-        // drawn as Metal line lists). Points (1) need the VS's point size: refused.
+        // drawn as Metal line lists), points (1, of PA_SU_POINT_SIZE: a size the
+        // vertex program exports itself is not read).
         const unsigned topology = d.primitive;
-        if (topology != 2 && topology != 3 && topology != 4 && topology != 5 && topology != 6 && topology != 0x11 && topology != 0x13 &&
-            topology != 0x15) {
+        if (topology != 1 && topology != 2 && topology != 3 && topology != 4 && topology != 5 && topology != 6 && topology != 0x11 &&
+            topology != 0x13 && topology != 0x15) {
             stats_.fail("primitive type " + std::to_string(d.primitive)); return;
         }
         if (!count || count > (1u << 20)) { stats_.fail("draw count"); return; }
+        if (topology == 1) d.pointSize = context_[0x280];
         const bool fan = d.primitive == 5 || d.primitive == 0x15;
         const bool restart = indexed && (context_[0x2a5] & 1);
         const bool split = restart && (fan || d.primitive == 6);

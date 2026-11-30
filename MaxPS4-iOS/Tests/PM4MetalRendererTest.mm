@@ -209,6 +209,36 @@ int main() {
             assert(compare("triangle fan CPU/GPU", pixels,
                            fanArena.bytes.data() + (pm4_primitive_test::target - Arena::start)));
         }
+        // Points (primitive 1) of PA_SU_POINT_SIZE: four 4-pixel squares centred
+        // on the quad's corners, at the target's corners and the middle of its
+        // top and bottom edges, clipped: 4 + 8 + 8 + 4 pixels.
+        {
+            Arena pointArena;
+            auto words = pm4_primitive_test::scene(pointArena, 1, 0);
+            words.insert(words.end() - 3, {0xc0016900u, 0x280, 0x00200020}); // half size 2.0 pixels (12.4)
+            PM4DrawStats pointStats;
+            PM4DrawCollector pointCollector(pointArena.memory, pointStats);
+            PM4MetalRenderer pointRenderer(device, pointArena.memory, nil, 0);
+            id<MTLCommandBuffer> pointCommands = [queue commandBuffer];
+            pointCollector.execute(words.data(), words.size(), [&](const PM4Draw& draw) {
+                if (pointRenderer.encode(draw, pointCommands)) ++pointStats.rendered;
+                else pointStats.fail(pointRenderer.error);
+            });
+            [pointCommands commit]; [pointCommands waitUntilCompleted];
+            if (pointStats.failed) std::printf("FAIL points: %s\n", pointStats.error.c_str());
+            assert(pointCommands.status == MTLCommandBufferStatusCompleted && !pointCommands.error);
+            assert(pointStats.rendered == 1 && pointStats.failed == 0);
+            std::uint8_t pixels[width * height * 4] = {};
+            readPixels(device, queue, pointRenderer.target(pm4_primitive_test::target), pixels);
+            unsigned lit = 0;
+            for (unsigned k = 0; k < width * height; ++k) {
+                const std::uint8_t* p = pixels + 4 * k;
+                if (p[0] || p[1] || p[2] || p[3]) { ++lit; assert(p[0] == 16 && p[1] == 32 && p[2] == 64 && p[3] == 64); }
+            }
+            if (lit != 24) std::printf("FAIL points: %u pixels lit, 24 expected\n", lit);
+            assert(lit == 24);
+            std::puts("PASS points of PA_SU_POINT_SIZE drawn as Metal points");
+        }
         // Restart markers split fans/strips before they reach the shader.
         // The marker names a valid central vertex; no bridge may reach the gap.
         for (const unsigned primitive : {5u, 6u}) for (const unsigned indexBytes : {2u, 4u}) {

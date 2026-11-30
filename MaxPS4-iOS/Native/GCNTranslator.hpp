@@ -1747,7 +1747,7 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
 // returns colour target 0.
 inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTranslation& ps, const std::string& vsName,
                                        const std::string& psName, std::uint32_t psInputAddr, const std::uint32_t inputCntl[32], bool nativeTextures = false,
-                                       unsigned colorTargets = 1, unsigned uintTargets = 0, unsigned intTargets = 0) {
+                                       unsigned colorTargets = 1, unsigned uintTargets = 0, unsigned intTargets = 0, float pointSize = 0.0f) {
     // `colorTargets`: bit k, colour attachment k receives MRT k (0 when the
     // program does not export it). Target 0 alone keeps the float4 return.
     // `uintTargets`/`intTargets`: attachments in an integer format, which
@@ -1763,8 +1763,17 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1)
             s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
-    s += "};\n"
-         "GCN_FN GCNVaryings gcn_run_vertex(uint index, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
+    s += "};\n";
+    // Points (pointSize > 0, in pixels): the vertex stage returns their size too,
+    // in a struct of its own (the fragment stage's input cannot hold it).
+    if (pointSize > 0.0f) {
+        s += "struct GCNPointVaryings {\n    float4 position [[position]];\n    float point_size [[point_size]];\n";
+        for (unsigned p = 0; p < 32; ++p)
+            if ((vs.params >> p) & 1)
+                s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
+        s += "};\n";
+    }
+    s += "GCN_FN GCNVaryings gcn_run_vertex(uint index, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
          "    GCNLane L; gcn_lane_init(L);\n";
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    L.param[" + std::to_string(p) + "] = float4(0.0f);\n";
@@ -1778,7 +1787,7 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    o.p" + std::to_string(p) + " = L.param[" + std::to_string(p) + "];\n";
     s += "    return o;\n}\n"
-         "vertex GCNVaryings gcn_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
+         "vertex " + std::string(pointSize > 0.0f ? "GCNPointVaryings" : "GCNVaryings") + " gcn_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
          "    device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]],\n"
          "    device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {\n"
          "    GCNSlots S = GCN_SLOT_ARGS;\n"
@@ -1800,9 +1809,16 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "        o.p" + std::to_string(p) + " = got[1].p" + std::to_string(p) + " + got[2].p" + std::to_string(p) + " - got[0].p" + std::to_string(p) + ";\n";
     s += "    }\n"
-         "    if ((D.flags & GCN_DRAW_FLIP_Y) != 0u) o.position.y = -o.position.y;\n"
-         "    return o;\n}\n"
-         "struct GCNFragment { float4 color [[color(0)]]; uint coverage [[sample_mask]]; };\n";
+         "    if ((D.flags & GCN_DRAW_FLIP_Y) != 0u) o.position.y = -o.position.y;\n";
+    if (pointSize > 0.0f) {
+        char size[32];
+        std::snprintf(size, sizeof size, "%.4ff", double(pointSize));
+        s += "    GCNPointVaryings q; q.position = o.position; q.point_size = " + std::string(size) + ";\n";
+        for (unsigned p = 0; p < 32; ++p)
+            if ((vs.params >> p) & 1) s += "    q.p" + std::to_string(p) + " = o.p" + std::to_string(p) + ";\n";
+        s += "    return q;\n}\n";
+    } else s += "    return o;\n}\n";
+    s += "struct GCNFragment { float4 color [[color(0)]]; uint coverage [[sample_mask]]; };\n";
     if (mrt) {
         s += "struct GCNFragmentMRT {";
         for (unsigned c = 0; c < 8; ++c)
