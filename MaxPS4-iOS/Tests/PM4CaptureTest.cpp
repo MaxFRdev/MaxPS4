@@ -6,6 +6,7 @@
 #include "../Native/PM4DrawCollector.hpp"
 #include <cassert>
 #include <cstdio>
+#include <set>
 #include <vector>
 using namespace maxps4::gpu;
 using gcn_detail::u32;
@@ -115,4 +116,27 @@ int main(int argc, char** argv) {
     assert(replayed[0].vs == original[0].vs && replayed[0].ps == original[0].ps && replayed[0].target == original[0].target &&
            replayed[0].count == original[0].count && std::memcmp(replayed[0].scissor, original[0].scissor, sizeof replayed[0].scissor) == 0);
     std::puts("PASS PM4 capture: collector state, submission and pages read replay the recorded draw");
+
+    // A program no draw read yet is recorded whole: a branch to the next page
+    // followed, nothing past s_endpgm, a 64-bit instruction across a page boundary.
+    {
+        constexpr std::uint64_t entry = 0x11ff0;
+        arena.code(entry, {0xbf820000U | 0x402, 0xbf810000U});           // s_branch 0x12ffc · s_endpgm (not reached)
+        arena.code(0x12ffc, {0xd2820031U, 0x00000000U, 0xbf810000U});    // VOP3 across 0x13000 · s_endpgm
+        arena.code(0x14000, {0xdeadbeefU});                              // past the end: not recorded
+        const std::string more = path + ".program";
+        {
+            PM4CaptureWriter writer(more, arena.memory.read);
+            writer.program(entry);
+            writer.program(entry); // once per address
+            assert(writer.ok() && writer.programCount() == 1);
+        }
+        const PM4Capture programCapture = PM4Capture::load(more);
+        assert(programCapture.error.empty());
+        std::set<std::uint64_t> pages;
+        for (const auto& r : programCapture.records) if (r.kind == 3 || r.kind == 6) pages.insert(r.b);
+        assert(pages.size() == 3 && pages.count(0x11000) && pages.count(0x12000) && pages.count(0x13000) && !pages.count(0x14000));
+        std::remove(more.c_str());
+        std::puts("PASS PM4 capture: a program is recorded whole, branches followed, nothing past s_endpgm");
+    }
 }

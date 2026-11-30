@@ -2,7 +2,9 @@
 // A capture of the game's GPU work over a few displayed frames, to replay it
 // away from the iPhone (Tools/pm4-replay): every submission's PM4 words, the
 // collector's register state when it began, each guest page the renderer
-// read (as it was at its first read) and the displayed buffers. It holds the
+// read (as it was at its first read), every program a draw or dispatch names
+// (whole, even for draws still waiting for their pipeline) and the displayed
+// buffers. It holds the
 // game's own data (programs, textures): analysis only, never committed.
 //
 // File: the magic "MXCAP1\0\0", then records, little-endian:
@@ -13,6 +15,7 @@
 //   4 flip             a = width | height << 16, b = the displayed buffer's address
 //   5 note             a = bytes                 payload: text (why the capture ended early)
 //   6 zero page        b = address               a 4 KiB page of zeros, no payload
+#include "GCNDecoder.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -60,6 +63,37 @@ public:
                 if (read_(at + piece, bytes, 256)) keep(at + piece, bytes, 256);
         }
     }
+    // A program's whole code, branches followed to s_endpgm. The renderer
+    // reads a program only when it builds its pipeline or encodes its draw:
+    // a draw waiting for its pipeline reads none, and CoD's first capture
+    // held the pixel programs of 104 pairs out of 562. Once per address.
+    void program(std::uint64_t entry) {
+        if (!ok() || !entry || full() || !programs_.insert(entry).second) return;
+        std::vector<std::uint64_t> work{entry};
+        std::unordered_set<std::uint64_t> seen;
+        while (!work.empty() && seen.size() < maxInstructions) {
+            std::uint64_t pc = work.back();
+            work.pop_back();
+            while (seen.size() < maxInstructions && seen.insert(pc).second) {
+                std::uint32_t words[3] = {};
+                std::size_t available = 0;
+                if (read_(pc, words, sizeof words)) available = 3;
+                else while (available < 3 && read_(pc + 4 * available, &words[available], 4)) ++available;
+                GCNInstruction i{};
+                if (!available || decodeGCNInstruction(words, available, std::size_t(pc / 4), i) != GCNError::none) break;
+                touch(pc, 4ull * i.size);
+                const std::uint64_t next = pc + 4ull * i.size;
+                if (i.encoding == GCNEncoding::sopp) {
+                    const std::uint64_t target = pc + 4 + 4 * std::int64_t(std::int16_t(i.word0 & 0xffff));
+                    if (i.opcode == 1) break;                                   // s_endpgm
+                    if (i.opcode == 2) { work.push_back(target); break; }       // s_branch
+                    if (i.opcode >= 4 && i.opcode <= 9) work.push_back(target); // s_cbranch_*
+                }
+                pc = next;
+            }
+        }
+    }
+    std::size_t programCount() const { return programs_.size(); }
     void close() {
         if (file_) std::fclose(file_);
         file_ = nullptr;
@@ -82,7 +116,8 @@ private:
     }
     std::FILE* file_ = nullptr;
     std::function<bool(std::uint64_t, void*, std::size_t)> read_;
-    std::unordered_set<std::uint64_t> pages_;
+    static constexpr std::size_t maxInstructions = 1u << 16;
+    std::unordered_set<std::uint64_t> pages_, programs_;
     std::uint64_t limit_, memory_ = 0, written_ = 0;
     bool failed_ = false;
 };

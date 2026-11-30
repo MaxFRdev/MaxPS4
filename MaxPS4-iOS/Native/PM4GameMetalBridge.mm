@@ -104,6 +104,12 @@ struct GameMetalState {
     // A capture (PM4Capture.hpp): armed until the next displayed frame, then
     // recording until `captureFrames` more were displayed. Under `mutex`.
     std::unique_ptr<PM4CaptureWriter> capture;
+    // Reads, during a capture, what every draw's programs read (descriptors,
+    // scalar tables), as the renderer does only for the draws it encodes.
+    // Its lanes' stores are dropped, as the renderer's scanner's are.
+    GCNMemory captureScanMemory{[this](uint64_t a, void* d, size_t n) { return memory.read(a, d, n); },
+                                [](uint64_t, const void*, size_t) { return true; }};
+    std::unique_ptr<PM4ResourceScanner> captureScanner;
     std::string capturePath, captureState;
     unsigned captureFrames = 0, captureFlips = 0;
     bool captureArmed = false;
@@ -115,10 +121,25 @@ struct GameMetalState {
         const double megabytes = double(capture->bytes()) / (1 << 20);
         capture->close();
         capture.reset();
+        captureScanner.reset();
         char text[160];
         std::snprintf(text, sizeof text, "%s%.1f Mo, %u images%s%s", ok ? "terminée : " : "échouée (écriture) : ", megabytes, captureFlips,
                       why.empty() ? "" : " · ", why.c_str());
         captureState = text;
+    }
+    // Before the renderer sees it (it may wait for its pipeline, or be left
+    // out after a refused draw): the draw's whole programs and what they read.
+    void captureDraw(const PM4Draw& d) {
+        if (!capture || !captureScanner) return;
+        capture->program(d.vs);
+        capture->program(d.ps);
+        if (d.vsUserCount >= 2) capture->program(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32); // fetch shader
+        captureScanner->scan(d);
+    }
+    void captureDispatch(const PM4Dispatch& c) {
+        if (!capture || !captureScanner) return;
+        capture->program(c.program);
+        captureScanner->scan(c);
     }
     std::string programCosts; // GPU time per pixel program in the last timed batch.
     Clock::time_point nextTiming{};
@@ -446,6 +467,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.collector.execute(words, count, [&](const PM4Draw& draw) {
             struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDraw{s.drawCallMs};
             ++s.phaseDraw; s.phasePS = draw.ps;
+            if (s.capture) s.captureDraw(draw);
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
             if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
@@ -466,6 +488,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }
         }, [&](const PM4Dispatch& dispatch) {
             struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDispatch{s.dispatchCallMs};
+            if (s.capture) s.captureDispatch(dispatch);
             // A dispatch that cannot run is skipped, as before compute support.
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
@@ -566,6 +589,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.capture = std::make_unique<PM4CaptureWriter>(s.capturePath, [reader](uint64_t a, void* d, size_t n) { return bool(reader(a, d, n)); });
         if (!s.capture->ok()) { s.capture.reset(); s.captureState = "échouée : fichier impossible à créer"; }
         else {
+            s.captureScanner = std::make_unique<PM4ResourceScanner>(s.captureScanMemory, true);
             s.capture->state(s.collector.persistentState());
             s.capture->flip(address, width, height);
             s.captureFlips = 0;
