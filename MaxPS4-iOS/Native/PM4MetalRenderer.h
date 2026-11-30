@@ -389,7 +389,9 @@ private:
         // together (CoD's mission) left the iPhone's compiler service
         // thrashing, each taking a minute. The rest wait their turn, in order.
         // Pipeline creations stay outside it (counted in pipelinesRunning).
-        static constexpr unsigned compileLimit = 4;
+        // Six since compiles go through launchQueue: CoD's next report had 467
+        // libraries waiting and 70 pipelines, both stages ten at a time in all.
+        static constexpr unsigned compileLimit = 6;
         unsigned compilesRunning = 0, pipelinesRunning = 0;
         std::deque<Queued> compileQueue;
         // Every compile and pipeline creation is asked from this queue, at
@@ -413,7 +415,7 @@ private:
         // Pipeline creations have a queue of their own: unbounded, 49 ran at once
         // and the slowest took 70 s (59 built in a session, 756 waiting);
         // sharing the library limit starved them (38 built). Six at a time.
-        static constexpr unsigned pipelineLimit = 6;
+        static constexpr unsigned pipelineLimit = 4; // four since launchQueue (see compileLimit)
         static constexpr bool kUseBinaryArchive = false; // see openArchive
         std::deque<Queued> pipelineQueue;
         void startPipeline(std::function<void()> job, Wanted wanted = nullptr) {
