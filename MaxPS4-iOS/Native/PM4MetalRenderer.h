@@ -392,11 +392,23 @@ private:
         static constexpr unsigned compileLimit = 4;
         unsigned compilesRunning = 0, pipelinesRunning = 0;
         std::deque<Queued> compileQueue;
+        // Every compile and pipeline creation is asked from this queue, at
+        // user-initiated QoS: Metal's compiler service works at the asking
+        // thread's priority, and the asks came from the game's submission
+        // thread or Metal's completion queues while the game's threads kept
+        // the CPU busy (a pipeline took the iPhone 40 to 160 s, the CI's Mac
+        // 0.3 s). Until they are built the scene is not drawn at all.
+        dispatch_queue_t launchQueue = dispatch_queue_create("maxps4.metal.compile",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+        void launch(std::function<void()> job) {
+            if (!launchQueue) { job(); return; }
+            dispatch_async(launchQueue, ^{ job(); });
+        }
         void startCompile(std::function<void()> job, Wanted wanted = nullptr) {
             { std::lock_guard<std::mutex> lock(mutex);
               if (compilesRunning >= compileLimit) { compileQueue.push_back({std::move(wanted), std::move(job)}); return; }
               ++compilesRunning; }
-            job();
+            launch(std::move(job));
         }
         // Pipeline creations have a queue of their own: unbounded, 49 ran at once
         // and the slowest took 70 s (59 built in a session, 756 waiting);
@@ -408,21 +420,21 @@ private:
             { std::lock_guard<std::mutex> lock(mutex);
               if (pipelinesRunning >= pipelineLimit) { pipelineQueue.push_back({std::move(wanted), std::move(job)}); return; }
               ++pipelinesRunning; }
-            job();
+            launch(std::move(job));
         }
         void pipelineDone() {
             std::function<void()> job;
             { std::lock_guard<std::mutex> lock(mutex);
               if (pipelineQueue.empty()) { --pipelinesRunning; return; }
               job = takeNewest(pipelineQueue); }
-            job();
+            launch(std::move(job));
         }
         void compileDone() {
             std::function<void()> job;
             { std::lock_guard<std::mutex> lock(mutex);
               if (compileQueue.empty()) { --compilesRunning; return; }
               job = takeNewest(compileQueue); }
-            job();
+            launch(std::move(job));
         }
     };
     std::shared_ptr<AsyncPipelines> async_ = std::make_shared<AsyncPipelines>();
