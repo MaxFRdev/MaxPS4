@@ -1070,23 +1070,27 @@ private:
         auto fetchAt = [&](int ix, int iy, float c[4]) {
             bool bx, by;
             const int ax = address(ix, int(t.width), clampX, bx), ay = address(iy, int(t.height), clampY, by);
-            if (bx || by) { std::memcpy(c, borderColor[borderType], sizeof(float) * 4); return true; }
-            return texel(t, ax, ay, c);
+            if (bx || by) std::memcpy(c, borderColor[borderType], sizeof(float) * 4);
+            else if (!texel(t, ax, ay, c)) return false;
+            if (compare) {
+                const float value = c[component < 4 ? component : 0];
+                const unsigned func = (ssharp[0] >> 12) & 7;
+                const bool pass = func == 7 || (func == 1 && reference < value) || (func == 2 && reference == value) ||
+                    (func == 3 && reference <= value) || (func == 4 && reference > value) ||
+                    (func == 5 && reference != value) || (func == 6 && reference >= value);
+                std::fill_n(c, 4, pass ? 1.0f : 0.0f);
+            }
+            return true;
         };
         const int dx = int((offset & 63u) ^ 32u) - 32;
         const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
         if (component < 4) {
             const int x0 = int(std::floor(x - 0.5f)) + dx;
             const int y0 = int(std::floor(y - 0.5f)) + dy;
-            const unsigned func = (ssharp[0] >> 12) & 7;
             for (unsigned n = 0; n < 4; ++n) {
                 float c[4];
                 if (!fetchAt(x0 + int(n == 1 || n == 2), y0 + int(n < 2), c)) return false;
-                const float value = c[component];
-                const bool pass = func == 7 || (func == 1 && reference < value) || (func == 2 && reference == value) ||
-                    (func == 3 && reference <= value) || (func == 4 && reference > value) ||
-                    (func == 5 && reference != value) || (func == 6 && reference >= value);
-                out[n] = compare ? float(pass) : value;
+                out[n] = c[component];
             }
             return true;
         }
@@ -1180,15 +1184,15 @@ private:
             std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
         }
         // Address layout: [offset][bias][compare][derivatives] coordinates [lod/clamp].
+        const unsigned base = op & ~16u;
         unsigned first = 0;
-        if (op == 37 || op == 38 || op == 53 || op == 54) first = 1;      // bias variants
+        if (base == 37 || base == 38 || base == 45 || base == 46) first = 1;
         const bool offset = op >= 48 && op < 64;
-        if (offset) first += 1;                                          // _o: offsets first
-        if (op == 34 || op == 35 || op == 50 || op == 51) first += 4;      // _d: ds/dx, dt/dx, ds/dy, dt/dy
+        if (offset) ++first;
         const bool compare = (op >= 40 && op < 48) || (op >= 56 && op < 64);
-        if (compare && !gather) return fail("depth-compare sampling");
         const unsigned reference = first;
         if (compare) ++first;
+        if (base == 34 || base == 35 || base == 42 || base == 43) first += 4;
         unsigned component = 4;
         if (gather) {
             component = 0;

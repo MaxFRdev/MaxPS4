@@ -1147,25 +1147,23 @@ private:
                    (offset ? v(vaddr) : std::string("0u")) + ", " + std::to_string(component) + "u, " +
                    (compare ? "true, gf(" + v(vaddr + reference) + ")" : "false, 0.0f") + ")";
         } else if (op >= 32 && op < 64) {
-            // A depth-compare sample (shadow maps) reads the depth without the
-            // S# comparison, then compares the reference with it by the S#
-            // DEPTH_COMPARE_FUNC: 1.0 where it passes, 0.0 where not.
-            res += "GCNRes4 sm = {{" + s(samp) + (compare ? " & ~0x7000u" : "") + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
+            res += "GCNRes4 sm = {{" + s(samp) + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
             const std::string unorm = (w & 0x1000u) ? "true" : "false";
             std::string u = "gf(" + v(vaddr + first) + ")", y = "gf(" + v(vaddr + first + 1) + ")";
             // Only 3D textures use the third coordinate. DA already accounts
             // for the array slice or cube face, which _O does not displace.
             std::string z;
-            if (!array && vaddr + first + 2 < 256) z = "gf(" + v(vaddr + first + 2) + ")";
+            if (!compare && !array && vaddr + first + 2 < 256) z = "gf(" + v(vaddr + first + 2) + ")";
             if (offset) {
                 res += "uint offset = " + v(vaddr) + "; bool un = " + unorm + " || ((sm.d[0] >> 15) & 1u) != 0u; ";
                 u = "gcn_offset_coordinate(" + u + ", (t.d[2] & 0x3fffu) + 1u, un, offset)";
                 y = "gcn_offset_coordinate(" + y + ", ((t.d[2] >> 14) & 0x3fffu) + 1u, un, offset >> 8)";
                 if (!z.empty()) z = "gcn_offset_coordinate(" + z + ", (t.d[4] & 0x1fffu) + 1u, un, offset >> 16)";
             }
-            call = "gcn_sample(M, t, sm, " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
             if (compare)
-                call = "gcn_depth_compare(" + call + ", gf(" + v(vaddr + reference) + "), (" + s(samp) + " >> 12) & 7u)";
+                call = "gcn_sample_compare(M, t, sm, " + unorm + ", " + u + ", " + y + ", gf(" + v(vaddr + reference) + "))";
+            else
+                call = "gcn_sample(M, t, sm, " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
         } else if (op == 0 || op == 1 || op == 2) {
             // image_load_mip reads level 0 like image_load.
             call = std::string(options_.stage == GCNStage::compute ? "gcn_image_load_linear" : "gcn_image_load") + "(M, t, " +

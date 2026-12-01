@@ -619,9 +619,25 @@ GCN_FN float gcn_compare_depth(float z, float q, uint f) {
              (f == 4u && q > z) || (f == 5u && q != z) || (f == 6u && q >= z);
     return p ? 1.0f : 0.0f;
 }
-GCN_FN float4 gcn_depth_compare(float4 c, float q, uint f) {
-    float r = gcn_compare_depth(c[0], q, f);
-    return float4(r, r, r, r);
+// Filter the per-texel comparison results (PCF) for a depth sample.
+GCN_OUTLINE float4 gcn_sample_compare(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float reference) {
+    const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+    const bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
+    const float width = float((t.d[2] & 0x3fffu) + 1u), height = float(((t.d[2] >> 14) & 0x3fffu) + 1u);
+    const float x = (un ? u : u * width) - (linear ? 0.5f : 0.0f);
+    const float y = (un ? v : v * height) - (linear ? 0.5f : 0.0f);
+    const float left = gcn_floor(x), top = gcn_floor(y);
+    const float ax = x - left, ay = y - top;
+    const uint func = (s.d[0] >> 12) & 7u;
+    float result = 0.0f;
+    const uint taps = linear ? 4u : 1u;
+    for (uint n = 0u; n < taps; ++n) {
+        const bool right = (n & 1u) != 0u, down = (n & 2u) != 0u;
+        const float4 texel = gcn_fetch(M, t, s, int(left) + int(right), int(top) + int(down));
+        const float weight = linear ? (right ? ax : 1.0f - ax) * (down ? ay : 1.0f - ay) : 1.0f;
+        result += weight * gcn_compare_depth(texel[0], reference, func);
+    }
+    return float4(result, result, result, result);
 }
 // Gather returns the four point samples around the bilinear footprint, in
 // GCN order: lower left, lower right, upper right, upper left.

@@ -74,6 +74,18 @@ int main(int argc, char** argv) {
     bool constants = false;
     for (const auto& range : capturing.scan(tiledDraw)) constants |= range.base <= 0x13000 && 0x13000 < range.base + range.size;
     assert(constants && capturing.images().size() == 1 && capturing.pixelError().empty());
+    // A depth comparison on a readable image must run through to the
+    // scalar load afterwards, without reporting an unsupported instruction.
+    constexpr std::uint64_t comparePS = 0x14100;
+    arena.code(comparePS, {
+        0xf0a00100, 0x00400400, // image_sample_c v4, ref in v0, xy in v1:v2
+        0xc2080d00,             // s_buffer_load_dword s16, s[12:15], 0x0
+        0xbf810000});
+    PM4Draw compareDraw = d;
+    compareDraw.ps = comparePS;
+    compareDraw.psUser[8] |= 0x7000u; // comparison always passes
+    capturing.scan(compareDraw);
+    assert(capturing.pixelError().empty() && capturing.images().size() == 1 && capturing.scalarLoads().size() == 1);
     PM4ResourceScanner reused(arena.memory);
     auto check = [&] {
         const auto& current = reused.scan(d);

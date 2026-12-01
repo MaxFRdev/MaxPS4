@@ -197,16 +197,19 @@ inline constexpr std::uint32_t gatherSgprs[12] = {
 };
 inline void loadGatherPS(Arena& arena) {
     arena.code(gatherPS, {
+        0xf0a00100, 0x00401806, // image_sample_c: reference, x, y in v6..v8
         0xf1000200, 0x00400800, // image_gather4: green at (v0, v1)
         0xf17c0200, 0x00400c02, // image_gather4_c_lz_o: offset, reference, x, y (v2..v5)
         0xf0dc0200, 0x00401610, // image_sample_lz_o: offset, normalized x/y in v16..v18
         0xf0dc1200, 0x00401713, // image_sample_lz_o unorm: offset, texel x/y in v19..v21
         0xf800000f, 0x0b0a0908, // exp mrt0, v8..v11
         0xf800001f, 0x0f0e0d0c, // exp mrt1, v12..v15
-        0xf800082f, 0x17161716, // exp mrt2, v22, v23, v22, v23 done
+        0xf800002f, 0x17161716, // exp mrt2, v22, v23, v22, v23
+        0xf800083f, 0x18181818, // exp mrt3, v24 replicated, done
         0xbf810000
     });
-    for (unsigned n = 0; n < 6; ++n) arena.put(gatherTexture + 4 * n, 0xff000000 | ((25 + 40 * n) << 8));
+    for (unsigned n = 0; n < 6; ++n)
+        arena.put(gatherTexture + 4 * n, 0xff000000 | ((25 + 40 * n) << 8) | (n % 3 ? 255u : 0u));
 }
 
 } // namespace gcn_test
