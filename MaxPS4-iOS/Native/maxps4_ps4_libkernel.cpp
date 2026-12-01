@@ -422,6 +422,11 @@ constexpr Binding bindings[] = {
     {"scePadReadState", "YndgXqQVV7c", PS4KernelService::pad_read_state, "libScePad"},
     {"scePadGetControllerInformation", "gjP9-KQzoUk", PS4KernelService::pad_information, "libScePad"},
     {"scePadGetHandle", "u1GRHp+oWoY", PS4KernelService::pad_handle, "libScePad"},
+    // The Ext variants take the arguments of the plain ones (OpenExt adds a parameter, not checked).
+    {"scePadOpenExt", "WFIiSfXGUq8", PS4KernelService::pad_open_ext, "libScePad"},
+    {"scePadOpenExt2", "71E9e6n+2R8", PS4KernelService::pad_open_ext, "libScePad"},
+    {"scePadReadExt", "QjwkT2Ycmew", PS4KernelService::pad_read, "libScePad"},
+    {"scePadReadStateExt", "5Wf4q349s+Q", PS4KernelService::pad_read_state, "libScePad"},
     {"sceAvPlayerInit", "aS66RI0gGgo", PS4KernelService::avplayer_init, "libSceAvPlayer"},
     {"sceAvPlayerInitEx", "o9eWRkSL+M4", PS4KernelService::avplayer_init_ex, "libSceAvPlayer"},
     {"sceNgs2SystemCreate", "koBbCMvOKWw", PS4KernelService::ngs2_system_create, "libSceNgs2"},
@@ -671,6 +676,14 @@ constexpr Binding bindings[] = {
     {"sceNetCtlGetInfo", "obuxdTiwkF8", PS4KernelService::netctl_info, "libSceNetCtl"},
     {"sceNetCtlRegisterCallback", "UJ+Z7Q+4ck0", PS4KernelService::netctl_callback, "libSceNetCtl"},
     {"sceNetCtlCheckCallback", "iQw3iQPhvUQ", PS4KernelService::succeed, "libSceNetCtl"},
+    // IPv6 variants: disconnected too.
+    {"sceNetCtlGetStateV6", "+lxqIKeU9UY", PS4KernelService::netctl_state, "libSceNetCtl"},
+    {"sceNetCtlGetInfoV6", "Jy1EO5GdlcM", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlGetResultV6", "H5yARg37U5g", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlGetNatInfo", "JO4yuTuMoKI", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlRegisterCallbackV6", "1NE9OWdBIww", PS4KernelService::netctl_callback, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallback", "Rqm2OnZMCz0", PS4KernelService::succeed, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallbackV6", "hIUVeUNxAwc", PS4KernelService::succeed, "libSceNetCtl"},
     {"sceNetInit", "Nlev7Lg8k3A", PS4KernelService::succeed, "libSceNet"},
     {"sceNetPoolCreate", "dgJBaeJnGpo", PS4KernelService::net_pool, "libSceNet"},
     // PlayGo: every chunk is installed and local, nothing is left to download.
@@ -2637,6 +2650,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return valid(uint32_t(c.rdi)) && valid(uint32_t(c.rsi)) ? 0 : 0x08000000;
     }
     case S::pad_open: return pad_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), c.rcx);
+    case S::pad_open_ext: return pad_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), 0); // OpenExt's parameter: a different structure
     case S::pad_close: return pad_.close(signed32(c.rdi));
     case S::pad_handle: return pad_.get_handle(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx));
     case S::pad_read: return pad_.read(signed32(c.rdi), c.rsi, signed32(c.rdx), false);

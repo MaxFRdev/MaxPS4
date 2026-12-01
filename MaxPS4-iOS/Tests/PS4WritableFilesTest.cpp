@@ -331,6 +331,16 @@ int main() {
     assert(call(S::msg_term) == 0 && call(S::msg_status) == 0);
     assert(call(S::error_init) == 0 && call(S::error_open, 0) == 0 && call(S::error_status) == 3 && call(S::error_term) == 0);
     assert(call(S::netctl_state, 0x11900) == 0 && value32(0x11900) == 0);
+    // scePadOpenExt: its parameter (not Open's, which must be zero) is not checked.
+    {
+        const uint8_t param[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        assert(memory.write(0x11980, param, 8) && call(S::pad_init) == 0);
+        const auto handle = call(S::pad_open_ext, 1, 0, 0, 0x11980);
+        assert(handle > 0 && call(S::pad_close, uint64_t(handle)) == 0);
+        assert(resolve_libkernel("WFIiSfXGUq8", "libScePad", "libScePad", 1) == S::pad_open_ext);
+        assert(resolve_libkernel("5Wf4q349s+Q", "libScePad", "libScePad", 1) == S::pad_read_state);
+        assert(resolve_libkernel("+lxqIKeU9UY", "libSceNetCtl", "libSceNetCtl", 1) == S::netctl_state);
+    }
     assert(call(S::netctl_info, 1, 0x11c80) == signed32(0x80412108U));
     assert(call(S::netctl_callback, 0, 0, 0x11900) == 0 && value32(0x11900) == 1);
     assert(call(S::audio_port_state, 1, 0x11c80) == 0 && value32(0x11c80) == (1 | 2 << 16));
