@@ -466,6 +466,10 @@ constexpr Binding bindings[] = {
     {"sceVideoOutGetEventData", "rWUTcKdkUzQ", PS4KernelService::video_event_data, "libSceVideoOut"},
     {"sceVideoOutGetEventCount", "Mt4QHHkxkOc", PS4KernelService::video_event_count, "libSceVideoOut"},
     {"sceVideoOutGetResolutionStatus", "6kPnj51T62Y", PS4KernelService::video_resolution, "libSceVideoOut"},
+    // Alternate NIDs of the same functions (the Sys variants, and a second vblank-status NID).
+    {"sceVideoOutSysGetResolutionStatus", "8XGijEoThE0", PS4KernelService::video_resolution, "libSceVideoOut"},
+    {"sceVideoOutSysAddVblankEvent", "Ek+VR4lcJQI", PS4KernelService::video_add_vblank, "libSceVideoOut"},
+    {"sceVideoOutGetVblankStatus", "d1AjT2uZJn0", PS4KernelService::video_vblank_status, "libSceVideoOut"},
     // Flips follow the host display; a requested rate changes nothing.
     {"sceVideoOutSetFlipRate", "CBiu4mCE1DA", PS4KernelService::video_flip_rate, "libSceVideoOut"},
     // Memory (shadPS4 kernel/memory.cpp).

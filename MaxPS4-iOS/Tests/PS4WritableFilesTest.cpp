@@ -78,6 +78,9 @@ int main() {
         assert(call(S::ftruncate, fd, 6) == 0 && call(S::lseek, fd, 6, 0) == 6);
         assert(call(S::sysconf, 47) == 16384 && call(S::sysconf, 9999) == kernel_error(inval));
         assert(resolve_libkernel("VAzswvTOCzI", "libScePosix", "libScePosix", 1) == S::unlink);
+        assert(resolve_libkernel("8XGijEoThE0", "libSceVideoOut", "libSceVideoOut", 1) == S::video_resolution);
+        assert(resolve_libkernel("Ek+VR4lcJQI", "libSceVideoOut", "libSceVideoOut", 1) == S::video_add_vblank);
+        assert(resolve_libkernel("d1AjT2uZJn0", "libSceVideoOut", "libSceVideoOut", 1) == S::video_vblank_status);
         assert(resolve_libkernel("6c3rCVE-fTU", "libkernel", "libkernel", 1) == S::open);
     }
     // AIO reads complete at submission: the result holds the size, state 3 (completed).
