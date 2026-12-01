@@ -233,7 +233,7 @@ constexpr Binding bindings[] = {
     {"pthread_cond_init", "0TyVk4MSLt0", PS4KernelService::cond_init},
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
     {"pthread_cond_wait", "Op8TBGY5KHg", PS4KernelService::cond_wait},
-    {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait},
+    {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait_abs}, // an absolute timespec*, not microseconds
     {"pthread_cond_signal", "2MOy+rUfuhQ", PS4KernelService::cond_signal},
     {"pthread_cond_broadcast", "mkx2fVhNMsg", PS4KernelService::cond_broadcast},
     {"pthread_condattr_init", "mKoTx03HRWA", PS4KernelService::succeed},
@@ -880,6 +880,57 @@ constexpr Binding bindings[] = {
     {"madvise", "Jahsnh4KKkg", PS4KernelService::succeed, "libkernel", true},
     {"flock", "9eMlfusH4sU", PS4KernelService::succeed, "libkernel", true},
     {"fcntl", "8nY19bKoiZk", PS4KernelService::succeed, "libkernel", true},
+    // Timed locks and attribute calls (pthread_* names return errno values).
+    {"pthread_mutex_timedlock", "Io9+nTKXZtA", PS4KernelService::mutex_timedlock_abs},
+    {"pthread_rwlock_timedrdlock", "lb8lnYo-o7k", PS4KernelService::rwlock_rd_abs},
+    {"pthread_rwlock_timedwrlock", "9zklzAl9CGM", PS4KernelService::rwlock_wr_abs},
+    // The reltimed ones take microseconds (u32); the sce names return Orbis codes.
+    {"pthread_rwlock_reltimedrdlock_np", "dYv-+If2GPk", PS4KernelService::rwlock_rd_us},
+    {"pthread_rwlock_reltimedwrlock_np", "RRnSj8h8VR4", PS4KernelService::rwlock_wr_us},
+    {"scePthreadRwlockTimedrdlock", "iPtZRWICjrM", PS4KernelService::rwlock_rd_us},
+    {"scePthreadRwlockTimedwrlock", "adh--6nIqTk", PS4KernelService::rwlock_wr_us},
+    {"pthread_rwlockattr_init", "xFebsA4YsFI", PS4KernelService::succeed},
+    {"pthread_rwlockattr_destroy", "qsdmgXjqSgk", PS4KernelService::succeed},
+    {"pthread_rwlockattr_settype_np", "8NuOHiTr1Vw", PS4KernelService::succeed},
+    {"pthread_rwlockattr_gettype_np", "l+bG5fsYkhg", PS4KernelService::out_zero},
+    {"pthread_rwlockattr_setpshared", "OuKg+kRDD7U", PS4KernelService::succeed},
+    {"pthread_rwlockattr_getpshared", "VqEMuCv-qHY", PS4KernelService::out_zero},
+    {"scePthreadRwlockattrInit", "yOfGg-I1ZII", PS4KernelService::succeed},
+    {"scePthreadRwlockattrDestroy", "i2ifZ3fS2fo", PS4KernelService::succeed},
+    {"scePthreadRwlockattrSettype", "h-OifiouBd8", PS4KernelService::succeed},
+    {"scePthreadRwlockattrGettype", "Kyls1ChFyrc", PS4KernelService::out_zero},
+    {"pthread_attr_setstack", "-SrbXpGR1f0", PS4KernelService::attr_setstack},
+    {"pthread_attr_getstack", "vQm4fDEsWi8", PS4KernelService::attr_getstack},
+    {"pthread_attr_getguardsize", "JNkVVsVDmOk", PS4KernelService::attr_getguardsize},
+    {"scePthreadAttrGetguardsize", "txHtngJ+eyc", PS4KernelService::attr_getguardsize},
+    {"pthread_attr_getschedpolicy", "RtLRV-pBTTY", PS4KernelService::attr_getpolicy},
+    {"scePthreadAttrGetschedpolicy", "NMyIQ9WgWbU", PS4KernelService::attr_getpolicy},
+    {"pthread_attr_getinheritsched", "oLjPqUKhzes", PS4KernelService::attr_getinherit},
+    {"scePthreadAttrGetinheritsched", "lpMP8HhkBbg", PS4KernelService::attr_getinherit},
+    {"pthread_attr_getschedparam", "qlk9pSLsUmM", PS4KernelService::attr_getschedparam},
+    {"pthread_attr_getscope", "e2G+cdEkOmU", PS4KernelService::out_zero},
+    {"pthread_attr_getstackaddr", "DxmIMUQ-wXY", PS4KernelService::out_zero},
+    {"scePthreadAttrGetstackaddr", "Ru36fiTtJzA", PS4KernelService::out_zero},
+    {"pthread_attr_setschedpolicy", "JarMIy8kKEY", PS4KernelService::succeed},
+    {"pthread_attr_setscope", "xesmlSI-KCI", PS4KernelService::succeed},
+    {"pthread_attr_setstackaddr", "suCrEbr0xIQ", PS4KernelService::succeed},
+    {"scePthreadAttrSetstackaddr", "F+yfmduIBB8", PS4KernelService::succeed},
+    {"scePthreadAttrSetcreatesuspend", "GZSR0Ooae9Q", PS4KernelService::succeed},
+    {"pthread_attr_get_np", "Ucsu-OK+els", PS4KernelService::attr_get_np},
+    {"pthread_mutexattr_getprotocol", "yDaWxUE50s0", PS4KernelService::out_zero},
+    {"scePthreadMutexattrGetprotocol", "GoTmFeui+hQ", PS4KernelService::out_zero},
+    {"pthread_mutexattr_getpshared", "PmL-TwKUzXI", PS4KernelService::out_zero},
+    {"pthread_mutexattr_setpshared", "EXv3ztGqtDM", PS4KernelService::succeed},
+    {"scePthreadMutexattrSetpshared", "mxKx9bxXF2I", PS4KernelService::succeed},
+    {"pthread_mutexattr_setprioceiling", "ZLvf6lVAc4M", PS4KernelService::succeed},
+    {"scePthreadMutexattrSetprioceiling", "532IaQguwMg", PS4KernelService::succeed},
+    {"pthread_mutexattr_getprioceiling", "+m8+quqOwhM", PS4KernelService::out_zero},
+    {"scePthreadMutexattrGetprioceiling", "SgjMpyH9Z9I", PS4KernelService::out_zero},
+    {"pthread_condattr_getclock", "cTDYxTUNPhM", PS4KernelService::out_zero},
+    {"pthread_condattr_getpshared", "h0qUqSuOmC8", PS4KernelService::out_zero},
+    {"pthread_condattr_setpshared", "3BpP850hBT4", PS4KernelService::succeed},
+    {"scePthreadCondattrInit", "m5-2bsNfv7s", PS4KernelService::succeed},
+    {"scePthreadCondattrDestroy", "waPcxYiR3WA", PS4KernelService::succeed},
     // The other POSIX names of the file calls (also imported from libScePosix):
     // without them a game's mkdir or unlink "succeeded" without doing anything.
     {"_open", "6c3rCVE-fTU", PS4KernelService::open, "libkernel", true},
@@ -1125,6 +1176,27 @@ public:
     HostFD& operator=(const HostFD&) = delete;
     int fd;
 };
+// A deadline from a guest timespec: absolute on CLOCK_REALTIME, or relative.
+// Far deadlines (INT64_MAX seconds) are capped to a day from now.
+Error timespec_deadline(PS4GuestMemory& memory, uint64_t address, bool relative,
+                        std::chrono::system_clock::time_point& deadline) {
+    uint8_t spec[16];
+    if (!address || !memory.read(address, spec, sizeof(spec))) return fault;
+    const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+    if (nanos < 0 || nanos >= 1000000000) return inval;
+    const auto now = std::chrono::system_clock::now();
+    const auto cap = now + std::chrono::hours(24);
+    if (relative) {
+        deadline = seconds < 0 ? now : seconds >= 86400 ? cap :
+            now + std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos));
+        return ok;
+    }
+    const int64_t capSeconds = std::chrono::duration_cast<std::chrono::seconds>(cap.time_since_epoch()).count();
+    deadline = seconds < 0 ? now : seconds >= capSeconds ? cap :
+        std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos)));
+    return ok;
+}
 }
 const PS4KernelExport* libkernel_exports(size_t& count) {
     count = sizeof(bindings) / sizeof(bindings[0]);
@@ -2549,6 +2621,34 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
+    // pthread_mutex_timedlock(mutex*, abstime*) and the rwlock timed locks:
+    // tried until the deadline.
+    case S::mutex_timedlock_abs: case S::rwlock_rd_abs: case S::rwlock_wr_abs: case S::rwlock_rd_us: case S::rwlock_wr_us: {
+        std::chrono::system_clock::time_point deadline;
+        if (service == S::rwlock_rd_us || service == S::rwlock_wr_us)
+            deadline = std::chrono::system_clock::now() + std::chrono::microseconds(uint32_t(c.rsi));
+        else if (const Error e = timespec_deadline(memory_, c.rsi, false, deadline))
+            return kernel_error(e);
+        const bool writer = service == S::rwlock_wr_abs || service == S::rwlock_wr_us;
+        for (;;) {
+            const Error e = service == S::mutex_timedlock_abs ? threads_.trylock(c.rdi, thread)
+                                                               : threads_.rwlock_lock(c.rdi, thread, writer, false);
+            if (e != busy) return kernel_error(e);
+            if (std::chrono::system_clock::now() >= deadline) return kernel_error(timedout);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    // Attributes: pthread_attr_setstack(attr, addr, size) keeps the size;
+    // getstack(attr, void** addr, size_t* size) gives no address.
+    case S::attr_setstack: return kernel_error(threads_.attr_set_stack(c.rdi, c.rdx));
+    case S::attr_getstack:
+        if (!c.rsi || !write(c.rsi, 0, 8)) return kernel_error(inval);
+        return kernel_error(threads_.attr_get_stack(c.rdi, c.rdx));
+    case S::attr_getguardsize: return c.rsi && write(c.rsi, 0x1000, 8) ? 0 : kernel_error(inval);
+    case S::attr_getpolicy: return c.rsi && write(c.rsi, 2, 4) ? 0 : kernel_error(inval);  // SCHED_OTHER
+    case S::attr_getinherit: return c.rsi && write(c.rsi, 4, 4) ? 0 : kernel_error(inval); // PTHREAD_INHERIT_SCHED
+    // Getters whose value is 0: protocol, process-shared, clock, scope, rwlock kind.
+    case S::out_zero: return c.rsi && write(c.rsi, 0, 4) ? 0 : kernel_error(inval);
     // scePthreadGetname(thread, char name[32]).
     case S::app_content_space: return c.rsi && write(c.rsi, 4ull << 20, 8) ? 0 : kernel_error(inval);
     case S::net_mac_address: {
@@ -3580,6 +3680,14 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
     case PS4KernelService::cond_wait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, false, 0));
     // scePthreadCondTimedwait(cond, mutex, usec): a relative timeout.
     case PS4KernelService::cond_timedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
+    // pthread_cond_timedwait(cond, mutex, const timespec* abstime): CLOCK_REALTIME.
+    case PS4KernelService::cond_timedwait_abs: {
+        std::chrono::system_clock::time_point deadline;
+        if (const Error e = timespec_deadline(memory_, c.rdx, false, deadline)) return kernel_error(e);
+        const auto now = std::chrono::system_clock::now();
+        const uint64_t us = deadline <= now ? 0 : uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count());
+        return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, us));
+    }
     case PS4KernelService::cond_signal:
     case PS4KernelService::cond_broadcast:
         return threads_.known(thread) ?

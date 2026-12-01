@@ -525,6 +525,24 @@ int main() {
         assert(resolve_libkernel("HWxHOdbM-Pg", "libSceRtc", "libSceRtc", 1) == S::rtc_current_tick);
         assert(resolve_libkernel("CL6y9q-XbuQ", "libSceRtc", "libSceRtc", 1) == S::rtc_add_months);
     }
+    // Timed locks take a deadline (CLOCK_REALTIME timespec) or a relative time in microseconds.
+    {
+        assert(resolve_libkernel("Io9+nTKXZtA", "libScePosix", "libScePosix", 1) == S::mutex_timedlock_abs);
+        assert(resolve_libkernel("27bAgiJmOh0", "libkernel", "libkernel", 1) == S::cond_timedwait_abs);
+        assert(resolve_libkernel("BmMjYxmew1w", "libkernel", "libkernel", 1) == S::cond_timedwait);
+        assert(resolve_libkernel("dYv-+If2GPk", "libkernel", "libkernel", 1) == S::rwlock_rd_us);
+        // A deadline in 1970 has passed: an unlocked mutex is taken at once, a held one is not waited for.
+        uint8_t past[16]{}; put_le(past, 0, 1, 8);
+        assert(memory.write(0x11f00, past, sizeof(past)));
+        assert(call(S::mutex_init, 0x11f20) == 0);
+        assert(call(S::mutex_timedlock_abs, 0x11f20, 0x11f00) == 0);
+        const auto held = call(S::mutex_timedlock_abs, 0x11f20, 0x11f00);
+        assert(held == kernel_error(timedout) || held == kernel_error(deadlk));
+        assert(call(S::mutex_unlock, 0x11f20) == 0 && call(S::mutex_destroy, 0x11f20) == 0);
+        // Attributes: a new one reports SCHED_OTHER and a 4 KiB guard.
+        assert(call(S::attr_getpolicy, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 2);
+        assert(call(S::attr_getinherit, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 4);
+    }
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);
