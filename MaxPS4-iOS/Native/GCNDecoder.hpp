@@ -160,6 +160,9 @@ MAXPS4_GCN_TABLE(mtbuf)
     "image_gather4_c_l_o", "image_gather4_c_b_o", "image_gather4_c_b_cl_o", "image_gather4_c_lz_o", "image_get_lod" }
 MAXPS4_GCN_TABLE(mimg)
 #undef MAXPS4_GCN_ENTRIES
+inline bool imageAtomic(unsigned op) {
+    return op >= 15 && op <= 31 && op != 19;
+}
 // GCN gather opcodes mirror sample opcodes with the derivative variants reserved.
 inline bool imageGather(unsigned op) {
     return op >= 0x40 && op <= 0x5f && (op & 6u) != 2u;

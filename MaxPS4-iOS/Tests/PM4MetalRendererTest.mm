@@ -947,6 +947,31 @@ int main() {
         if (![barrier.report containsString:@"remplissages 3 "]) std::printf("FAIL multiplying fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"remplissages 3 "]);
         std::puts("PASS fill dispatches reach guest memory and targets without a kernel");
+        {
+            Arena atomicArena;
+            loadImageAtomicCS(atomicArena);
+            PM4Dispatch c;
+            c.program = imageAtomicCS;
+            std::copy_n(imageAtomicSgprs, 8, c.user);
+            c.userCount = 8;
+            std::fill_n(c.threads, 3, 1);
+            std::fill_n(c.groups, 3, 1);
+            PM4MetalRenderer renderer(device, atomicArena.memory, nil, 0, false,
+                [&](std::uint64_t guest, const void* bytes, std::size_t count, std::uint64_t*) -> std::int32_t {
+                    return atomicArena.memory.write(guest, bytes, count) ? 0 : -1;
+                });
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            const bool ran = renderer.dispatch(c, commands);
+            if (!ran) std::printf("FAIL image atomic dispatch: %s\n", renderer.error.c_str());
+            assert(ran && renderer.dispatchesEncoded == 1);
+            [commands commit]; [commands waitUntilCompleted];
+            assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+            assert(renderer.writebackGuestWrites());
+            std::uint32_t image[16] = {};
+            assert(atomicArena.memory.read(imageAtomicData, image, sizeof image));
+            for (unsigned n = 0; n < 16; ++n) assert(image[n] == 100u + n + (n == 5 ? 3u : 0u));
+            std::puts("PASS compute image atomic add writes back only the updated texel value");
+        }
         // A kernel's large range (1 MiB and more) is read and stored in place,
         // in the host memory under guest memory (hostView): the same records
         // as through a copy, and nothing written back.

@@ -180,6 +180,23 @@ int main(int argc, char** argv) {
     }
     arena.code(skipping, {0, 0, 0});
     arena.code(0x13800, {0, 0, 0, 0});
+    {
+        loadImageAtomicCS(arena);
+        PM4Dispatch c;
+        c.program = imageAtomicCS;
+        std::copy_n(imageAtomicSgprs, 8, c.user);
+        c.userCount = 8;
+        const auto& atomicRanges = capturing.scan(c);
+        assert(capturing.dispatchError().empty() && capturing.images().size() == 1);
+        assert(atomicRanges.size() == 1 && atomicRanges[0].base == imageAtomicData && atomicRanges[0].size == 64);
+        assert(capturing.stored().size() == 1 && capturing.stored()[0].base == imageAtomicData && capturing.stored()[0].size == 64);
+        GCNWave wave(arena.memory, 1);
+        std::copy_n(imageAtomicSgprs, 8, wave.s.begin());
+        wave.stored = [](std::uint64_t, std::uint64_t) {};
+        assert(wave.run(imageAtomicCS) && wave.v(2, 0) == 105);
+        std::uint32_t unchanged = 0;
+        assert(arena.memory.read(imageAtomicData + 20, &unchanged, 4) && unchanged == 105);
+    }
     if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
         constexpr unsigned rounds = 6, count = 2000;
         volatile std::uint64_t checksum = 0;

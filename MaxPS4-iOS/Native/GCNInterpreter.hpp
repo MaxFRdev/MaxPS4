@@ -1135,6 +1135,33 @@ private:
                 (d[2] & 0x3fff) + 1, ((d[2] >> 14) & 0x3fff) + 1, ((d[4] >> 13) & 0x3fff) + 1,
                 (d[1] >> 20) & 0x3f, (d[1] >> 26) & 15, (d[3] >> 20) & 0x1f, d[3] >> 28,
                 {d[3] & 7, (d[3] >> 3) & 7, (d[3] >> 6) & 7, (d[3] >> 9) & 7}};
+        auto recordImage = [&] {
+            if (!imageResource) return;
+            imageSampler = {};
+            if (sampleOp) std::copy_n(&s[samp], 4, imageSampler.begin());
+            std::array<std::uint32_t, 8> descriptor{};
+            std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
+        };
+        // The compute scan discovers atomics without mutating guest memory.
+        // Track the whole level since other lanes can address different texels.
+        if (gcn_detail::imageAtomic(op) && stored && t.type == 9 && t.tiling == 8 && t.dfmt == 4 && t.pitch >= t.width) {
+            const std::uint64_t size = imageSize(t, 4);
+            if (resource) resource(t.base, size);
+            stored(t.base, size);
+            recordImage();
+            if ((w >> 13) & 1u) {
+                for (unsigned lane = 0; lane < lanes_; ++lane) {
+                    if (!active(lane)) continue;
+                    const std::uint32_t x = v(vaddr, lane), y = v(vaddr + 1, lane);
+                    std::uint32_t previous = 0;
+                    if (x < t.width && y < t.height &&
+                        !memory_.read(t.base + (std::uint64_t(y) * t.pitch + x) * 4, &previous, 4))
+                        return fail("unreadable image atomic");
+                    v(vdata, lane) = previous;
+                }
+            }
+            return true;
+        }
         // 1D, 2D, 3D, cube and arrays read their first slice here; the range
         // noted covers every layer (cube faces, array layers, 3D depth slices),
         // which the translated programs reach through gcn_slice.
@@ -1150,12 +1177,7 @@ private:
         if (!gcnTilingReadable(t.tiling) || (i.opcode == 8 && t.tiling != 8)) {
             // Still named to imageResource: a tiled T# is often a colour target
             // the Metal renderer holds as a texture.
-            if (imageResource) {
-                imageSampler = {};
-                if (sampleOp) std::copy_n(&s[samp], 4, imageSampler.begin());
-                std::array<std::uint32_t, 8> descriptor{};
-                std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
-            }
+            recordImage();
             // A scan goes on: resources read after this image must still be found.
             if (tiledReadsZero) {
                 if (i.opcode == 8) return true;
@@ -1177,12 +1199,7 @@ private:
         const std::uint64_t layerBytes = (imageSize(t, bytes) + 255) & ~std::uint64_t(255);
         if (resource) resource(t.base, layers > 1 ? layerBytes * layers : imageSize(t, bytes));
         if (i.opcode == 8 && stored) stored(t.base, imageSize(t, bytes));
-        if (imageResource) {
-            imageSampler = {};
-            if (sampleOp) std::copy_n(&s[samp], 4, imageSampler.begin());
-            std::array<std::uint32_t, 8> descriptor{};
-            std::copy_n(d, 8, descriptor.begin()); imageResource(descriptor);
-        }
+        recordImage();
         // Address layout: [offset][bias][compare][derivatives] coordinates [lod/clamp].
         const unsigned base = op & ~16u;
         unsigned first = 0;

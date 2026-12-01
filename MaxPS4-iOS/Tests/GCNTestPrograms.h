@@ -212,4 +212,19 @@ inline void loadGatherPS(Arena& arena) {
         arena.put(gatherTexture + 4 * n, 0xff000000 | ((25 + 40 * n) << 8) | (n % 3 ? 255u : 0u));
 }
 
+constexpr std::uint64_t imageAtomicCS = 0x1d000, imageAtomicData = 0x1d100;
+inline constexpr std::uint32_t imageAtomicSgprs[8] = {
+    std::uint32_t(imageAtomicData >> 8), (4u << 20) | (4u << 26), 3u | (3u << 14), 0x90800fac, 3u << 13, 0, 0, 0
+};
+inline void loadImageAtomicCS(Arena& arena) {
+    arena.code(imageAtomicCS, {
+        0x7e000281, // v_mov_b32 v0, 1
+        0x7e020281, // v_mov_b32 v1, 1
+        0x7e040283, // v_mov_b32 v2, 3
+        0xf0442100, 0x00000200, // image_atomic_add v2, v0, s[0:7], dmask:1 glc
+        0xbf810000
+    });
+    for (unsigned n = 0; n < 16; ++n) arena.put(imageAtomicData + 4 * n, 100u + n);
+}
+
 } // namespace gcn_test

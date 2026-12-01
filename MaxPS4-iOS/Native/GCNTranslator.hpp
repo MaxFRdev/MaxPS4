@@ -1193,7 +1193,7 @@ private:
             body_ += "}";
             sregs_.insert(126);
             return out_.error.empty();
-        } else if (op >= 15 && op <= 31 && op != 19) {
+        } else if (gcn_detail::imageAtomic(op)) {
             // image_atomic_* on a 2D image of 32-bit texels (its x, y in vaddr),
             // the GCNAtomic kinds of buffer_atomic_*: in compute kernels only,
             // dropped elsewhere (a returning one gives 0) like stores.
