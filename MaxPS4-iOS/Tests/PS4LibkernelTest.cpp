@@ -2,6 +2,9 @@
 #include "../Native/maxps4_fex_runtime.h"
 #include "GuestELFFixture.h"
 #include <cassert>
+#include <algorithm>
+#include <sys/mman.h>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -145,8 +148,45 @@ int main() {
                 assert(exports[i].code_size && exports[i].code_size <= 4096 && exports[i].code[exports[i].code_size - 1] == 0xc3);
                 ++routines;
             }
-        assert(routines == 21);
+        assert(routines == 36); // 21, then 15 libm functions (pow, sin, exp, log, atan2, ...)
         assert(resolve_libkernel("Q3VBxCXhUHs", "libSceLibcInternal", "libSceLibcInternal", 1) != S::unresolved);
+#if defined(__x86_64__) && defined(__linux__)
+        // The libm routines are x86-64 code: run them here, as a game would, against libm.
+        void* page = ::mmap(nullptr, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        assert(page != MAP_FAILED);
+        size_t used = 0;
+        auto routine = [&](const char* name) -> void* {
+            for (size_t i = 0; i < count; ++i)
+                if (!std::strcmp(exports[i].name, name) && exports[i].code) {
+                    void* at = static_cast<uint8_t*>(page) + used;
+                    std::memcpy(at, exports[i].code, exports[i].code_size);
+                    used += (exports[i].code_size + 15) & ~size_t(15);
+                    return at;
+                }
+            assert(!"routine");
+            return nullptr;
+        };
+        using D1 = double (*)(double); using D2 = double (*)(double, double); using F1 = float (*)(float); using F2 = float (*)(float, float);
+        auto close = [](double got, double want) { return std::isnan(want) ? std::isnan(got) : std::isinf(want) ? got == want : std::fabs(got - want) <= 1e-12 * std::max(1.0, std::fabs(want)); };
+        const D1 sin_ = D1(routine("internal_sin")), exp_ = D1(routine("internal_exp")), log_ = D1(routine("internal_log"));
+        const D1 asin_ = D1(routine("internal_asin")), acos_ = D1(routine("internal_acos")), log10_ = D1(routine("internal_log10")), exp2_ = D1(routine("internal_exp2"));
+        const D2 pow_ = D2(routine("internal_pow")), atan2_ = D2(routine("internal_atan2"));
+        const F1 acosf_ = F1(routine("internal_acosf")), log10f_ = F1(routine("internal_log10f")), exp2f_ = F1(routine("internal_exp2f")), asinf_ = F1(routine("internal_asinf"));
+        const F2 powf_ = F2(routine("internal_powf"));
+        auto sincos_ = reinterpret_cast<void (*)(double, double*, double*)>(routine("internal_sincos"));
+        for (double x : {-7.5, -1.0, -0.25, 0.0, 0.3, 1.0, 2.0, 10.0, 123.456}) {
+            assert(close(sin_(x), std::sin(x)) && close(exp_(x), std::exp(x)) && close(exp2_(x), std::exp2(x)));
+            assert(close(atan2_(x, 1.5), std::atan2(x, 1.5)) && close(atan2_(-1.5, x), std::atan2(-1.5, x)));
+            double s = 0, c = 0; sincos_(x, &s, &c); assert(close(s, std::sin(x)) && close(c, std::cos(x)));
+            if (x > 0) assert(close(log_(x), std::log(x)) && close(log10_(x), std::log10(x)) && close(pow_(x, 2.5), std::pow(x, 2.5)));
+            if (std::fabs(x) <= 1) assert(close(asin_(x), std::asin(x)) && close(acos_(x), std::acos(x)) &&
+                                           std::fabs(acosf_(float(x)) - std::acos(float(x))) < 1e-6f && std::fabs(asinf_(float(x)) - std::asin(float(x))) < 1e-6f);
+        }
+        assert(pow_(-2.0, 3.0) == -8.0 && pow_(-2.0, 0.5) != pow_(-2.0, 0.5) && pow_(0.0, -1.0) == INFINITY && pow_(-8.0, 1.0 / 3.0) != pow_(-8.0, 1.0 / 3.0));
+        assert(pow_(2.0, 2000.0) == INFINITY && pow_(2.0, -2000.0) == 0.0 && exp_(-INFINITY) == 0.0 && exp_(INFINITY) == INFINITY);
+        assert(std::fabs(powf_(3.0f, 4.0f) - 81.0f) < 1e-4f && std::fabs(log10f_(1000.0f) - 3.0f) < 1e-6f && std::fabs(exp2f_(10.0f) - 1024.0f) < 1e-3f);
+        ::munmap(page, 1 << 16);
+#endif
     }
     assert(resolve_libkernel("QOQtbeDqsT4", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_output);
     assert(resolve_libkernel("ekNvsT22rsY", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_open);
