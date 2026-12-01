@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstdio>
 #include <set>
+#include <vector>
 
 using namespace maxps4::gpu;
 int main() {
@@ -60,6 +61,35 @@ int main() {
         assert(gcnrt::gcn_surface_bytes(tiling, pitch, height, bytes) == gcnSurfaceBytes(tiling, pitch, height, bytes));
         for (unsigned y = 0; y < height; y += 3) for (unsigned x = 0; x < pitch; x += 5)
             assert(gcnrt::gcn_element_offset(tiling, x, y, pitch, bytes) == gcnElementOffset(tiling, x, y, pitch, bytes));
+    }
+    // Integer-coordinate image loads use the same tiled texels as sampling.
+    // The logical width and height are smaller than the physical tile padding.
+    {
+        constexpr std::uint64_t base = 0x14000;
+        constexpr unsigned width = 11, height = 10, pitch = 16;
+        for (const unsigned tiling : {5u, 9u, 10u, 13u, 14u}) {
+            std::vector<std::uint8_t> storage(gcnSurfaceBytes(tiling, pitch, height, 4));
+            for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+                const auto at = gcnElementOffset(tiling, x, y, pitch, 4);
+                storage[at] = std::uint8_t(x * 13);
+                storage[at + 1] = std::uint8_t(y * 17);
+                storage[at + 2] = 37;
+                storage[at + 3] = 255;
+            }
+            const gcnrt::GCNMemory memory{storage.data(), base, storage.size()};
+            gcnrt::GCNRes8 texture{{unsigned(base >> 8), 10u << 20, (width - 1) | ((height - 1) << 14),
+                                  (9u << 28) | (tiling << 20) | 0xfacu, (pitch - 1) << 13, 0, 0, 0}};
+            for (unsigned y = 0; y < height; ++y) for (unsigned x = 0; x < width; ++x) {
+                const auto colour = gcnrt::gcn_image_load(memory, texture, x, y);
+                assert(colour[0] == float(x * 13) / 255.0f && colour[1] == float(y * 17) / 255.0f);
+                assert(colour[2] == 37.0f / 255.0f && colour[3] == 1.0f);
+            }
+            const auto outside = gcnrt::gcn_image_load(memory, texture, width, height - 1);
+            for (unsigned c = 0; c < 4; ++c) assert(outside[c] == 0.0f);
+            texture.d[3] &= ~(31u << 20);
+            const auto unsupported = gcnrt::gcn_image_load(memory, texture, 1, 1);
+            for (unsigned c = 0; c < 4; ++c) assert(unsupported[c] == 0.0f);
+        }
     }
     // 3D images: tile mode 19 (8x8x4 thick micro tiles) and the linear and
     // 2D tilings slice by slice: every element of a volume at its own offset,

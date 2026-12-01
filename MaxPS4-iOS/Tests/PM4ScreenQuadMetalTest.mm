@@ -21,7 +21,7 @@ struct Stream {
         words.insert(words.end(), values);
     }
 };
-constexpr std::uint64_t vs = 0x10000, fetch = 0x10200, ps = 0x10400, table = 0x10800, vertices = 0x1c000,
+constexpr std::uint64_t vs = 0x10000, fetch = 0x10200, ps = 0x10400, loadPS = 0x10600, table = 0x10800, vertices = 0x1c000,
                         constants = 0x10e00, indexBuffer = 0x10f00, texture = 0x11000, target = 0x7000000000;
 constexpr unsigned width = 1920, height = 1080;
 }
@@ -69,6 +69,12 @@ int main() {
             0x5e020501, 0x5e000700, // v_cvt_pkrtz_f16_f32 v1 (rg), v0 (ba)
             0xbefe046a,             // s_mov_b64 exec, vcc
             0xf8001c0f, 0x00000001, // exp mrt0, v1, v0, v0, v0 compr done vm
+            0xbf810000});
+        arena.code(loadPS, {
+            0x7e0002ff, width / 2,  // v_mov_b32 v0, centre x
+            0x7e0202ff, height / 2, // v_mov_b32 v1, centre y
+            0xf0000f00, 0x00000400, // image_load v[4:7], v[0:1], s[0:7]
+            0xf800180f, 0x07060504, // exp mrt0, v4..v7
             0xbf810000});
         // Interleaved vertices: float2 position, float2 UV, 8_8_8_8 UNORM colour (stride 20).
         const float corners[4][4] = {{-1, 1, 0, 0}, {1, 1, 1, 0}, {-1, -1, 0, 1}, {1, -1, 1, 1}};
@@ -151,13 +157,16 @@ int main() {
             auto near = [](unsigned a, unsigned b) { return a + 1 >= b && b + 1 >= a; };
             ok = ok && stats.rendered == 1 && samples > 0 && near(p[0], 200) && near(p[1], 100) && near(p[2], 50) && p[3] == 255;
             if (native && !high && records == 4) {
-                // Sample the previous colour target in a display draw. The
-                // report must contain the input pixel from that same draw.
+                // Load a texel from the previous colour target using its
+                // tiled descriptor. Both pixels must agree in the probe.
                 PM4Draw composite = std::move(firstDraw);
                 composite.target = target + 0x1000000;
+                composite.ps = loadPS;
+                composite.psUserCount = 8;
                 composite.psUser[0] = std::uint32_t(target >> 8);
                 composite.psUser[1] = std::uint32_t(target >> 40) | 10u << 20;
                 composite.psUser[2] = (width - 1) | ((height - 1) << 14);
+                composite.psUser[3] = (composite.psUser[3] & ~(31u << 20)) | (14u << 20);
                 composite.psUser[4] = (width - 1) << 13;
                 renderer.noteShown(composite.target);
                 id<MTLCommandBuffer> finalDraw = [queue commandBuffer];
@@ -165,14 +174,15 @@ int main() {
                 [finalDraw commit];
                 [finalDraw waitUntilCompleted];
                 assert(finalDraw.status == MTLCommandBufferStatusCompleted);
-                char expected[96];
-                std::snprintf(expected, sizeof expected, "entrée GPU 0x%llx : %u %u %u %u",
-                              (unsigned long long)target, p[0], p[1], p[2], p[3]);
+                char expected[128];
+                std::snprintf(expected, sizeof expected, " %u %u %u %u (entrée GPU 0x%llx : %u %u %u %u)",
+                              p[0], p[1], p[2], p[3], (unsigned long long)target, p[0], p[1], p[2], p[3]);
                 const auto probes = renderer.gpuProbes();
                 if (probes.find(expected) == std::string::npos) {
-                    std::printf("FAIL paired colour-target probe: %s\n", probes.c_str());
+                    std::printf("FAIL tiled image load from colour target: %s\n", probes.c_str());
                     return 1;
                 }
+                std::puts("PASS tiled image_load reads the centre of a GPU colour target");
             }
         }
         }

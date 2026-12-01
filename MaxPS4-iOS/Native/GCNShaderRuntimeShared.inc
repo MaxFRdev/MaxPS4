@@ -596,20 +596,15 @@ GCN_FN uint4 gcn_image_resinfo(GCNRes8 t, uint lod) {
 }
 GCN_FN float4 gcn_image_load(GCNMemory M, GCNRes8 t, uint x, uint y) {
     uint w = (t.d[2] & 0x3fffu) + 1u; uint h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-    if (((t.d[3] >> 20) & 0x1fu) != 8u || x >= w || y >= h) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (x >= w || y >= h) return float4(0.0f, 0.0f, 0.0f, 0.0f);
+    // As with sampling, try the bound native texture first, then guest tiling.
     return gcn_texel(M, t, int(x), int(y));
 }
-// gcn_image_load in a compute kernel: a macro-tiled image is read linearly,
-// as the renderer copies colour targets into the kernel's memory (see
-// gcn_image_store); 1D micro tiling is still read through its tiles.
+// In compute, macro-tiled colour targets are linearized during the blit into
+// the kernel's buffer (see gcn_image_store); 1D micro tiling is read as-is.
 GCN_FN float4 gcn_image_load_linear(GCNMemory M, GCNRes8 t, uint x, uint y) {
     uint tiling = (t.d[3] >> 20) & 0x1fu;
     if (tiling != 8u && !gcn_micro_tiled(tiling)) t.d[3] = (t.d[3] & ~(0x1fu << 20)) | (8u << 20);
-    if (gcn_micro_tiled(tiling)) {
-        uint w = (t.d[2] & 0x3fffu) + 1u; uint h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-        if (x >= w || y >= h) return float4(0.0f, 0.0f, 0.0f, 0.0f);
-        return gcn_texel(M, t, int(x), int(y));
-    }
     return gcn_image_load(M, t, x, y);
 }
 // A depth-compare sample: the reference against the fetched depth by the
