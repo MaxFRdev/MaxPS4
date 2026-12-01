@@ -165,7 +165,9 @@ enum class PS4KernelService : uint32_t {
     rtc_add_months, rtc_add_years, rtc_compare, rtc_check_valid, rtc_day_of_week, rtc_days_in_month,
     rtc_leap_year, rtc_local_to_utc, rtc_set_time_t, rtc_get_filetime, rtc_set_filetime,
     // scePadOpenExt(user, type, index, extParam*): Open without its parameter check.
-    pad_open_ext
+    pad_open_ext,
+    // readv/writev(fd, const iovec*, count), and sysconf(name).
+    readv, writev, sysconf
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

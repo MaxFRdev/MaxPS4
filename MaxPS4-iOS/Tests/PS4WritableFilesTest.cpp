@@ -58,6 +58,28 @@ int main() {
     assert(call(S::lseek, fd, 0, 1) == 6); // Positioned I/O preserves the offset.
     assert(call(S::pread, fd, 0x11100, 6, 0) == 6);
     assert(memory.read(0x11100, bytes, 6) && std::memcmp(bytes, "ababef", 6) == 0);
+    // writev and readv: the buffers in turn, a short read ends the list.
+    {
+        auto iovecs = [&](std::initializer_list<std::pair<uint64_t, uint64_t>> list) {
+            uint64_t at = 0x11400;
+            for (auto [base, length] : list) {
+                uint8_t vec[16]; put_le(vec, 0, base, 8); put_le(vec, 8, length, 8);
+                assert(memory.write(at, vec, 16)); at += 16;
+            }
+        };
+        iovecs({{0x11000, 2}, {0x11000, 0}, {0x11004, 2}});
+        assert(call(S::writev, fd, 0x11400, 3) == 4 && call(S::lseek, fd, 0, 0) == 0);
+        iovecs({{0x11200, 3}, {0x11300, 20}, {0x11200, 1}});
+        assert(call(S::readv, fd, 0x11400, 3) == 10);
+        char got[8]{};
+        assert(memory.read(0x11200, got, 3) && std::memcmp(got, "aba", 3) == 0);
+        assert(memory.read(0x11300, got, 7) && std::memcmp(got, "befabef", 7) == 0);
+        assert(call(S::readv, fd, 0x11400, 1025) == kernel_error(inval));
+        assert(call(S::ftruncate, fd, 6) == 0 && call(S::lseek, fd, 6, 0) == 6);
+        assert(call(S::sysconf, 47) == 16384 && call(S::sysconf, 9999) == kernel_error(inval));
+        assert(resolve_libkernel("VAzswvTOCzI", "libScePosix", "libScePosix", 1) == S::unlink);
+        assert(resolve_libkernel("6c3rCVE-fTU", "libkernel", "libkernel", 1) == S::open);
+    }
     // AIO reads complete at submission: the result holds the size, state 3 (completed).
     {
         uint8_t request[40]{};

@@ -880,6 +880,26 @@ constexpr Binding bindings[] = {
     {"madvise", "Jahsnh4KKkg", PS4KernelService::succeed, "libkernel", true},
     {"flock", "9eMlfusH4sU", PS4KernelService::succeed, "libkernel", true},
     {"fcntl", "8nY19bKoiZk", PS4KernelService::succeed, "libkernel", true},
+    // The other POSIX names of the file calls (also imported from libScePosix):
+    // without them a game's mkdir or unlink "succeeded" without doing anything.
+    {"_open", "6c3rCVE-fTU", PS4KernelService::open, "libkernel", true},
+    {"_close", "NNtFaKJbPt0", PS4KernelService::close, "libkernel", true},
+    {"_fcntl", "t0fXUzq61Z4", PS4KernelService::succeed, "libkernel", true},
+    {"pread", "ezv-RSBNKqI", PS4KernelService::pread, "libkernel", true},
+    {"pwrite", "C2kJ-byS5rM", PS4KernelService::pwrite, "libkernel", true},
+    {"readv", "I7ImcLds-uU", PS4KernelService::readv, "libkernel", true},
+    {"_readv", "+WRlkKjZvag", PS4KernelService::readv, "libkernel", true},
+    {"writev", "Z2aKdxzS4KE", PS4KernelService::writev, "libkernel", true},
+    {"_writev", "YSHRBRLn2pI", PS4KernelService::writev, "libkernel", true},
+    {"mkdir", "JGMio+21L4c", PS4KernelService::mkdir, "libkernel", true},
+    {"rename", "NN01qLRhiqU", PS4KernelService::rename, "libkernel", true},
+    {"unlink", "VAzswvTOCzI", PS4KernelService::unlink, "libkernel", true},
+    {"fsync", "juWbTNM+8hw", PS4KernelService::fsync, "libkernel", true},
+    {"truncate", "ayrtszI7GBg", PS4KernelService::truncate, "libkernel", true},
+    {"getdents", "2G6i6hMIUUY", PS4KernelService::getdents, "libkernel", true},
+    {"chmod", "z0dtnPxYgtg", PS4KernelService::succeed, "libkernel", true},
+    {"sleep", "0wu33hunNdE", PS4KernelService::kernel_sleep, "libkernel", true},
+    {"sysconf", "mkawd0NA9ts", PS4KernelService::sysconf, "libkernel", true},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -2727,6 +2747,18 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     case S::counter_frequency: return 1000000000;
     case S::kernel_sleep: return kernel_error(threads_.sleep(uint64_t(uint32_t(c.rdi)) * 1000000));
+    // sysconf(name), FreeBSD numbering: the values a PS4 game asks for, others invalid.
+    case S::sysconf:
+        switch (signed32(c.rdi)) {
+        case 1: return 262144;   // ARG_MAX
+        case 3: return 128;      // CLK_TCK
+        case 4: return 1023;     // NGROUPS_MAX
+        case 5: return 1024;     // OPEN_MAX
+        case 47: return 16384;   // PAGESIZE
+        case 57: return 8;       // NPROCESSORS_CONF
+        case 58: return 7;       // NPROCESSORS_ONLN: the cores a game runs on
+        default: return kernel_error(inval);
+        }
     case S::np_state: return c.rsi && write(c.rsi, 1, 4) ? 0 : signed32(0x80550003U); // 1: signed out.
     case S::np_signed_out: return signed32(0x80550006U);
     case S::np_create_request: return next_np_request_++;
@@ -3572,6 +3604,24 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
         switch (service) {
         case PS4KernelService::open: return open(c);
         case PS4KernelService::read: return read(c);
+        // readv/writev: each buffer in turn, until one is short; an error
+        // after some bytes moved returns those bytes.
+        case PS4KernelService::readv: case PS4KernelService::writev: {
+            if (c.rdx > 1024) return kernel_error(inval);
+            int64_t total = 0;
+            for (uint64_t i = 0; i < c.rdx; ++i) {
+                uint8_t vec[16];
+                if (!memory_.read(c.rsi + 16 * i, vec, sizeof(vec))) return total ? total : kernel_error(fault);
+                PS4KernelCall one = c;
+                one.rsi = get_le(vec, 8); one.rdx = get_le(vec + 8, 8);
+                if (!one.rdx) continue;
+                const int64_t moved = service == PS4KernelService::readv ? read(one) : file_service(PS4KernelService::write, one);
+                if (moved < 0) return total ? total : moved;
+                total += moved;
+                if (uint64_t(moved) < one.rdx) break;
+            }
+            return total;
+        }
         case PS4KernelService::close: return close(signed32(c.rdi));
         case PS4KernelService::lseek: return lseek(c);
         case PS4KernelService::stat: return stat(c, false);
