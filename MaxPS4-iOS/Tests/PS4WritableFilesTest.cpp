@@ -454,6 +454,45 @@ int main() {
         uint8_t date[16]{}; put_le(date, 0, 2000, 2); put_le(date, 2, 1, 2); put_le(date, 4, 1, 2); put_le(date, 10, 1, 2);
         assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_time_t, 0x11a00, 0x11a40) == 0 && value32(0x11a40) == 946684801U);
     }
+    // sceRtc tick arithmetic and date checks.
+    {
+        auto tick_at = [&](uint64_t address) { uint8_t w[8]{}; assert(memory.read(address, w, 8)); return get_le(w, 8); };
+        auto set_tick = [&](uint64_t address, uint64_t value) { uint8_t w[8]; put_le(w, 0, value, 8); assert(memory.write(address, w, 8)); };
+        auto date_tick = [&](unsigned y, unsigned m, unsigned d) {
+            uint8_t date[16]{}; put_le(date, 0, y, 2); put_le(date, 2, m, 2); put_le(date, 4, d, 2); put_le(date, 6, 7, 2);
+            assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_get_tick, 0x11a00, 0x11a20) == 0);
+            return tick_at(0x11a20);
+        };
+        const uint64_t jan31 = date_tick(2024, 1, 31);
+        assert(call(S::rtc_add_seconds, 0x11a30, 0x11a20, uint64_t(-5)) == 0 && tick_at(0x11a30) == jan31 - 5000000);
+        assert(call(S::rtc_add_days, 0x11a30, 0x11a20, 0xffffffffULL) == 0 && tick_at(0x11a30) == jan31 - 86400000000ULL); // int32 -1
+        assert(call(S::rtc_add_weeks, 0x11a30, 0x11a20, 2) == 0 && tick_at(0x11a30) == jan31 + 14 * 86400000000ULL);
+        assert(call(S::rtc_add_micro, 0x11a30, 0x11a20, 7) == 0 && tick_at(0x11a30) == jan31 + 7);
+        // A month after January 31st of a leap year is February 29th, at the same time; a year after that, February 28th.
+        assert(call(S::rtc_add_months, 0x11a30, 0x11a20, 1) == 0 && tick_at(0x11a30) == date_tick(2024, 2, 29));
+        set_tick(0x11a40, tick_at(0x11a20));
+        assert(call(S::rtc_add_years, 0x11a30, 0x11a40, 1) == 0 && tick_at(0x11a30) == date_tick(2025, 2, 28));
+        set_tick(0x11a40, jan31);
+        assert(call(S::rtc_add_months, 0x11a30, 0x11a40, 0xfffffff3ULL) == 0 && tick_at(0x11a30) == date_tick(2022, 12, 31)); // -13
+        assert(call(S::rtc_add_years, 0x11a30, 0x11a40, 0xffffeffaULL) == signed32(0x80b50008U)); // Before year 1.
+        set_tick(0x11a50, jan31 + 1);
+        assert(call(S::rtc_compare, 0x11a40, 0x11a50) == 1 && call(S::rtc_compare, 0x11a50, 0x11a40) == 0 && call(S::rtc_compare, 0x11a40, 0x11a40) == 1);
+        assert(call(S::rtc_day_of_week, 2024, 1, 31) == 3 && call(S::rtc_day_of_week, 1, 1, 1) == 1 && call(S::rtc_day_of_week, 2023, 2, 29) == signed32(0x80b5000aU));
+        assert(call(S::rtc_days_in_month, 2024, 2) == 29 && call(S::rtc_days_in_month, 1900, 2) == 28 && call(S::rtc_days_in_month, 2024, 13) == signed32(0x80b50009U));
+        assert(call(S::rtc_leap_year, 2000) == 1 && call(S::rtc_leap_year, 2100) == 0 && call(S::rtc_leap_year, 0) == signed32(0x80b50008U));
+        uint8_t date[16]{}; put_le(date, 0, 2023, 2); put_le(date, 2, 2, 2); put_le(date, 4, 28, 2); put_le(date, 6, 23, 2);
+        assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == 0);
+        put_le(date, 4, 29, 2); assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == signed32(0x80b5000aU));
+        put_le(date, 4, 1, 2); put_le(date, 8, 60, 2); assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == signed32(0x80b5000cU));
+        // UTC to local and back; time_t and FILETIME round trips.
+        assert(call(S::rtc_utc_to_local, 0x11a40, 0x11a50) == 0 && call(S::rtc_local_to_utc, 0x11a50, 0x11a30) == 0 && tick_at(0x11a30) == jan31);
+        assert(call(S::rtc_set_time_t, 0x11a00, 946684801) == 0 && call(S::rtc_time_t, 0x11a00, 0x11a40) == 0 && value32(0x11a40) == 946684801U);
+        assert(call(S::rtc_get_filetime, 0x11a00, 0x11a40) == 0 && tick_at(0x11a40) == 125911584010000000ULL); // 2000-01-01 00:00:01
+        assert(call(S::rtc_set_filetime, 0x11a60, 125911584010000000ULL) == 0);
+        uint8_t a[16], b[16]; assert(memory.read(0x11a00, a, 16) && memory.read(0x11a60, b, 16) && !std::memcmp(a, b, 16));
+        assert(resolve_libkernel("HWxHOdbM-Pg", "libSceRtc", "libSceRtc", 1) == S::rtc_current_tick);
+        assert(resolve_libkernel("CL6y9q-XbuQ", "libSceRtc", "libSceRtc", 1) == S::rtc_add_months);
+    }
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);

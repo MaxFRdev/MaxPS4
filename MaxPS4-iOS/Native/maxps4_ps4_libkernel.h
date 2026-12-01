@@ -158,7 +158,12 @@ enum class PS4KernelService : uint32_t {
     // sceKernelMapDirectMemory2: direct_map with a memory type, the alignment on the stack.
     direct_map2,
     // Event queue timers (PS4Threads::timer_event_add): periodic, and high-resolution one-shot.
-    timer_event_add, timer_event_delete, hrtimer_event_add, hrtimer_event_delete
+    timer_event_add, timer_event_delete, hrtimer_event_add, hrtimer_event_delete,
+    // sceRtc: tick arithmetic (out tick = in tick + add x unit; months and years by the calendar),
+    // date checks, local to UTC, time_t and Win32 FILETIME conversions.
+    rtc_add_micro, rtc_add_seconds, rtc_add_minutes, rtc_add_hours, rtc_add_days, rtc_add_weeks,
+    rtc_add_months, rtc_add_years, rtc_compare, rtc_check_valid, rtc_day_of_week, rtc_days_in_month,
+    rtc_leap_year, rtc_local_to_utc, rtc_set_time_t, rtc_get_filetime, rtc_set_filetime
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
