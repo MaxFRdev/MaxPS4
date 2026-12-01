@@ -148,7 +148,7 @@ int main() {
                 assert(exports[i].code_size && exports[i].code_size <= 4096 && exports[i].code[exports[i].code_size - 1] == 0xc3);
                 ++routines;
             }
-        assert(routines == 36); // 21, then 15 libm functions (pow, sin, exp, log, atan2, ...)
+        assert(routines == 39); // 21, then 15 libm functions (pow, sin, exp, log, atan2, ...) and strcat, strchr, strcpy_s
         assert(resolve_libkernel("Q3VBxCXhUHs", "libSceLibcInternal", "libSceLibcInternal", 1) != S::unresolved);
 #if defined(__x86_64__) && defined(__linux__)
         // The libm routines are x86-64 code: run them here, as a game would, against libm.
@@ -185,6 +185,12 @@ int main() {
         assert(pow_(-2.0, 3.0) == -8.0 && pow_(-2.0, 0.5) != pow_(-2.0, 0.5) && pow_(0.0, -1.0) == INFINITY && pow_(-8.0, 1.0 / 3.0) != pow_(-8.0, 1.0 / 3.0));
         assert(pow_(2.0, 2000.0) == INFINITY && pow_(2.0, -2000.0) == 0.0 && exp_(-INFINITY) == 0.0 && exp_(INFINITY) == INFINITY);
         assert(std::fabs(powf_(3.0f, 4.0f) - 81.0f) < 1e-4f && std::fabs(log10f_(1000.0f) - 3.0f) < 1e-6f && std::fabs(exp2f_(10.0f) - 1024.0f) < 1e-3f);
+        auto strcat_ = reinterpret_cast<char* (*)(char*, const char*)>(routine("internal_strcat"));
+        auto strchr_ = reinterpret_cast<char* (*)(const char*, int)>(routine("internal_strchr"));
+        auto strcpy_s_ = reinterpret_cast<int (*)(char*, size_t, const char*)>(routine("internal_strcpy_s"));
+        char text[16] = "ab";
+        assert(strcat_(text, "cd") == text && !std::strcmp(text, "abcd") && strchr_(text, 'c') == text + 2 && !strchr_(text, 'z'));
+        assert(strcpy_s_(text, 4, "xyz") == 0 && !std::strcmp(text, "xyz") && strcpy_s_(text, 3, "xyz") == 34 && !text[0]);
         ::munmap(page, 1 << 16);
 #endif
     }
