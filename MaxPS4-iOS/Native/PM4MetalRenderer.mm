@@ -1444,7 +1444,7 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
     const std::uint64_t rowBytes = pitch * pixelBytes, bytes = rowBytes * height;
     std::uint64_t offset = 0;
     bool inside = false;
-    if (!rangeCount) {
+    if (!rangeCount && guest_) {
         inside = base >= guestBase_ && base - guestBase_ <= memory.length && bytes <= memory.length - (base - guestBase_);
         offset = base - guestBase_;
     }
@@ -1629,7 +1629,17 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (wanted) { --encodedDraws; return false; }
         }
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
-        memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
+        if (total) {
+            memory = uploadBuffer(total, commands);
+        } else {
+            // The shader still declares buffer(0) and its unused slots, even
+            // when all valid reads go to shared ranges or there are no reads.
+            if (!emptyDrawBuffer_) {
+                const std::uint8_t zeros[256] = {};
+                emptyDrawBuffer_ = [device_ newBufferWithBytes:zeros length:sizeof zeros options:MTLResourceStorageModeShared];
+            }
+            memory = emptyDrawBuffer_;
+        }
         if (!memory) return fail("memory buffer");
         auto* bytes = static_cast<std::uint8_t*>(memory.contents);
         for (std::size_t k = 0; k < ranges.size(); ++k) {

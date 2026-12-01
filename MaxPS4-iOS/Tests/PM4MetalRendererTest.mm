@@ -670,8 +670,10 @@ int main() {
             [batch commit]; [batch waitUntilCompleted];
             assert(batch.status == MTLCommandBufferStatusCompleted && !batch.error);
             assert(batched.renderPasses == 2 * (iteration + 1));
-            assert(batched.buffersBuilt == 3);
-            assert(batched.buffersReused == 3 * iteration);
+            // Only the textured draw needs a private memory upload. Both
+            // constant draws use the same immutable buffer, even in one pass.
+            assert(batched.buffersBuilt == 1);
+            assert(batched.buffersReused == iteration);
             for (const auto address : {targetA, targetB}) {
                 std::uint8_t pixels[width * height * 4]{};
                 readPixels(device, queue, batched.target(address), pixels);
@@ -679,7 +681,7 @@ int main() {
             }
         }
         std::puts("PASS batching: 3 draws in 2 passes, identical pixels across 3 submissions");
-        std::puts("PASS uploads: 3 buffers allocated, 6 reused after GPU completion across 3 submissions");
+        std::puts("PASS uploads: only the textured draw needs a pooled buffer, reused across submissions");
         // Two draws in one command buffer must retain different texture bytes,
         // even if the guest overwrites that texture between their snapshots.
         PM4Draw textured;

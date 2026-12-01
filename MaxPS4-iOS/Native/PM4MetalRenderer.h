@@ -529,6 +529,7 @@ private:
     std::size_t uploadCount_ = 0;
     std::uint64_t pooledBytes_ = 0;
     id<MTLBuffer> uploadBuffer(std::size_t bytes, id<MTLCommandBuffer> commands);
+    id<MTLBuffer> emptyDrawBuffer_ = nil; // Immutable binding for draws with no private upload.
     // Ranges of at least sharedRangeBytes get one of the shader's GCN_SLOTS
     // buffers (buffer(5) up), copied once per command buffer: the draws of a
     // submission sampling one atlas share its copy.
