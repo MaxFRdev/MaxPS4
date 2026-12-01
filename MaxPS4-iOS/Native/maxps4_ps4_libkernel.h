@@ -152,7 +152,11 @@ enum class PS4KernelService : uint32_t {
     psem_timedwait,
     // Barriers (pthread_barrier_* and scePthreadBarrier*): missing, every
     // wait returned at once and the threads they hold back raced ahead.
-    barrier_init, barrier_wait, barrier_destroy, barrierattr_init
+    barrier_init, barrier_wait, barrier_destroy, barrierattr_init,
+    // sceKernelAio*: requests of several ids, and the states of several.
+    aio_read_multiple, aio_write_multiple, aio_states,
+    // sceKernelMapDirectMemory2: direct_map with a memory type, the alignment on the stack.
+    direct_map2
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

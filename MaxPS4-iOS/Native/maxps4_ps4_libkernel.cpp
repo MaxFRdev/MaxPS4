@@ -442,6 +442,7 @@ constexpr Binding bindings[] = {
     {"sceKernelAllocateDirectMemory", "rTXw65xmLIA", PS4KernelService::direct_allocate},
     {"sceKernelReleaseDirectMemory", "MBuItvba6z8", PS4KernelService::direct_release},
     {"sceKernelMapDirectMemory", "L-Q3LEjIbgA", PS4KernelService::direct_map},
+    {"sceKernelMapDirectMemory2", "BQQniolj9tQ", PS4KernelService::direct_map2},
     {"sceKernelMapNamedFlexibleMemory", "mL8NDH86iQI", PS4KernelService::flexible_map},
     {"sceKernelMapFlexibleMemory", "IWIBBdTHit4", PS4KernelService::flexible_map_unnamed},
     {"sceKernelReleaseFlexibleMemory", "teiItL2boFw", PS4KernelService::flexible_release},
@@ -739,6 +740,16 @@ constexpr Binding bindings[] = {
     {"sceKernelAioSubmitReadCommands", "HgX7+AORI58", PS4KernelService::aio_read},
     {"sceKernelAioSubmitWriteCommands", "XQ8C8y+de+E", PS4KernelService::aio_write},
     {"sceKernelAioWaitRequest", "KOF-oJbQVvc", PS4KernelService::aio_wait},
+    // Requests complete on submission (aio_read): polls, waits and cancels find them done.
+    {"sceKernelAioPollRequest", "2pOuoWoCxdk", PS4KernelService::aio_wait},
+    {"sceKernelAioCancelRequest", "fR521KIGgb8", PS4KernelService::aio_wait},
+    {"sceKernelAioPollRequests", "o7O4z3jwKzo", PS4KernelService::aio_states},
+    {"sceKernelAioWaitRequests", "lgK+oIWkJyA", PS4KernelService::aio_states},
+    {"sceKernelAioCancelRequests", "3Lca1XBrQdY", PS4KernelService::aio_states},
+    {"sceKernelAioDeleteRequests", "Ft3EtsZzAoY", PS4KernelService::succeed},
+    {"sceKernelAioSetParam", "9WK-vhNXimw", PS4KernelService::succeed},
+    {"sceKernelAioSubmitReadCommandsMultiple", "lXT0m3P-vs4", PS4KernelService::aio_read_multiple},
+    {"sceKernelAioSubmitWriteCommandsMultiple", "xT3Cpz0yh6Y", PS4KernelService::aio_write_multiple},
     {"sceKernelMemoryPoolReserve", "pU-QydtGcGY", PS4KernelService::pool_reserve},
     {"sceKernelMemoryPoolCommit", "Vzl66WmfLvk", PS4KernelService::pool_commit},
     {"sceKernelMemoryPoolDecommit", "LXo1tpFqJGs", PS4KernelService::pool_decommit},
@@ -2799,6 +2810,13 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::reserve_range: case S::mtype_protect: case S::direct_query:
     case S::flexible_available: case S::pool_reserve: case S::pool_commit: case S::pool_decommit:
         return memory_service(service, c);
+    // MapDirectMemory2(void** addr, len, type, prot, flags, physical, alignment):
+    // MapDirectMemory with a memory type (not kept), the alignment on the stack.
+    case S::direct_map2: {
+        uint8_t alignment[8];
+        if (!c.rsp || c.rsp > UINT64_MAX - 16 || !memory_.read(c.rsp + 8, alignment, 8)) return kernel_error(fault);
+        return memory_service(S::direct_map, {c.rdi, c.rsi, c.rcx, c.r8, c.r9, get_le(alignment, 8)});
+    }
     // MemoryPoolExpand(start, end, length, alignment, s64* physical): direct memory for the pool.
     case S::pool_expand: return memory_service(S::direct_allocate, {c.rdi, c.rsi, c.rdx, c.rcx, 0, c.r8});
     // Getdents(fd, buffer, size): Getdirentries without the position.
@@ -2812,8 +2830,10 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // once, as shadPS4. Request (40 bytes): s64 offset, s64 size, void* buffer,
     // result* {s64 value, u32 state: completed 3, aborted 4}, s32 fd. Every
     // submission shares id 1, always complete for AioWaitRequest.
-    case S::aio_read: case S::aio_write: {
+    case S::aio_read: case S::aio_write: case S::aio_read_multiple: case S::aio_write_multiple: {
         if (!c.rdi || !c.rcx) return kernel_error(fault);
+        const bool multiple = service == S::aio_read_multiple || service == S::aio_write_multiple;
+        const bool reading = service == S::aio_read || service == S::aio_read_multiple;
         const int32_t count = signed32(c.rsi);
         if (count < 0) return kernel_error(inval);
         std::lock_guard<std::mutex> guard(lock_);
@@ -2823,13 +2843,24 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             if (!memory_.read(c.rdi + uint64_t(i) * 40, r, sizeof(r))) return kernel_error(fault);
             int64_t done;
             try {
-                done = file_service(service == S::aio_read ? S::pread : S::pwrite,
+                done = file_service(reading ? S::pread : S::pwrite,
                                     {uint64_t(signed32(uint32_t(get_le(r + 32, 4)))), get_le(r + 16, 8), get_le(r + 8, 8), get_le(r, 8)});
             } catch (const std::bad_alloc&) { done = kernel_error(nomem); }
             const uint64_t result = get_le(r + 24, 8);
             if (result && (!write(result, uint64_t(done), 8) || !write(result + 8, done < 0 ? 4 : 3, 4))) return kernel_error(fault);
+            // SubmitReadCommandsMultiple(requests, count, priority, ids[]): an id per request.
+            if (multiple && !write(c.rcx + 4ull * uint64_t(i), uint64_t(i) + 1, 4)) return kernel_error(fault);
         }
-        return write(c.rcx, 1, 4) ? 0 : kernel_error(fault);
+        return multiple || write(c.rcx, 1, 4) ? 0 : kernel_error(fault);
+    }
+    // PollRequests / WaitRequests / CancelRequests(ids[], count, s32 states[]): all done (3).
+    case S::aio_states: {
+        if (!c.rdx) return kernel_error(fault);
+        const int32_t count = signed32(c.rsi);
+        if (count < 0) return kernel_error(inval);
+        for (int32_t i = 0; i < count; ++i)
+            if (!write(c.rdx + 4ull * uint64_t(i), 3, 4)) return kernel_error(fault);
+        return 0;
     }
     // AioWaitRequest(id, s32* state, u32* usec).
     case S::aio_wait: return write(c.rsi, 3, 4) ? 0 : kernel_error(fault);

@@ -73,6 +73,13 @@ int main() {
         assert(call(S::aio_read, 0x11400, 1, 0, 0x11460) == 0); // A bad descriptor aborts that request only.
         assert(memory.read(0x11440, result, 12) && int64_t(get_le(result, 8)) == kernel_error(badf) && get_le(result + 8, 4) == 4);
         assert(call(S::aio_read, 0x11400, 1, 0, 0) == kernel_error(fault));
+        // Two requests at once (SubmitReadCommandsMultiple): an id each; their states all done.
+        put_le(request, 32, uint64_t(fd), 4); assert(memory.write(0x11300, request, sizeof(request)) && memory.write(0x11328, request, sizeof(request)));
+        assert(call(S::aio_read_multiple, 0x11300, 2, 0, 0x11470) == 0);
+        uint8_t ids[8]{}; assert(memory.read(0x11470, ids, 8) && get_le(ids, 4) != get_le(ids + 4, 4));
+        uint8_t states[8]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        assert(memory.write(0x11478, states, 8) && call(S::aio_states, 0x11470, 2, 0x11478) == 0);
+        assert(memory.read(0x11478, states, 8) && get_le(states, 4) == 3 && get_le(states + 4, 4) == 3);
     }
     assert(call(S::pread, fd, 0x11100, 1, UINT64_MAX) == kernel_error(inval));
     assert(call(S::pwrite, fd, 0x11000, 1, UINT64_MAX) == kernel_error(inval));

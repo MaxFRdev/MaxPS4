@@ -101,6 +101,15 @@ int main() {
     assert(memory.permitted(get_le(word, 8), 0x8000, 6)); // GPU+CPU read/write: CPU read/write.
     assert(invoke(S::direct_map, {where, 0x8000, 3, 0, 0x20000, 0}) == kernel_error(inval)); // Not allocated.
     assert(invoke(S::direct_map, {where, 0x4000, 7, 0, 0, 0}) == kernel_error(inval)); // Executable.
+    // MapDirectMemory2: a memory type before the protection, the alignment on the stack.
+    {
+        constexpr uint64_t stack = 0x11230;
+        put_le(word, 0, 0, 8); assert(memory.write(stack + 8, word, 8) && memory.write(where, word, 8));
+        assert(invoke(S::direct_map2, {where, 0x4000, 0, 3, 0, 0x10000, stack}) == 0 && memory.read(where, word, 8));
+        assert(memory.permitted(get_le(word, 8), 0x4000, 6));
+        assert(invoke(S::direct_map2, {where, 0x4000, 0, 7, 0, 0x10000, stack}) == kernel_error(inval)); // Executable.
+        assert(invoke(S::direct_map2, {where, 0x4000, 0, 3, 0, 0x10000, 0}) == kernel_error(fault)); // No stack.
+    }
     // Neither a past-end offset nor a wrapping physical range is allocated.
     assert(invoke(S::direct_map, {where, 0x4000, 3, 0, 0x14000, 0}) == kernel_error(inval));
     assert(invoke(S::direct_map, {where, UINT64_MAX - 0x3fff, 3, 0, 0x10000, 0}) == kernel_error(inval));
