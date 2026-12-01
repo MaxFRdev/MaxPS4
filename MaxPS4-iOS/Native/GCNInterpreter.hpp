@@ -1033,9 +1033,9 @@ private:
             if (bx || by) { std::memcpy(c, borderColor[borderType], sizeof(float) * 4); return true; }
             return texel(t, ax, ay, c);
         };
+        const int dx = int((offset & 63u) ^ 32u) - 32;
+        const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
         if (component < 4) {
-            const int dx = int((offset & 63u) ^ 32u) - 32;
-            const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
             const int x0 = int(std::floor(x - 0.5f)) + dx;
             const int y0 = int(std::floor(y - 0.5f)) + dy;
             const unsigned func = (ssharp[0] >> 12) & 7;
@@ -1050,12 +1050,13 @@ private:
             }
             return true;
         }
-        if (!linear) return fetchAt(int(std::floor(x)), int(std::floor(y)), out);
+        if (!linear) return fetchAt(int(std::floor(x)) + dx, int(std::floor(y)) + dy, out);
         const float fx = x - 0.5f, fy = y - 0.5f;
         const int x0 = int(std::floor(fx)), y0 = int(std::floor(fy));
         const float ax = fx - float(x0), ay = fy - float(y0);
+        const int left = x0 + dx, top = y0 + dy;
         float c00[4], c10[4], c01[4], c11[4];
-        if (!fetchAt(x0, y0, c00) || !fetchAt(x0 + 1, y0, c10) || !fetchAt(x0, y0 + 1, c01) || !fetchAt(x0 + 1, y0 + 1, c11)) return false;
+        if (!fetchAt(left, top, c00) || !fetchAt(left + 1, top, c10) || !fetchAt(left, top + 1, c01) || !fetchAt(left + 1, top + 1, c11)) return false;
         for (unsigned n = 0; n < 4; ++n)
             out[n] = (c00[n] * (1 - ax) + c10[n] * ax) * (1 - ay) + (c01[n] * (1 - ax) + c11[n] * ax) * ay;
         return true;
@@ -1141,7 +1142,8 @@ private:
         // Address layout: [offset][bias][compare][derivatives] coordinates [lod/clamp].
         unsigned first = 0;
         if (op == 37 || op == 38 || op == 53 || op == 54) first = 1;      // bias variants
-        if (op >= 48 && op < 64) first += 1;                              // _o: offsets first
+        const bool offset = op >= 48 && op < 64;
+        if (offset) first += 1;                                          // _o: offsets first
         if (op == 34 || op == 35 || op == 50 || op == 51) first += 4;      // _d: ds/dx, dt/dx, ds/dy, dt/dy
         const bool compare = (op >= 40 && op < 48) || (op >= 56 && op < 64);
         if (compare && !gather) return fail("depth-compare sampling");
@@ -1160,7 +1162,7 @@ private:
             float c[4] = {0, 0, 0, 0};
             if (sampleOp) {
                 if (!sample(t, &s[samp], (w >> 12) & 1, gcn_detail::f32(v(vaddr + first, lane)),
-                            gcn_detail::f32(v(vaddr + first + 1, lane)), c, component, gather && op >= 48 ? v(vaddr, lane) : 0,
+                            gcn_detail::f32(v(vaddr + first + 1, lane)), c, component, offset ? v(vaddr, lane) : 0,
                             compare, compare ? gcn_detail::f32(v(vaddr + reference, lane)) : 0.0f)) return false;
             } else {
                 const std::uint32_t x = v(vaddr, lane), y = v(vaddr + 1, lane);

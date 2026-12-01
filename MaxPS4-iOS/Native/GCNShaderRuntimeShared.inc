@@ -514,6 +514,12 @@ GCN_FN void gcn_scalar_words(GCNMemory M, ulong a, ulong o, ulong lim, uint n, G
 GCN_FN uint gcn_scalar_word(GCNMemory M, ulong a, ulong o, ulong lim, GCN_THREAD uint& hint) {
     uint w[1]; gcn_scalar_words(M, a, o, lim, 1u, hint, w); return w[0];
 }
+// MIMG _O packs a signed six-bit texel offset in each byte of a VGPR.
+GCN_FN int gcn_image_offset(uint packed) { return int((packed & 63u) ^ 32u) - 32; }
+GCN_FN float gcn_offset_coordinate(float coordinate, uint extent, bool unorm, uint packed) {
+    const float offset = float(gcn_image_offset(packed));
+    return coordinate + (unorm ? offset : offset / float(extent));
+}
 GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) {
     float4 filtered;
     if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);
@@ -623,8 +629,8 @@ GCN_OUTLINE float4 gcn_gather4(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, fl
                                uint offset, uint component, bool compare, float reference) {
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     const float width = float((t.d[2] & 0x3fffu) + 1u), height = float(((t.d[2] >> 14) & 0x3fffu) + 1u);
-    const int dx = int((offset & 63u) ^ 32u) - 32;
-    const int dy = int(((offset >> 8) & 63u) ^ 32u) - 32;
+    const int dx = gcn_image_offset(offset);
+    const int dy = gcn_image_offset(offset >> 8);
     const int x = int(gcn_floor((un ? u : u * width) - 0.5f)) + dx;
     const int y = int(gcn_floor((un ? v : v * height) - 0.5f)) + dy;
     float4 result;

@@ -182,14 +182,14 @@ int main() {
         }
         loadGatherPS(arena);
         const auto gather = translateGCN(arena.memory, gatherPS, psOptions);
-        assert(gather && gather.colors == 3);
+        assert(gather && gather.colors == 7);
         const auto gatherSource = gcnPruneMetal(gcnMetalPrelude(true, 32, 32, gcnHighestUsed(gather.colors)) +
             vs.source + gather.source +
-            gcnMetalEntryPoints(vs, gather, "vs_program", "ps_program", psInputAddr, inputCntl, true, 3));
+            gcnMetalEntryPoints(vs, gather, "vs_program", "ps_program", psInputAddr, inputCntl, true, 7));
         id<MTLLibrary> gatherLibrary = [device newLibraryWithSource:[NSString stringWithUTF8String:gatherSource.c_str()]
                                                           options:options error:&error];
         if (!gatherLibrary) { std::printf("Gather MSL compile failed: %s\n", error.localizedDescription.UTF8String); return 1; }
-        std::puts("PASS GCN gather variants compile as pruned native Metal source");
+        std::puts("PASS GCN gather and sample offset variants compile as pruned native Metal source");
         std::printf("PASS GCN programs translated to Metal match the software renderer (worst channel difference %d)\n", worst);
     }
 }

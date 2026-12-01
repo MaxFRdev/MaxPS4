@@ -169,15 +169,24 @@ int main() {
             const float u = (lane & 1) ? 2.0f / 3.0f : 1.0f / 3.0f;
             const std::uint32_t coords[6] = {bits(u), bits(0.5f), 63u, bits(0.5f), bits(u), bits(0.5f)};
             std::copy_n(gatherSgprs, 12, lanes[lane].user);
+            const std::uint32_t offsetCoords[6] = {0x3f01u, bits(0.25f), bits(0.75f),
+                                                   0x3f01u, bits(0.75f), bits(1.5f)};
+            for (unsigned reg = 0; reg < 6; ++reg)
+                wave.v(16 + reg, lane) = lanes[lane].vinit[16 + reg] = offsetCoords[reg];
             for (unsigned reg = 0; reg < 6; ++reg)
                 wave.v(reg, lane) = lanes[lane].vinit[reg] = coords[reg];
         }
-        assert(wave.run(gatherPS) && wave.exports.size() == 2);
+        assert(wave.run(gatherPS) && wave.exports.size() == 3);
         for (unsigned lane = 0; lane < 4; ++lane) {
             rt::ps_gather(lanes[lane], M, unusedQuad);
             for (unsigned target = 0; target < 2; ++target)
                 for (unsigned c = 0; c < 4; ++c)
                     assert(same(lanes[lane].color[target][c], gcn_detail::f32(wave.exports[target].value[c][lane])));
+            for (unsigned c = 0; c < 4; ++c) {
+                const float value = lanes[lane].color[2][c];
+                assert(std::fabs(value - gcn_detail::f32(wave.exports[2].value[c][lane])) < 1e-6f);
+                assert(std::lround(value * 255) == 75); // 25% of texel 105, 75% of texel 65
+            }
         }
         const unsigned expected[4] = {145, 185, 65, 25};
         for (unsigned c = 0; c < 4; ++c)

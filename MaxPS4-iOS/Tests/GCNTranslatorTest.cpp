@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
     loadGatherPS(arena);
     GCNTranslateOptions gatherOptions = ps; gatherOptions.name = "ps_gather";
     const auto gather = translateGCN(arena.memory, gatherPS, gatherOptions);
-    assert(gather && gather.colors == 3 && gather.source.find("gcn_gather4(M") != std::string::npos);
+    assert(gather && gather.colors == 7 && gather.source.find("gcn_gather4(M") != std::string::npos);
     assert(std::string(gcn_detail::mimg(0x49)) == "image_gather4_c_cl");
     assert(std::string(gcn_detail::mimg(0x5f)) == "image_gather4_c_lz_o");
     assert(std::string(gcn_detail::mimg(0x60)) == "image_get_lod");
