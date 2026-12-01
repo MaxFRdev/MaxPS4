@@ -531,7 +531,8 @@ int main() {
     // Timed locks take a deadline (CLOCK_REALTIME timespec) or a relative time in microseconds.
     {
         assert(resolve_libkernel("Io9+nTKXZtA", "libScePosix", "libScePosix", 1) == S::mutex_timedlock_abs);
-        assert(resolve_libkernel("27bAgiJmOh0", "libkernel", "libkernel", 1) == S::cond_timedwait_abs);
+        // pthread_cond_timedwait: the FEX gate turns its absolute deadline into microseconds (pthread_token).
+        assert(resolve_libkernel("27bAgiJmOh0", "libkernel", "libkernel", 1) == S::cond_timedwait);
         assert(resolve_libkernel("BmMjYxmew1w", "libkernel", "libkernel", 1) == S::cond_timedwait);
         assert(resolve_libkernel("dYv-+If2GPk", "libkernel", "libkernel", 1) == S::rwlock_rd_us);
         // A deadline in 1970 has passed: an unlocked mutex is taken at once, a held one is not waited for.

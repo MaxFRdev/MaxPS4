@@ -168,8 +168,9 @@ enum class PS4KernelService : uint32_t {
     pad_open_ext,
     // readv/writev(fd, const iovec*, count), and sysconf(name).
     readv, writev, sysconf,
-    // Timed waits: a deadline (CLOCK_REALTIME timespec*), or a relative time in microseconds.
-    cond_timedwait_abs, mutex_timedlock_abs, rwlock_rd_abs, rwlock_wr_abs, rwlock_rd_us, rwlock_wr_us,
+    // Timed locks: a deadline (CLOCK_REALTIME timespec*), or a relative time in microseconds.
+    // (pthread_cond_timedwait stays on cond_timedwait: the FEX gate converts its deadline.)
+    mutex_timedlock_abs, rwlock_rd_abs, rwlock_wr_abs, rwlock_rd_us, rwlock_wr_us,
     // Attribute getters: what a new attribute holds (stack, guard size, policy, inheritance, zero).
     attr_setstack, attr_getstack, attr_getguardsize, attr_getpolicy, attr_getinherit, out_zero
 };

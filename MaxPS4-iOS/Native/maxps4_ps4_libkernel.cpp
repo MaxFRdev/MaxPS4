@@ -233,7 +233,7 @@ constexpr Binding bindings[] = {
     {"pthread_cond_init", "0TyVk4MSLt0", PS4KernelService::cond_init},
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
     {"pthread_cond_wait", "Op8TBGY5KHg", PS4KernelService::cond_wait},
-    {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait_abs}, // an absolute timespec*, not microseconds
+    {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait},
     {"pthread_cond_signal", "2MOy+rUfuhQ", PS4KernelService::cond_signal},
     {"pthread_cond_broadcast", "mkx2fVhNMsg", PS4KernelService::cond_broadcast},
     {"pthread_condattr_init", "mKoTx03HRWA", PS4KernelService::succeed},
@@ -3684,14 +3684,6 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
     case PS4KernelService::cond_wait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, false, 0));
     // scePthreadCondTimedwait(cond, mutex, usec): a relative timeout.
     case PS4KernelService::cond_timedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
-    // pthread_cond_timedwait(cond, mutex, const timespec* abstime): CLOCK_REALTIME.
-    case PS4KernelService::cond_timedwait_abs: {
-        std::chrono::system_clock::time_point deadline;
-        if (const Error e = timespec_deadline(memory_, c.rdx, false, deadline)) return kernel_error(e);
-        const auto now = std::chrono::system_clock::now();
-        const uint64_t us = deadline <= now ? 0 : uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(deadline - now).count());
-        return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, us));
-    }
     case PS4KernelService::cond_signal:
     case PS4KernelService::cond_broadcast:
         return threads_.known(thread) ?
