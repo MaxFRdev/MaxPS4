@@ -11,6 +11,7 @@
 #include "maxps4_ps4_gnm_queue.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <map>
 #include <string>
@@ -132,7 +133,19 @@ enum class PS4KernelService : uint32_t {
     net_pton, net_ntop,
     // sceSystemServiceLoadExec(path, argv): the game replaces itself; the run
     // ends like exit and the session boots `path` with argv[0] (runtime).
-    load_exec
+    load_exec,
+    // libSceAvPlayer without a decoder: a player handle whose video has
+    // already ended (sceAvPlayerIsActive and GetVideoData, missing, answer 0),
+    // so a game goes past its intro videos instead of failing on a null player.
+    avplayer_init, avplayer_init_ex,
+    // libSceNgs2 without mixing: handles, buffer sizes, idle voices and silent
+    // renders, so a game using it starts (no sound from it).
+    ngs2_system_create, ngs2_rack_create, ngs2_voice_handle, ngs2_system_query, ngs2_rack_query,
+    ngs2_render, ngs2_info, ngs2_state_flags,
+    // sceSystemServiceParamGetString(id, char*, size): the console's name.
+    system_param_string,
+    // sceAppContentTemporaryDataMount(mountPoint*): /temp0 as Mount2 has it.
+    app_temp_mount1
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -271,6 +284,8 @@ private:
     std::map<uint64_t, uint64_t> direct_; // Allocated physical ranges: start -> length.
     std::string save_root_;
     int32_t system_language_ = 1;
+    // AvPlayer and Ngs2 handles: opaque, distinct, never dereferenced by a game.
+    std::atomic<uint64_t> media_handles_{0};
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.

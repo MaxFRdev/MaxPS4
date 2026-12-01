@@ -396,6 +396,22 @@ constexpr Binding bindings[] = {
     {"scePadReadState", "YndgXqQVV7c", PS4KernelService::pad_read_state, "libScePad"},
     {"scePadGetControllerInformation", "gjP9-KQzoUk", PS4KernelService::pad_information, "libScePad"},
     {"scePadGetHandle", "u1GRHp+oWoY", PS4KernelService::pad_handle, "libScePad"},
+    {"sceAvPlayerInit", "aS66RI0gGgo", PS4KernelService::avplayer_init, "libSceAvPlayer"},
+    {"sceAvPlayerInitEx", "o9eWRkSL+M4", PS4KernelService::avplayer_init_ex, "libSceAvPlayer"},
+    {"sceNgs2SystemCreate", "koBbCMvOKWw", PS4KernelService::ngs2_system_create, "libSceNgs2"},
+    {"sceNgs2SystemCreateWithAllocator", "mPYgU4oYpuY", PS4KernelService::ngs2_system_create, "libSceNgs2"},
+    {"sceNgs2RackCreate", "cLV4aiT9JpA", PS4KernelService::ngs2_rack_create, "libSceNgs2"},
+    {"sceNgs2RackCreateWithAllocator", "U546k6orxQo", PS4KernelService::ngs2_rack_create, "libSceNgs2"},
+    {"sceNgs2RackGetVoiceHandle", "MwmHz8pAdAo", PS4KernelService::ngs2_voice_handle, "libSceNgs2"},
+    {"sceNgs2SystemQueryBufferSize", "pgFAiLR5qT4", PS4KernelService::ngs2_system_query, "libSceNgs2"},
+    {"sceNgs2RackQueryBufferSize", "0eFLVCfWVds", PS4KernelService::ngs2_rack_query, "libSceNgs2"},
+    {"sceNgs2SystemRender", "i0VnXM-C9fc", PS4KernelService::ngs2_render, "libSceNgs2"},
+    {"sceNgs2VoiceGetState", "-TOuuAQ-buE", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2SystemGetInfo", "vU7TQ62pItw", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2RackGetInfo", "M4LYATRhRUE", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2VoiceGetStateFlags", "rEh728kXk3w", PS4KernelService::ngs2_state_flags, "libSceNgs2"},
+    {"sceSystemServiceParamGetString", "SsC-m-S9JTA", PS4KernelService::system_param_string, "libSceSystemService"},
+    {"sceAppContentTemporaryDataMount", "7bOLX66Iz-U", PS4KernelService::app_temp_mount1, "libSceAppContent"},
     {"sceUserServiceInitialize", "j3YMu1MVNNo", PS4KernelService::user_initialize, "libSceUserService"},
     {"sceUserServiceTerminate", "bwFjS+bX9mA", PS4KernelService::user_terminate, "libSceUserService"},
     {"sceUserServiceGetInitialUser", "CdWp0oHWGr0", PS4KernelService::user_initial, "libSceUserService"},
@@ -504,6 +520,25 @@ constexpr Binding bindings[] = {
     {"sceNpCheckNpAvailabilityA", "8Z2Jc5GvGDI", PS4KernelService::np_signed_out, "libSceNpManager"},
     {"sceNpCheckPlus", "r6MyYJkryz8", PS4KernelService::np_signed_out, "libSceNpManager"},
     {"sceNpCreateRequest", "GpLQDNKICac", PS4KernelService::np_create_request, "libSceNpManager"},
+    // The account is signed out: what needs it answers so, its outputs untouched.
+    {"sceNpCheckNpReachability", "KfGZg2y73oM", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountCountry", "Ghz9iWDUtC4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountCountryA", "JT+t00a3TxA", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountDateOfBirth", "8VBTeRf1ZwI", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountDateOfBirthA", "q3M7XzBKC3s", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountLanguage", "KZ1Mj9yEGYc", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountLanguageA", "TPMbgIxvog0", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetParentalControlInfo", "ilwLM4zOmu4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetNpReachabilityState", "e-ZuhGEoeC4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpHasSignedUp", "Oad3rvY-NJQ", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpIsPlusMember", "Ybu6AxV6S0o", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetUserIdByAccountId", "VgYczPGB5ss", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetUserIdByOnlineId", "F6E4ycq9Dbg", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetGamePresenceStatus", "IPb1hd1wAGc", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetGamePresenceStatusA", "oPO9U42YpgI", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpPollAsync", "uqcPJLWL08M", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpWaitAsync", "jyi5p9XWUSs", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpCreateAsyncRequest", "eiqMCt9UshI", PS4KernelService::np_create_request, "libSceNpManager"},
     {"sceNpDeleteRequest", "S7QTn72PrDw", PS4KernelService::succeed, "libSceNpManager"},
     // Application content: the add-ons the host lists, a full (not trial) game, /temp0.
     {"sceAppContentInitialize", "R9lA82OraNs", PS4KernelService::app_init, "libSceAppContent", false, false, 0, nullptr, 0, "libSceAppContentUtil"},
@@ -2488,6 +2523,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (c.rdi > 4 || !c.rsi) return signed32(0x80D90002U);
         return write(c.rsi, c.rdi == 0 ? 3 : 0, 4) ? 0 : signed32(0x80D90002U);
     case S::app_temp_mount: return temp_mount(c.rsi);
+    case S::app_temp_mount1: return temp_mount(c.rdi); // TemporaryDataMount(mountPoint*), before Mount2's option
     case S::rtc_current_tick: case S::rtc_current_clock: case S::rtc_current_local:
     case S::rtc_get_tick: case S::rtc_set_tick: case S::rtc_resolution: case S::rtc_utc_to_local: case S::rtc_time_t:
         return rtc(service, c);
@@ -2847,6 +2883,56 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return memory_.write(c.rdi, status, sizeof(status)) ? 0 : kernel_error(fault);
     }
     case S::system_event: return int32_t(0x80A10004); // No event.
+    case S::system_param_string: {
+        static const char name[] = "MaxPS4";
+        if (!c.rsi || !c.rdx) return int32_t(0x80A10003);
+        const size_t n = std::min<size_t>(sizeof(name), size_t(c.rdx));
+        char text[sizeof(name)] = {};
+        std::memcpy(text, name, n - 1);
+        return memory_.write(c.rsi, text, n) ? 0 : kernel_error(fault);
+    }
+    // sceAvPlayerInit(init data) returns the player itself; InitEx(init data,
+    // SceAvPlayerHandle*) writes it. No video is ever decoded (see avplayer_init).
+    case S::avplayer_init: return int64_t(0x4156500000ull + media_handles_.fetch_add(1) + 1);
+    case S::avplayer_init_ex:
+        if (!c.rsi) return int32_t(0x806A0001);
+        return write(c.rsi, 0x4156500000ull + media_handles_.fetch_add(1) + 1, 8) ? 0 : int32_t(0x806A0001);
+    // Ngs2: SystemCreate(WithAllocator)(option, buffer or allocator, Handle*),
+    // RackCreate(WithAllocator)(system, rack id, option, buffer or allocator,
+    // Handle*), RackGetVoiceHandle(rack, voice index, Handle*).
+    case S::ngs2_system_create: case S::ngs2_rack_create: case S::ngs2_voice_handle: {
+        const uint64_t out = service == S::ngs2_rack_create ? c.r8 : c.rdx;
+        if (!out) return int32_t(0x804A0230);
+        return write(out, 0x4E47530000ull + media_handles_.fetch_add(1) + 1, 8) ? 0 : int32_t(0x804A0230);
+    }
+    // SystemQueryBufferSize(option, ContextBufferInfo*), RackQueryBufferSize(rack
+    // id, option, ContextBufferInfo*): a 64 KiB host buffer (hostBufferSize at +8).
+    case S::ngs2_system_query: case S::ngs2_rack_query: {
+        const uint64_t info = service == S::ngs2_system_query ? c.rsi : c.rdx;
+        if (!info) return int32_t(0x804A0230);
+        return write(info + 8, 0x10000, 8) ? 0 : int32_t(0x804A0230);
+    }
+    // SystemRender(system, RenderBufferInfo[{buffer, size, waveform, channels}], count): silence.
+    case S::ngs2_render: {
+        if (!c.rsi && c.rdx) return int32_t(0x804A0230);
+        static const uint8_t zeros[4096] = {};
+        for (uint32_t k = 0; k < uint32_t(c.rdx) && k < 16; ++k) {
+            uint8_t info[16];
+            if (!memory_.read(c.rsi + 24ull * k, info, sizeof(info))) return int32_t(0x804A0230);
+            const uint64_t buffer = get_le(info, 8), size = std::min<uint64_t>(get_le(info + 8, 8), 1u << 20);
+            for (uint64_t done = 0; buffer && done < size; done += sizeof(zeros))
+                if (!memory_.write(buffer + done, zeros, size_t(std::min<uint64_t>(sizeof(zeros), size - done)))) break;
+        }
+        return 0;
+    }
+    // VoiceGetState(voice, state*, size), SystemGetInfo / RackGetInfo(handle,
+    // info*, size): zeros (an idle voice, nothing playing).
+    case S::ngs2_info: {
+        if (!c.rsi) return int32_t(0x804A0230);
+        static const uint8_t zeros[256] = {};
+        return memory_.write(c.rsi, zeros, size_t(std::min<uint64_t>(c.rdx, sizeof(zeros)))) ? 0 : int32_t(0x804A0230);
+    }
+    case S::ngs2_state_flags: return c.rsi && write(c.rsi, 0, 4) ? 0 : int32_t(0x804A0230);
     case S::module_info_from_addr: return kernel_error(srch);
     case S::succeed: return 0;
     default: handled = false; return 0;

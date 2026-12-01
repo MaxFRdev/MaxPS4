@@ -200,6 +200,37 @@ int main() {
     path("1.2.3.256");
     assert(call(S::net_pton, 2, 0x10000, 0x11300) == 0 && call(S::net_pton, 28, 0x10000, 0x11300) == 0);
     assert(resolve_libkernel("Q4qBuN-c0ZM", "libSceNet", "libSceNet", 1) == S::net_unavailable);
+    // AvPlayer without a decoder, Ngs2 without mixing: handles, sizes, silence.
+    assert(resolve_libkernel("aS66RI0gGgo", "libSceAvPlayer", "libSceAvPlayer", 1) == S::avplayer_init);
+    assert(resolve_libkernel("i0VnXM-C9fc", "libSceNgs2", "libSceNgs2", 1) == S::ngs2_render);
+    {
+        const int64_t first = call(S::avplayer_init, 0x11500), second = call(S::avplayer_init, 0x11500);
+        assert(first > 0 && second > 0 && first != second);
+        uint64_t handle = 0;
+        assert(call(S::avplayer_init_ex, 0x11500, 0x11508) == 0 && memory.read(0x11508, &handle, 8) && handle != 0);
+        assert(call(S::ngs2_system_create, 0, 0, 0x11510) == 0 && memory.read(0x11510, &handle, 8) && handle != 0);
+        assert(kernel.invoke(S::ngs2_rack_create, {handle, 0x1000, 0, 0, 0x11518}) == 0 && memory.read(0x11518, &handle, 8) && handle != 0);
+        assert(call(S::ngs2_voice_handle, handle, 3, 0x11510) == 0);
+        uint64_t size = 0;
+        assert(call(S::ngs2_system_query, 0, 0x11520) == 0 && memory.read(0x11528, &size, 8) && size == 0x10000);
+        assert(call(S::ngs2_rack_query, 0x1000, 0, 0x11520) == 0);
+        uint8_t noise[64];
+        std::memset(noise, 0xa5, sizeof(noise));
+        assert(memory.write(0x11600, noise, sizeof(noise)));
+        const uint64_t render[3] = {0x11600, sizeof(noise), 0x200000002ull}; // buffer, size, waveform 2, 2 channels
+        assert(memory.write(0x11580, render, sizeof(render)));
+        assert(call(S::ngs2_render, handle, 0x11580, 1) == 0 && memory.read(0x11600, noise, sizeof(noise)));
+        assert(std::all_of(noise, noise + sizeof(noise), [](uint8_t b) { return b == 0; }));
+        std::memset(noise, 0xa5, sizeof(noise));
+        assert(memory.write(0x11600, noise, sizeof(noise)) && call(S::ngs2_info, handle, 0x11600, 16) == 0 && memory.read(0x11600, noise, sizeof(noise)));
+        assert(noise[0] == 0 && noise[15] == 0 && noise[16] == 0xa5);
+        char name[8] = {};
+        assert(call(S::system_param_string, 1, 0x11700, 4) == 0 && memory.read(0x11700, name, 4) && std::strcmp(name, "Max") == 0);
+        // The signed-out answers of the NP calls that need an account; the older temporary data mount.
+        assert(resolve_libkernel("JT+t00a3TxA", "libSceNpManager", "libSceNpManager", 1) == S::np_signed_out);
+        assert(resolve_libkernel("7bOLX66Iz-U", "libSceAppContent", "libSceAppContent", 1) == S::app_temp_mount1);
+        assert(call(S::app_temp_mount1, 0x11700) == 0 && memory.read(0x11700, name, 7) && std::strcmp(name, "/temp0") == 0);
+    }
     kernel.reset();
     assert(call(S::close, 3) == kernel_error(badf));
     for (const char* name : {"data.bin", "link", "escape", "fifo"})
