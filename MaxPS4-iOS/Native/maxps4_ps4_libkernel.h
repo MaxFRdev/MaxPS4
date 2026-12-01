@@ -13,7 +13,9 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <condition_variable>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -145,7 +147,12 @@ enum class PS4KernelService : uint32_t {
     // sceSystemServiceParamGetString(id, char*, size): the console's name.
     system_param_string,
     // sceAppContentTemporaryDataMount(mountPoint*): /temp0 as Mount2 has it.
-    app_temp_mount1
+    app_temp_mount1,
+    // scePthreadSemTimedwait(sem, u32 usec): sem_timedwait with a relative timeout.
+    psem_timedwait,
+    // Barriers (pthread_barrier_* and scePthreadBarrier*): missing, every
+    // wait returned at once and the threads they hold back raced ahead.
+    barrier_init, barrier_wait, barrier_destroy, barrierattr_init
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -286,6 +293,13 @@ private:
     int32_t system_language_ = 1;
     // AvPlayer and Ngs2 handles: opaque, distinct, never dereferenced by a game.
     std::atomic<uint64_t> media_handles_{0};
+    // Barriers by the handle a pthread_barrier_t holds. A wait blocks its
+    // thread in slices, so that reset() can release it when the game stops.
+    struct Barrier { std::mutex lock; std::condition_variable woken; uint32_t count = 0, arrived = 0; uint64_t generation = 0; };
+    std::mutex barriers_lock_;
+    std::map<uint64_t, std::shared_ptr<Barrier>> barriers_;
+    uint64_t next_barrier_ = 1;
+    std::atomic<uint64_t> barrier_epoch_{0}; // reset() moves it on: waits of the run before end
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.

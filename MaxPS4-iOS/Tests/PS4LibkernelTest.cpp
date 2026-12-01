@@ -8,6 +8,8 @@
 #include <cstring>
 #include <fcntl.h>
 #include <string>
+#include <thread>
+#include <atomic>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
@@ -183,7 +185,33 @@ int main() {
         assert(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(30));
         assert(call(S::sem_timedwait, 0x11100, 0) == kernel_error(fault));
     }
+    // scePthreadSemTimedwait: a relative timeout in microseconds; the other scePthreadSem* are the sem_* services.
+    assert(resolve_libkernel("fjN6NQHhK8k", "libkernel", "libkernel", 1) == S::psem_timedwait);
+    assert(resolve_libkernel("C36iRE0F5sE", "libkernel", "libkernel", 1) == S::sem_wait);
+    {
+        const auto started = std::chrono::steady_clock::now();
+        assert(call(S::psem_timedwait, 0x11100, 20000) == kernel_error(timedout));
+        assert(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(15));
+        assert(call(S::sem_post, 0x11100) == 0 && call(S::psem_timedwait, 0x11100, 20000) == 0);
+    }
     assert(call(S::sem_destroy, 0x11100) == 0 && call(S::sem_post, 0x11100) == kernel_error(srch));
+    // A barrier of 3: two threads wait until the third arrives, which is the serial one (-1).
+    assert(resolve_libkernel("CawZgCYqXWk", "libkernel", "libkernel", 1) == S::barrier_wait);
+    assert(resolve_libkernel("t9vVyTglqHQ", "libkernel", "libkernel", 1) == S::barrier_wait);
+    assert(call(S::barrier_init, 0x11120, 0, 0) == kernel_error(inval));
+    assert(call(S::barrier_init, 0x11120, 0, 3) == 0);
+    {
+        std::atomic<int> passed{0}, serial{0};
+        auto waiter = [&] { const int64_t r = call(S::barrier_wait, 0x11120); if (r == -1) ++serial; else assert(r == 0); ++passed; };
+        std::thread first(waiter), second(waiter);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        assert(passed.load() == 0);
+        assert(call(S::barrier_destroy, 0x11120) == kernel_error(busy));
+        waiter();
+        first.join(); second.join();
+        assert(passed.load() == 3 && serial.load() == 1);
+    }
+    assert(call(S::barrier_destroy, 0x11120) == 0 && call(S::barrier_wait, 0x11120) == kernel_error(inval));
     assert(call(S::uuid_create, 0x11200) == 0);
     {
         uint8_t uuid[16];

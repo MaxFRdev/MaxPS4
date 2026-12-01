@@ -801,6 +801,30 @@ constexpr Binding bindings[] = {
     {"sem_timedwait", "w5IHyvahg-o", PS4KernelService::sem_timedwait, "libkernel", true},
     {"sem_trywait", "WBWzsRifCEA", PS4KernelService::sem_trywait, "libkernel", true},
     {"sem_getvalue", "Bq+LRV-N6Hk", PS4KernelService::sem_getvalue, "libkernel", true},
+    // scePthreadSem*: the same semaphores, Orbis error codes returned (no
+    // errno); Init's flag must be 0 like sem_init's pshared, Timedwait's
+    // timeout is relative, in microseconds.
+    {"scePthreadSemInit", "GEnUkDZoUwY", PS4KernelService::sem_init},
+    {"scePthreadSemDestroy", "Vwc+L05e6oE", PS4KernelService::sem_destroy},
+    {"scePthreadSemWait", "C36iRE0F5sE", PS4KernelService::sem_wait},
+    {"scePthreadSemPost", "aishVAiFaYM", PS4KernelService::sem_post},
+    {"scePthreadSemTrywait", "H2a+IN9TP0E", PS4KernelService::sem_trywait},
+    {"scePthreadSemTimedwait", "fjN6NQHhK8k", PS4KernelService::psem_timedwait},
+    {"scePthreadSemGetvalue", "DjpBvGlaWbQ", PS4KernelService::sem_getvalue},
+    // Barriers: pthread_* names get POSIX results (pthread_token), sce* Orbis codes.
+    {"pthread_barrier_init", "ZsXLFtd2jqQ", PS4KernelService::barrier_init},
+    {"pthread_barrier_wait", "CawZgCYqXWk", PS4KernelService::barrier_wait},
+    {"pthread_barrier_destroy", "+Pqub9HZCPo", PS4KernelService::barrier_destroy},
+    {"pthread_barrierattr_init", "4nqCnLJSvck", PS4KernelService::barrierattr_init},
+    {"pthread_barrierattr_destroy", "AsCQCYTbe80", PS4KernelService::succeed},
+    {"pthread_barrier_init", "ZsXLFtd2jqQ", PS4KernelService::barrier_init, "libScePosix"},
+    {"pthread_barrier_wait", "CawZgCYqXWk", PS4KernelService::barrier_wait, "libScePosix"},
+    {"pthread_barrier_destroy", "+Pqub9HZCPo", PS4KernelService::barrier_destroy, "libScePosix"},
+    {"scePthreadBarrierInit", "5dgOEPsEGqw", PS4KernelService::barrier_init},
+    {"scePthreadBarrierWait", "t9vVyTglqHQ", PS4KernelService::barrier_wait},
+    {"scePthreadBarrierDestroy", "HudB2Jv2MPY", PS4KernelService::barrier_destroy},
+    {"scePthreadBarrierattrInit", "SDkV9xhINKI", PS4KernelService::barrierattr_init},
+    {"scePthreadBarrierattrDestroy", "oT-j4DqJHY8", PS4KernelService::succeed},
     {"recvmsg", "hI7oVeOluPM", PS4KernelService::net_unavailable, "libkernel", true},
     {"sendmsg", "aNeavPDNKzA", PS4KernelService::net_unavailable, "libkernel", true},
     {"inet_ntop", "5jRCs2axtr4", PS4KernelService::net_ntop, "libkernel", true},
@@ -1015,6 +1039,9 @@ void PS4Libkernel::close_files() {
     for (auto& file : files_) { if (file.fd >= 0) ::close(file.fd); file = File{}; }
 }
 void PS4Libkernel::reset() {
+    // Threads still waiting at a barrier go on (the game is stopping).
+    barrier_epoch_.fetch_add(1);
+    { std::lock_guard<std::mutex> guard(barriers_lock_); barriers_.clear(); }
     std::lock_guard<std::mutex> guard(lock_);
     close_files();
     for (auto& mount : mounts_) {
@@ -2336,7 +2363,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (c.rdx > uint64_t(INT32_MAX)) return kernel_error(inval);
         return kernel_error(threads_.sema_create(c.rdi, 0, signed32(c.rdx), INT32_MAX));
     case S::sem_destroy: case S::sem_wait: case S::sem_post:
-    case S::sem_timedwait: case S::sem_trywait: case S::sem_getvalue: {
+    case S::sem_timedwait: case S::sem_trywait: case S::sem_getvalue: case S::psem_timedwait: {
         uint8_t cell[8];
         if (!c.rdi || !memory_.read(c.rdi, cell, sizeof(cell))) return kernel_error(inval);
         const uint64_t handle = get_le(cell, 8);
@@ -2355,6 +2382,9 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             put_le(wire, 0, uint32_t(value), 4);
             return c.rsi && memory_.write(c.rsi, wire, 4) ? 0 : kernel_error(fault);
         }
+        // scePthreadSemTimedwait(sem, u32 usec): relative.
+        if (service == S::psem_timedwait)
+            return kernel_error(threads_.sema_wait_until(handle, std::chrono::system_clock::now() + std::chrono::microseconds(uint32_t(c.rsi))));
         // sem_timedwait(sem, const struct timespec* abstime): CLOCK_REALTIME.
         if (service == S::sem_timedwait) {
             uint8_t spec[16];
@@ -2883,6 +2913,46 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return memory_.write(c.rdi, status, sizeof(status)) ? 0 : kernel_error(fault);
     }
     case S::system_event: return int32_t(0x80A10004); // No event.
+    // Barrier(barrier_t*, attr, count[, name]): a handle in the barrier_t.
+    case S::barrier_init: {
+        if (!c.rdi || !c.rdx || c.rdx > UINT32_MAX) return kernel_error(inval);
+        auto barrier = std::make_shared<Barrier>();
+        barrier->count = uint32_t(c.rdx);
+        uint64_t handle;
+        { std::lock_guard<std::mutex> guard(barriers_lock_); handle = 0xBA00000000ull + next_barrier_++; barriers_[handle] = barrier; }
+        return write(c.rdi, handle, 8) ? 0 : kernel_error(fault);
+    }
+    // The last of `count` threads to arrive is the serial one (-1,
+    // PTHREAD_BARRIER_SERIAL_THREAD) and wakes the others (0).
+    case S::barrier_wait: case S::barrier_destroy: {
+        uint8_t cell[8];
+        if (!c.rdi || !memory_.read(c.rdi, cell, sizeof(cell))) return kernel_error(inval);
+        std::shared_ptr<Barrier> barrier;
+        {
+            std::lock_guard<std::mutex> guard(barriers_lock_);
+            const auto found = barriers_.find(get_le(cell, 8));
+            if (found == barriers_.end()) return kernel_error(inval);
+            barrier = found->second;
+            if (service == S::barrier_destroy) {
+                std::lock_guard<std::mutex> held(barrier->lock);
+                if (barrier->arrived) return kernel_error(busy);
+                barriers_.erase(found);
+                return write(c.rdi, 0, 8) ? 0 : kernel_error(fault);
+            }
+        }
+        std::unique_lock<std::mutex> held(barrier->lock);
+        if (++barrier->arrived == barrier->count) {
+            barrier->arrived = 0;
+            ++barrier->generation;
+            barrier->woken.notify_all();
+            return -1;
+        }
+        const uint64_t generation = barrier->generation, epoch = barrier_epoch_.load();
+        while (barrier->generation == generation && barrier_epoch_.load() == epoch)
+            barrier->woken.wait_for(held, std::chrono::milliseconds(100));
+        return 0;
+    }
+    case S::barrierattr_init: return write(c.rdi, 1, 8) ? 0 : kernel_error(inval);
     case S::system_param_string: {
         static const char name[] = "MaxPS4";
         if (!c.rsi || !c.rdx) return int32_t(0x80A10003);
