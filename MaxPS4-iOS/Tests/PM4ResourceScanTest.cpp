@@ -93,6 +93,18 @@ int main(int argc, char** argv) {
     assert(again.size() == changed.size());
     arena.put(vertexTable, 0x10e00);
     check();
+    // An unbounded V# still uses the full set of indices, including indices
+    // before and after the representative vertex run by the scan.
+    const std::uint64_t vertexBase = 0x10e00;
+    arena.put(vertexTable + 8, 0xffffffffu);
+    PM4Draw sparse = d;
+    sparse.indices = {1, 16, 0};
+    const auto& sparseRanges = reused.scan(sparse);
+    assert(sparseRanges.size() == 2);
+    assert(sparseRanges[0].base == vertexTable &&
+           sparseRanges[0].size == vertexBase + 17 * 16 - vertexTable);
+    arena.put(vertexTable + 8, 3);
+    check();
     // The pixel program's constant load reaches its table; a site not run stays 0.
     reused.scan(d);
     assert(reused.scalarLoads().size() == 1);
@@ -132,6 +144,16 @@ int main(int argc, char** argv) {
             }
             times[mode] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / (rounds * count);
         }
+        PM4Draw mesh = d;
+        mesh.indices.resize(4500);
+        for (std::size_t n = 0; n < mesh.indices.size(); ++n) mesh.indices[n] = n % 3;
+        const auto started = std::chrono::steady_clock::now();
+        for (unsigned n = 0; n < rounds * count; ++n) {
+            const auto& r = reused.scan(mesh);
+            checksum += r[0].size + r.size();
+        }
+        const double meshTime = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / (rounds * count);
+        std::printf("RESOURCE SCAN benchmark: 4500 indices, bounded vertex buffer %.3f us/draw\n", meshTime);
         assert(checksum != 0);
         std::printf("RESOURCE SCAN benchmark: fresh %.3f us/draw, reused %.3f us/draw (CPU fixture, not game FPS)\n", times[0], times[1]);
     }

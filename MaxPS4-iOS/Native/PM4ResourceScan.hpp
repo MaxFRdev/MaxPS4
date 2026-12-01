@@ -81,32 +81,43 @@ private:
         if (bytes && bytes <= largest && base + bytes > base) found_.push_back({base, bytes});
     };
     auto& wave = wave_;
-    std::uint32_t first = d.indices.empty() ? 0 : d.indices[0], lowest = first, highest = first;
-    for (const auto i : d.indices) { lowest = std::min(lowest, i); highest = std::max(highest, i); }
-    auto oversized = [&](bool vertex) {
-        return [&, vertex](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
-            if (bytes <= largest || base + bytes <= base) return;
-            const std::uint64_t end = base + bytes;
-            std::uint64_t from, to;
-            if (vertex && stride) {
-                const std::uint64_t before = std::uint64_t(first - lowest) * stride, after = std::uint64_t(highest - first + 1) * stride;
-                from = address - base >= before ? address - before : base;
-                to = end - address >= after ? address + after : end;
-            } else {
-                from = address - base >= window ? address - window : base;
-                to = end - address >= window ? address + window : end;
+    const std::uint32_t first = d.indices.empty() ? 0 : d.indices.front();
+    std::uint32_t lowest = first, highest = first;
+    bool indexBoundsKnown = false;
+    auto oversized = [&](bool vertex, std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+        if (bytes <= largest || base + bytes <= base) return;
+        const std::uint64_t end = base + bytes;
+        std::uint64_t from, to;
+        if (vertex && stride) {
+            // Bounded descriptors already name their complete range. Walk
+            // the index list only if a V# needs a window around the vertices.
+            if (!indexBoundsKnown) {
+                for (const auto i : d.indices) {
+                    lowest = std::min(lowest, i);
+                    highest = std::max(highest, i);
+                }
+                indexBoundsKnown = true;
             }
-            if (to > from) note(from, std::min<std::uint64_t>(to - from, largest));
-        };
+            const std::uint64_t before = std::uint64_t(first - lowest) * stride;
+            const std::uint64_t after = (std::uint64_t(highest) - first + 1) * stride;
+            from = address - base >= before ? address - before : base;
+            to = end - address >= after ? address + after : end;
+        } else {
+            from = address - base >= window ? address - window : base;
+            to = end - address >= window ? address + window : end;
+        }
+        if (to > from) note(from, std::min<std::uint64_t>(to - from, largest));
     };
     {
         wave.reset();
         wave.resource = note;
         wave.tiledReadsZero = true;
-        wave.buffer = oversized(true);
+        wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+            oversized(true, base, bytes, stride, address);
+        };
         if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
         for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
-        wave.v(0, 0) = d.indices.empty() ? 0 : d.indices[0];
+        wave.v(0, 0) = first;
         vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
         vsError_ = wave.error;
         vsExports_.clear();
@@ -119,7 +130,9 @@ private:
         wave.reset();
         wave.resource = note;
         wave.tiledReadsZero = true;
-        wave.buffer = oversized(false);
+        wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+            oversized(false, base, bytes, stride, address);
+        };
         if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
         for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
         std::copy(d.psUser, d.psUser + 16, psUser_.begin());
