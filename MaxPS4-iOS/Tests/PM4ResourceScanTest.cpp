@@ -27,6 +27,15 @@ int main(int argc, char** argv) {
         assert(coalesceRanges(many, 0).size() == many.size() && coalesceRanges({}, 16).empty());
         std::puts("PASS memory ranges joined across their smallest gaps to fit a draw's 16");
     }
+    {
+        std::uint64_t end = 0;
+        // These ranges need exactly one 4 KiB upload. Reserving 255 bytes
+        // per range would have put it in the next 8 KiB pool bucket.
+        assert(appendPM4UploadRange({0x7400000020, 1000}, end) == 32 && end == 1032);
+        assert(appendPM4UploadRange({0x7400002000, 2816}, end) == 1280 && end == 4096);
+        // Keep the address congruence when a later range starts between blocks.
+        assert(appendPM4UploadRange({0x7400004024, 4}, end) == 4132 && end == 4136);
+    }
     Arena arena;
     loadFetchVS(arena); loadQuadPS(arena);
     PM4Draw d;

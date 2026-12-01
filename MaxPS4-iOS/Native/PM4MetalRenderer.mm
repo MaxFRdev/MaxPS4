@@ -827,31 +827,29 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         if (pendingOverlap(ranges[k].base, ranges[k].size, fenced)) return false;
         if (fenced && pendingOverlap(ranges[k].base, ranges[k].size)) { flushWanted_ = false; --flushesWanted; ++readsInPlace; }
     }
+    DispatchState dispatchState{};
     std::uint64_t total = 0;
-    for (std::size_t k = 0; k < ranges.size(); ++k) if (!placed[k].buffer) total += ranges[k].size + 255;
+    for (std::size_t k = 0; k < ranges.size(); ++k)
+        if (!placed[k].buffer) dispatchState.ranges[3 * k + 2] = appendPM4UploadRange(ranges[k], total);
     if (total > (256ull << 20)) return fail("compute reads more than 256 MiB");
-    id<MTLBuffer> memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
+    const auto uploadBytes = std::max<std::uint64_t>(total, 256);
+    id<MTLBuffer> memory = uploadBuffer(uploadBytes, commands);
     if (!memory) return fail("compute memory buffer");
     // One bit per 4 KiB page of `memory`, set by the kernel's stores: only those go back.
-    const std::uint64_t dirtyBytes = std::max<std::uint64_t>(((std::max<std::uint64_t>(total, 256) + 4095) / 4096 + 31) / 32 * 4, 16);
+    const std::uint64_t dirtyBytes = std::max<std::uint64_t>(((uploadBytes + 4095) / 4096 + 31) / 32 * 4, 16);
     id<MTLBuffer> dirty = uploadBuffer(dirtyBytes, commands);
     if (!dirty) return fail("compute page buffer");
     std::memset(dirty.contents, 0, dirtyBytes);
-    DispatchState dispatchState{};
     const auto copyStarted = std::chrono::steady_clock::now();
-    std::uint64_t offset = 0;
     auto* bytes = static_cast<std::uint8_t*>(memory.contents);
     for (std::size_t k = 0, slot = 0; k < ranges.size(); ++k) {
         dispatchState.ranges[3 * k] = ranges[k].base;
         dispatchState.ranges[3 * k + 1] = ranges[k].size;
         if (placed[k].buffer) { dispatchState.ranges[3 * k + 2] = std::uint64_t(++slot) << 48 | placed[k].offset; ++computeRangesInPlace; continue; }
-        offset += (ranges[k].base - offset) & 255;
-        copyGuest(ranges[k].base, bytes + offset, ranges[k].size);
-        dispatchState.ranges[3 * k + 2] = offset;
-        offset += ranges[k].size;
+        copyGuest(ranges[k].base, bytes + dispatchState.ranges[3 * k + 2], ranges[k].size);
     }
     dispatchCopyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copyStarted).count();
-    dispatchCopyBytes += offset;
+    dispatchCopyBytes += total;
     dispatchState.rangeCount = std::uint32_t(ranges.size());
     dispatchState.userCount = c.userCount; dispatchState.rsrc2 = c.rsrc2;
     for (unsigned k = 0; k < 16; ++k) dispatchState.user[k] = c.user[k];
@@ -961,7 +959,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     for (const auto& write : pending) written += write.size;
     char note[96];
     std::snprintf(note, sizeof note, "%zu zones, %.1f Mio en entree, %.1f Mio en sortie, %zu images", ranges.size(),
-                  double(offset) / (1 << 20), double(written) / (1 << 20), outputs.size());
+                  double(total) / (1 << 20), double(written) / (1 << 20), outputs.size());
     lastDispatchNote_ = note;
     pendingGuestWrites_.insert(pendingGuestWrites_.end(), pending.begin(), pending.end());
     return true;
@@ -1609,7 +1607,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::uint64_t total = 0;
         for (std::size_t k = 0, n = 0; k < ranges.size(); ++k) {
             if (ranges[k].size >= sharedRangeBytes && n < slotCount) { own[k] = true; ++n; }
-            else total += ranges[k].size + 255;
+            else drawState.ranges[3 * k + 2] = appendPM4UploadRange(ranges[k], total);
         }
         // A range a kernel stored in place is read in place too, after the
         // kernel (computeFence_): the vertices CoD skins every frame, no
@@ -1633,7 +1631,6 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
         memory = uploadBuffer(std::max<std::uint64_t>(total, 256), commands);
         if (!memory) return fail("memory buffer");
-        std::uint64_t offset = 0;
         auto* bytes = static_cast<std::uint8_t*>(memory.contents);
         for (std::size_t k = 0; k < ranges.size(); ++k) {
             drawState.ranges[3 * k] = ranges[k].base;
@@ -1650,11 +1647,9 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 drawState.ranges[3 * k + 2] = std::uint64_t(++slotsUsed) << 48 | shared.offset;
                 continue;
             }
-            offset += (ranges[k].base - offset) & 255;
             // An unreadable range stays zero rather than exposing anything else.
-            { Stopwatch watch{copyMs}; copyGuest(ranges[k].base, bytes + offset, ranges[k].size); }
-            drawState.ranges[3 * k + 2] = offset;
-            offset += ranges[k].size;
+            Stopwatch watch{copyMs};
+            copyGuest(ranges[k].base, bytes + drawState.ranges[3 * k + 2], ranges[k].size);
         }
         drawState.rangeCount = std::uint32_t(ranges.size());
         lastRanges = drawState.rangeCount;

@@ -22,6 +22,14 @@
 namespace maxps4::gpu {
 struct PM4Range { std::uint64_t base = 0, size = 0; };
 
+// Each copied range starts at the same offset modulo 256 as its guest
+// address so native texture views keep their required alignment.
+inline std::uint64_t appendPM4UploadRange(const PM4Range& range, std::uint64_t& end) {
+    const std::uint64_t offset = end + ((range.base - end) & 255);
+    end = offset + range.size;
+    return offset;
+}
+
 // At most `limit` ranges covering all of `ranges`: the two neighbours with the
 // smallest gap between them are joined (gap included) until few enough are
 // left. A draw's state holds 16 ranges; CoD's scene draws read more.
