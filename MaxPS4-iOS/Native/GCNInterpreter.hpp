@@ -49,8 +49,46 @@ struct GCNExport {
     std::uint64_t mask = 0;     // EXEC when exported
     std::array<std::array<std::uint32_t, 64>, 4> value{};
 };
-// Decoded instructions by guest address, shared by the waves of one draw.
-using GCNCodeCache = std::unordered_map<std::uint64_t, GCNInstruction>;
+// Decoded instructions by guest address. Consecutive waves often execute
+// the same instructions, so keep their lookup off the hash table when possible.
+class GCNCodeCache {
+public:
+    GCNCodeCache() = default;
+    GCNCodeCache(const GCNCodeCache&) = delete;
+    GCNCodeCache& operator=(const GCNCodeCache&) = delete;
+
+    const GCNInstruction* find(std::uint64_t pc) {
+        auto& recent = recent_[slot(pc)];
+        if (recent.pc == pc && recent.instruction) return recent.instruction;
+        const auto found = instructions_.find(pc);
+        if (found == instructions_.end()) return nullptr;
+        recent = {pc, &found->second};
+        return recent.instruction;
+    }
+    void insert(std::uint64_t pc, const GCNInstruction& instruction) {
+        const auto found = instructions_.emplace(pc, instruction).first;
+        recent_[slot(pc)] = {pc, &found->second};
+    }
+    void clear() {
+        recent_.fill({});
+        instructions_.clear();
+    }
+    std::size_t size() const { return instructions_.size(); }
+    bool empty() const { return instructions_.empty(); }
+
+private:
+    struct Recent {
+        std::uint64_t pc = 0;
+        const GCNInstruction* instruction = nullptr; // Stable across hash table rehashes.
+    };
+    static constexpr std::size_t slots = 128;
+    static std::size_t slot(std::uint64_t pc) {
+        // Fold high bits so programs with aligned entry points use different slots.
+        return ((pc >> 2) ^ (pc >> 8) ^ (pc >> 15)) & (slots - 1);
+    }
+    std::unordered_map<std::uint64_t, GCNInstruction> instructions_;
+    std::array<Recent, slots> recent_{};
+};
 // Texture level-0 copies by base address, valid while guest memory does not
 // change (one draw); image stores through the same wave drop their entry.
 using GCNImageCache = std::unordered_map<std::uint64_t, std::vector<std::uint8_t>>;
@@ -234,7 +272,9 @@ private:
     bool fail(const std::string& message) { error = message; return false; }
     bool active(unsigned lane) const { return lane < lanes_ && ((exec() >> lane) & 1); }
     bool fetch(std::uint64_t pc, GCNInstruction& i) {
-        if (cache_) { auto found = cache_->find(pc); if (found != cache_->end()) { i = found->second; return true; } }
+        if (cache_) {
+            if (const auto* found = cache_->find(pc)) { i = *found; return true; }
+        }
         std::uint32_t words[3] = {};
         const auto available = readGCNWords(memory_, pc, words);
         if (!available) return fail("unreadable code");
@@ -242,7 +282,7 @@ private:
             char text[48]; std::snprintf(text, sizeof text, "undecodable 0x%08x at 0x%llx", words[0], (unsigned long long)pc);
             return fail(text);
         }
-        if (cache_) (*cache_)[pc] = i;
+        if (cache_) cache_->insert(pc, i);
         return true;
     }
 
