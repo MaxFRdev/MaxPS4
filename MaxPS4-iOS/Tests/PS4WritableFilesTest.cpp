@@ -82,6 +82,52 @@ int main() {
         assert(resolve_libkernel("Ek+VR4lcJQI", "libSceVideoOut", "libSceVideoOut", 1) == S::video_add_vblank);
         assert(resolve_libkernel("d1AjT2uZJn0", "libSceVideoOut", "libSceVideoOut", 1) == S::video_vblank_status);
         assert(resolve_libkernel("6c3rCVE-fTU", "libkernel", "libkernel", 1) == S::open);
+        // preadv and pwritev: from the offset on, buffer after buffer; the file offset stays.
+        iovecs({{0x11200, 2}, {0x11300, 3}});
+        assert(call(S::preadv, fd, 0x11400, 2, 1) == 5);
+        assert(memory.read(0x11200, got, 2) && std::memcmp(got, "ba", 2) == 0);
+        assert(memory.read(0x11300, got, 3) && std::memcmp(got, "bef", 3) == 0);
+        iovecs({{0x11000, 1}, {0x11002, 1}});
+        assert(call(S::pwritev, fd, 0x11400, 2, 0) == 2 && call(S::lseek, fd, 0, 1) == 6);
+        assert(call(S::pread, fd, 0x11200, 6, 0) == 6 && memory.read(0x11200, got, 6) && std::memcmp(got, "acabef", 6) == 0);
+        assert(call(S::pwrite, fd, 0x11000, 2, 0) == 2); // "ababef" again
+        assert(call(S::preadv, fd, 0x11400, 2, uint64_t(-1)) == kernel_error(inval));
+    }
+    // Signal sets and masks: no signal is ever delivered, the calls keep their outputs right.
+    {
+        auto word = [&](uint64_t address) { uint8_t w[4]{}; assert(memory.read(address, w, 4)); return get_le(w, 4); };
+        assert(memory.write(0x11e00, "0123456789abcdef", 16));
+        assert(call(S::sigset_empty, 0x11e00) == 0 && word(0x11e00) == 0 && word(0x11e0c) == 0);
+        assert(call(S::sigset_add, 0x11e00, 2) == 0 && call(S::sigset_add, 0x11e00, 128) == 0);
+        assert(word(0x11e00) == 2 && word(0x11e0c) == 0x80000000U);
+        assert(call(S::sigset_member, 0x11e00, 2) == 1 && call(S::sigset_member, 0x11e00, 3) == 0);
+        assert(call(S::sigset_del, 0x11e00, 2) == 0 && call(S::sigset_member, 0x11e00, 2) == 0);
+        assert(call(S::sigset_add, 0x11e00, 0) == kernel_error(inval) && call(S::sigset_member, 0x11e00, 129) == kernel_error(inval));
+        assert(memory.write(0x11e20, "0123456789abcdef0123456789abcdef", 32));
+        assert(call(S::sig_mask, 1, 0x11e00, 0x11e20) == 0 && word(0x11e20) == 0 && word(0x11e2c) == 0);
+        assert(call(S::sig_mask, 7, 0x11e00, 0) == kernel_error(inval) && call(S::sig_mask, 7, 0, 0) == 0);
+        assert(memory.write(0x11e20, "0123456789abcdef0123456789abcdef", 32));
+        assert(call(S::sig_action, 11, 0, 0x11e20) == 0 && word(0x11e20) == 0 && word(0x11e3c) == 0);
+        assert(call(S::sig_action, 9, 0, 0x11e20) == kernel_error(inval) && call(S::sig_action, 0, 0, 0) == kernel_error(inval));
+        assert(call(S::sig_altstack, 0, 0x11e20) == 0 && word(0x11e30) == 4); // SS_DISABLE
+        // Thread and attribute calls: affinity, old cancel state.
+        assert(call(S::affinity_np, 0, 16, 0x11e20) == 0 && word(0x11e20) == 0x7f && word(0x11e2c) == 0);
+        assert(call(S::affinity_np, 0, 0, 0x11e20) == kernel_error(inval));
+        assert(memory.write(0x11e40, "xxxx", 4) && call(S::optional_zero, 1, 0x11e40) == 0 && word(0x11e40) == 0);
+        assert(call(S::optional_zero, 1, 0) == 0);
+        // sceKernelError, Gettimezone, GetOpenPsId, GetAllowedSdkVersionOnSystem.
+        assert(call(S::kernel_error_code, 0) == 0 && call(S::kernel_error_code, 5) == signed32(0x80020005U));
+        assert(memory.write(0x11e40, "xxxxxxxx", 8) && call(S::kernel_timezone, 0x11e40) == 0 && word(0x11e40) == 0 && word(0x11e44) == 0);
+        assert(call(S::open_psid, 0x11e40) == 0 && word(0x11e40) == 0x04030201U && word(0x11e4c) == 0x100f0e0dU);
+        assert(call(S::allowed_sdk, 0x11e40) == 0 && word(0x11e40) == 0x09008fffU && call(S::allowed_sdk, 0) == kernel_error(inval));
+        // Aliases of services already bound.
+        assert(resolve_libkernel("aPcyptbOiZs", "libkernel", "libkernel", 1) == S::sig_mask); // sigprocmask
+        assert(resolve_libkernel("Jmi+9w9u0E4", "libScePosix", "libScePosix", 1) == S::thread_create); // pthread_create_name_np
+        assert(resolve_libkernel("4SbrhCozqQU", "libScePosix", "libScePosix", 1) == S::psem_timedwait); // sem_reltimedwait_np
+        assert(resolve_libkernel("o69RpYO-Mu0", "libkernel", "libkernel", 1) == S::cond_broadcast); // scePthreadCondSignalto
+        assert(resolve_libkernel("kc+LEEIYakc", "libkernel", "libkernel", 1) == S::flexible_map); // MapNamedSystemFlexibleMemory
+        assert(resolve_libkernel("n1-v6FgU7MQ", "libkernel", "libkernel", 1) == S::flexible_available); // ConfiguredFlexibleMemorySize
+        assert(resolve_libkernel("ZzzC3ZGVAkc", "libkernel", "libkernel", 1) == S::module_list); // GetModuleList2
     }
     // AIO reads complete at submission: the result holds the size, state 3 (completed).
     {

@@ -172,7 +172,13 @@ enum class PS4KernelService : uint32_t {
     // (pthread_cond_timedwait stays on cond_timedwait: the FEX gate converts its deadline.)
     mutex_timedlock_abs, rwlock_rd_abs, rwlock_wr_abs, rwlock_rd_us, rwlock_wr_us,
     // Attribute getters: what a new attribute holds (stack, guard size, policy, inheritance, zero).
-    attr_setstack, attr_getstack, attr_getguardsize, attr_getpolicy, attr_getinherit, out_zero
+    attr_setstack, attr_getstack, attr_getguardsize, attr_getpolicy, attr_getinherit, out_zero,
+    // preadv/pwritev(fd, iovec*, count, offset); a zero written when its pointer is given
+    // (an old cancel state); the affinity mask of pthread_*affinity_np(x, size, set*);
+    // signal sets and masks (no signal is ever delivered); sceKernelError(errno),
+    // Gettimezone (UTC, as ConvertLocaltimeToUtc), GetOpenPsId, GetAllowedSdkVersionOnSystem.
+    preadv, pwritev, optional_zero, affinity_np, sigset_empty, sigset_add, sigset_del, sigset_member,
+    sig_mask, sig_action, sig_altstack, kernel_error_code, kernel_timezone, open_psid, allowed_sdk
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

@@ -288,8 +288,8 @@ constexpr Binding bindings[] = {
     {"scePthreadSetaffinity", "bt3CTBKmGyI", PS4KernelService::succeed},
     {"scePthreadAttrGetaffinity", "8+s5BzZjxSg", PS4KernelService::attr_getaffinity},
     {"scePthreadAttrGet", "x1X76arYMxU", PS4KernelService::attr_get_np},
-    {"sigprocmask", "aPcyptbOiZs", PS4KernelService::succeed, "libkernel", true},
-    {"_sigprocmask", "6xVpy0Fdq+I", PS4KernelService::succeed, "libkernel", true},
+    {"sigprocmask", "aPcyptbOiZs", PS4KernelService::sig_mask, "libkernel", true},
+    {"_sigprocmask", "6xVpy0Fdq+I", PS4KernelService::sig_mask, "libkernel", true},
     {"sigfillset", "VkTAsrZDcJ0", PS4KernelService::sigfillset, "libkernel", true},
     {"signal", "VADc3MNQ3cM", PS4KernelService::signal, "libkernel", true},
     {"sceKernelIsNeoMode", "WslcK1FQcGI", PS4KernelService::succeed},
@@ -955,6 +955,71 @@ constexpr Binding bindings[] = {
     {"chmod", "z0dtnPxYgtg", PS4KernelService::succeed, "libkernel", true},
     {"sleep", "0wu33hunNdE", PS4KernelService::kernel_sleep, "libkernel", true},
     {"sysconf", "mkawd0NA9ts", PS4KernelService::sysconf, "libkernel", true},
+    // More of libkernel's POSIX and sce calls (names checked against their NIDs).
+    {"sceKernelWritev", "kAt6VDbHmro", PS4KernelService::writev},
+    {"sceKernelPreadv", "yTj62I7kw4s", PS4KernelService::preadv},
+    {"sceKernelPwritev", "mBd4AfLP+u8", PS4KernelService::pwritev},
+    {"pwritev", "FCcmRZhWtOk", PS4KernelService::pwritev, "libkernel", true},
+    {"sceKernelFdatasync", "30Rh4ixbKy4", PS4KernelService::fsync},
+    {"sceKernelFchmod", "UtszJWHrDcA", PS4KernelService::succeed},
+    {"fchmod", "n01yNbQO5W4", PS4KernelService::succeed, "libkernel", true},
+    {"utimes", "GDuV00CHrUg", PS4KernelService::succeed, "libkernel", true},
+    {"futimes", "+0EDo7YzcoU", PS4KernelService::succeed, "libkernel", true},
+    {"sceKernelFutimes", "NLq2b1jOaN0", PS4KernelService::succeed},
+    {"sigemptyset", "+F7C-hdk7+E", PS4KernelService::sigset_empty, "libkernel", true},
+    {"sigpending", "hpoDTzy9Yy0", PS4KernelService::sigset_empty, "libkernel", true}, // nothing pending
+    {"sigaddset", "JUimFtKe0Kc", PS4KernelService::sigset_add, "libkernel", true},
+    {"sigdelset", "Nd-u09VFSCA", PS4KernelService::sigset_del, "libkernel", true},
+    {"sigismember", "JnNl8Xr-z4Y", PS4KernelService::sigset_member, "libkernel", true},
+    {"pthread_sigmask", "JZKw5+Wrnaw", PS4KernelService::sig_mask},
+    {"sigaction", "KiJEPEWRyUY", PS4KernelService::sig_action, "libkernel", true},
+    {"sigaltstack", "sHziAegVp74", PS4KernelService::sig_altstack, "libkernel", true},
+    {"pthread_kill", "yH-uQW3LbX0", PS4KernelService::succeed}, // signals are never delivered
+    // pthread_create_name_np(thread*, attr, entry, arg, name): scePthreadCreate's arguments.
+    {"pthread_create_name_np", "Jmi+9w9u0E4", PS4KernelService::thread_create},
+    {"pthread_rename_np", "9vyP6Z7bqzc", PS4KernelService::succeed},
+    {"pthread_setprio", "a2P9wYGeZvc", PS4KernelService::succeed},
+    {"pthread_setcancelstate", "lZzFeSxPl08", PS4KernelService::optional_zero},
+    {"pthread_setcanceltype", "2dEhvvjlq30", PS4KernelService::optional_zero},
+    {"pthread_getaffinity_np", "Jb2uGFMr688", PS4KernelService::affinity_np},
+    {"pthread_setaffinity_np", "5KWrg7-ZqvE", PS4KernelService::succeed},
+    {"pthread_attr_getaffinity_np", "-wzZ7dvA7UU", PS4KernelService::affinity_np},
+    {"pthread_attr_setaffinity_np", "o8pd4juNbgc", PS4KernelService::succeed},
+    {"pthread_mutex_setname_np", "nTxZBp8YNGc", PS4KernelService::succeed},
+    {"pthread_cond_setname_np", "EZ8h70dtFLg", PS4KernelService::succeed},
+    {"pthread_rwlock_setname_np", "Uwxgnsi3xeM", PS4KernelService::succeed},
+    {"sem_setname", "-wUggz2S5yk", PS4KernelService::succeed, "libkernel", true},
+    // sem_reltimedwait_np(sem*, u32 usec): scePthreadSemTimedwait's relative wait, errno results.
+    {"sem_reltimedwait_np", "4SbrhCozqQU", PS4KernelService::psem_timedwait, "libkernel", true},
+    // Signalto wakes one given thread: waking every waiter is allowed (spurious wakeups).
+    {"pthread_cond_signalto_np", "CI6Qy73ae10", PS4KernelService::cond_broadcast},
+    {"scePthreadCondSignalto", "o69RpYO-Mu0", PS4KernelService::cond_broadcast},
+    {"pthread_barrierattr_getpshared", "a5JZMyjFV68", PS4KernelService::out_zero},
+    {"pthread_barrierattr_setpshared", "jqrGJJxFhmU", PS4KernelService::succeed},
+    {"scePthreadBarrierattrGetpshared", "SkutDtgqJ9g", PS4KernelService::out_zero},
+    {"scePthreadBarrierattrSetpshared", "NpfpcLf5PYM", PS4KernelService::succeed},
+    {"scePthreadCondattrGetclock", "6qM3kO5S3Oo", PS4KernelService::out_zero},
+    {"scePthreadCondattrGetpshared", "Dn-DRWi9t54", PS4KernelService::out_zero},
+    {"scePthreadCondattrSetclock", "c-bxj027czs", PS4KernelService::succeed},
+    {"scePthreadCondattrSetpshared", "6xMew9+rZwI", PS4KernelService::succeed},
+    {"scePthreadRwlockattrSetpshared", "-ZvQH18j10c", PS4KernelService::succeed},
+    {"scePthreadMutexattrGetpshared", "losEubHc64c", PS4KernelService::out_zero},
+    {"scePthreadAttrGetscope", "+7B2AEKKns8", PS4KernelService::out_zero},
+    {"scePthreadAttrSetscope", "YdZfEZfRnPk", PS4KernelService::succeed},
+    {"sceKernelError", "D4yla3vx4tY", PS4KernelService::kernel_error_code},
+    {"sceKernelGettimezone", "kOcnerypnQA", PS4KernelService::kernel_timezone},
+    {"sceKernelGetOpenPsId", "DLORcroUqbc", PS4KernelService::open_psid},
+    {"sceKernelGetAllowedSdkVersionOnSystem", "YeU23Szo3BM", PS4KernelService::allowed_sdk},
+    {"sceKernelMunlock", "xQIIfJ860sk", PS4KernelService::succeed},
+    {"sceKernelEnableDmemAliasing", "usHTMoFoBTM", PS4KernelService::succeed},
+    {"sceKernelClearVirtualRangeName", "mkgXxsoxWHg", PS4KernelService::succeed},
+    {"sceKernelSettimeofday", "ChCOChPU-YM", PS4KernelService::succeed}, // the host clock is not changed
+    // MapNamedSystemFlexibleMemory takes MapNamedFlexibleMemory's arguments; the
+    // configured flexible size is the one AvailableFlexibleMemorySize reports.
+    {"sceKernelMapNamedSystemFlexibleMemory", "kc+LEEIYakc", PS4KernelService::flexible_map},
+    {"sceKernelConfiguredFlexibleMemorySize", "n1-v6FgU7MQ", PS4KernelService::flexible_available},
+    {"sceKernelGetModuleList2", "ZzzC3ZGVAkc", PS4KernelService::module_list},
+    {"sceKernelGetModuleInfo2", "QgsKEUfkqMA", PS4KernelService::module_info},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -3115,6 +3180,59 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::sigfillset: // sigset_t: 128 bits.
         return write(c.rdi, UINT64_MAX, 8) && write(c.rdi + 8, UINT64_MAX, 8) ? 0 : kernel_error(fault);
     case S::signal: return 0; // SIG_DFL: signals are never delivered.
+    // sigset_t: 128 bits; signal numbers 1 to 128.
+    case S::sigset_empty: return write(c.rdi, 0, 8) && write(c.rdi + 8, 0, 8) ? 0 : kernel_error(fault);
+    case S::sigset_add: case S::sigset_del: case S::sigset_member: {
+        const int32_t signal = signed32(c.rsi);
+        if (signal < 1 || signal > 128) return kernel_error(inval);
+        uint8_t set[16];
+        if (!c.rdi || !memory_.read(c.rdi, set, sizeof(set))) return kernel_error(fault);
+        const unsigned bit = unsigned(signal - 1);
+        if (service == S::sigset_member) return (set[bit / 8] >> (bit % 8)) & 1;
+        if (service == S::sigset_add) set[bit / 8] = uint8_t(set[bit / 8] | (1u << (bit % 8)));
+        else set[bit / 8] = uint8_t(set[bit / 8] & ~(1u << (bit % 8)));
+        return memory_.write(c.rdi, set, sizeof(set)) ? 0 : kernel_error(fault);
+    }
+    // pthread_sigmask/sigprocmask(how, set*, old*): nothing is blocked.
+    case S::sig_mask: {
+        const int32_t how = signed32(c.rdi);
+        if (c.rsi && (how < 1 || how > 3)) return kernel_error(inval); // SIG_BLOCK, UNBLOCK, SETMASK
+        return !c.rdx || (write(c.rdx, 0, 8) && write(c.rdx + 8, 0, 8)) ? 0 : kernel_error(fault);
+    }
+    // sigaction(signal, act*, old*): the old action is the default one (32 zero bytes).
+    case S::sig_action: {
+        const int32_t signal = signed32(c.rdi);
+        if (signal < 1 || signal > 128 || signal == 9 || signal == 17 || signal == 32) return kernel_error(inval); // KILL, STOP, THR
+        if (!c.rdx) return 0;
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rdx + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    }
+    // sigaltstack(stack*, old*): {sp, size, flags}, none set up (SS_DISABLE).
+    case S::sig_altstack:
+        if (!c.rsi) return 0;
+        return write(c.rsi, 0, 8) && write(c.rsi + 8, 0, 8) && write(c.rsi + 16, 4, 8) ? 0 : kernel_error(fault);
+    // pthread_setcancelstate/type(new, old*): the old one is ENABLE / DEFERRED (0).
+    case S::optional_zero: return !c.rsi || write(c.rsi, 0, 4) ? 0 : kernel_error(fault);
+    // pthread_getaffinity_np(thread, size, set*), pthread_attr_getaffinity_np(attr, size, set*):
+    // the 7 cores a game may use.
+    case S::affinity_np: {
+        const uint64_t bytes = std::min<uint64_t>(c.rsi, 128);
+        if (!c.rdx || !bytes) return kernel_error(inval);
+        for (uint64_t at = 0; at < bytes; ++at) if (!write(c.rdx + at, at ? 0 : 0x7f, 1)) return kernel_error(fault);
+        return 0;
+    }
+    // sceKernelError(errno): the Orbis code of a POSIX error.
+    case S::kernel_error_code: {
+        const int32_t error = signed32(c.rdi);
+        return error ? signed32(0x80020000U + uint32_t(error)) : 0;
+    }
+    case S::kernel_timezone: return !c.rdi || write(c.rdi, 0, 8) ? 0 : kernel_error(fault); // {minuteswest, dsttime}
+    case S::open_psid: {
+        static constexpr uint8_t psid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        return c.rdi && memory_.write(c.rdi, psid, sizeof(psid)) ? 0 : kernel_error(inval);
+    }
+    // The highest SDK version the system (9.00) accepts.
+    case S::allowed_sdk: return c.rdi && write(c.rdi, 0x09008fff, 4) ? 0 : kernel_error(inval);
     // sceKernelConvertUtcToLocaltime(time, time_t* local, Timesec* st, u64* dst):
     // the local time zone is UTC.
     case S::utc_to_local:
@@ -3710,16 +3828,23 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
         case PS4KernelService::read: return read(c);
         // readv/writev: each buffer in turn, until one is short; an error
         // after some bytes moved returns those bytes.
-        case PS4KernelService::readv: case PS4KernelService::writev: {
+        // preadv/pwritev: the same at an offset that moves past each buffer.
+        case PS4KernelService::readv: case PS4KernelService::writev:
+        case PS4KernelService::preadv: case PS4KernelService::pwritev: {
             if (c.rdx > 1024) return kernel_error(inval);
+            const bool positioned = service == PS4KernelService::preadv || service == PS4KernelService::pwritev;
+            if (positioned && signed64(c.rcx) < 0) return kernel_error(inval);
             int64_t total = 0;
             for (uint64_t i = 0; i < c.rdx; ++i) {
                 uint8_t vec[16];
                 if (!memory_.read(c.rsi + 16 * i, vec, sizeof(vec))) return total ? total : kernel_error(fault);
                 PS4KernelCall one = c;
                 one.rsi = get_le(vec, 8); one.rdx = get_le(vec + 8, 8);
+                one.rcx = c.rcx + uint64_t(total);
                 if (!one.rdx) continue;
-                const int64_t moved = service == PS4KernelService::readv ? read(one) : file_service(PS4KernelService::write, one);
+                const int64_t moved = service == PS4KernelService::readv ? read(one)
+                    : service == PS4KernelService::writev ? file_service(PS4KernelService::write, one)
+                    : file_service(service == PS4KernelService::preadv ? PS4KernelService::pread : PS4KernelService::pwrite, one);
                 if (moved < 0) return total ? total : moved;
                 total += moved;
                 if (uint64_t(moved) < one.rdx) break;
