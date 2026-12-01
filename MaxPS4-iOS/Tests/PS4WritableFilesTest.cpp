@@ -593,6 +593,65 @@ int main() {
         assert(call(S::attr_getpolicy, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 2);
         assert(call(S::attr_getinherit, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 4);
     }
+    // libSceZlib: a zlib stream (Python's zlib.compress(level 9) of 150 lines,
+    // 2400 bytes) inflated into a game buffer, its id given by WaitForDone.
+    {
+        static const char stream[] =
+            "\x78\xda\x5d\xd5\xbb\x4d\x04\x41\x14\x45\x41\x9f\x28\x36\x84\xb9\xdd\xaf\x7f\x41\xac\x84\x44\x04\x8b\x87\x44\x00\x88\xe8\xc1\x9d"
+            "\x32\x8f\x57\xde\x79\xbe\x7e\xde\x3f\xea\xf1\xfb\xfd\xf5\xf9\xb8\xae\xeb\xed\x79\xeb\xd0\x8d\xee\x74\xd1\x83\x9e\xf4\xa2\x37\x7d"
+            "\xee\x1d\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\xd7\xf0\x35\x7c\x0d\x5f\xc3\xd7\xf0\x35\x7c\x0d\x5f\xc3\xd7\xf0"
+            "\x35\x7c\x1d\x5f\xc7\xd7\xf1\x75\x7c\x1d\x5f\xc7\xd7\xf1\x75\x7c\x1d\x5f\xc7\x57\xf8\x0a\x5f\xe1\x2b\x7c\x85\xaf\xf0\x15\xbe\xc2"
+            "\x57\xf8\x0a\xdf\xc0\x37\xf0\x0d\x7c\x03\xdf\xc0\x37\xf0\x0d\x7c\x03\xdf\xc0\x37\xf0\x4d\x7c\x13\xdf\xc4\x37\xf1\x4d\x7c\x13\xdf"
+            "\xc4\x37\xf1\x4d\x7c\x13\xdf\xc2\xb7\xf0\x2d\x7c\x0b\xdf\xc2\xb7\xf0\x2d\x7c\x0b\xdf\xc2\xb7\xf0\x6d\x7c\x1b\xdf\xc6\xb7\xf1\x6d"
+            "\x7c\x1b\xdf\xc6\xb7\xf1\x6d\x7c\x1b\xdf\xc1\x77\xf0\x1d\x7c\x07\xdf\xc1\x77\xf0\x1d\x7c\x07\xdf\xc1\x77\xee\xbe\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xfc\xff"
+            "\xe3\x0f\xc1\x28\xac\xca";
+        constexpr uint32_t stream_size = sizeof(stream) - 1;
+        static_assert(stream_size == 326, "the stream above");
+        std::string expected;
+        for (int line = 0; line < 150; ++line) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "MaxPS4 zlib %03d\n", line);
+            expected += text;
+        }
+        assert(expected.size() == 2400);
+        constexpr uint64_t source = 0x10400, out = 0x11000, id = 0x10f00, waited = 0x10f08, length = 0x10f10, status = 0x10f14, timeout = 0x10f18;
+        auto inflate = [&](uint64_t from, uint32_t size, uint32_t room) { return kernel.invoke(S::zlib_inflate, {from, size, out, room, id}); };
+        auto word64 = [&](uint64_t address) { uint8_t w[8]{}; assert(memory.read(address, w, 8)); return get_le(w, 8); };
+        assert(memory.write(source, stream, stream_size));
+        assert(inflate(source, stream_size, 0x1000) == signed32(0x81120032U)); // not initialized
+        assert(call(S::zlib_init, 0, 0) == 0 && call(S::zlib_init, 0, 0) == signed32(0x81120033U));
+        // Whole: 2400 bytes in a 4 KiB buffer.
+        assert(inflate(source, stream_size, 0x1000) == 0 && word64(id) == 1);
+        uint8_t ten_ms[4]; put_le(ten_ms, 0, 10, 4);
+        assert(memory.write(timeout, ten_ms, 4));
+        assert(call(S::zlib_wait, waited, timeout) == 0 && word64(waited) == 1);
+        assert(call(S::zlib_result, 1, length, status) == 0 && value32(length) == 2400 && value32(status) == 0);
+        std::string got(2400, '\0');
+        assert(memory.read(out, got.data(), got.size()) && got == expected);
+        assert(call(S::zlib_wait, waited, timeout) == signed32(0x81120027U)); // nothing more: timed out
+        // Too small: 2 KiB filled, then no space.
+        assert(inflate(source, stream_size, 0x800) == 0 && word64(id) == 2);
+        assert(call(S::zlib_wait, waited, 0) == 0 && word64(waited) == 2);
+        assert(call(S::zlib_result, 2, length, status) == 0 && value32(length) == 0x800 && value32(status) == 0x8112001CU);
+        // A game may pass more than its stream: the unmapped rest is not read.
+        assert(inflate(source, 0x40000, 0x1000) == 0 && call(S::zlib_wait, waited, 0) == 0);
+        assert(call(S::zlib_result, word64(waited), length, status) == 0 && value32(length) == 2400 && value32(status) == 0);
+        // A damaged stream fails (the Adler-32 checksum at least); a bad size is refused.
+        char damaged[sizeof(stream)];
+        std::memcpy(damaged, stream, sizeof(stream));
+        damaged[100] = char(damaged[100] ^ 0x10);
+        assert(memory.write(source, damaged, stream_size));
+        assert(inflate(source, stream_size, 0x1000) == 0 && call(S::zlib_wait, waited, 0) == 0);
+        assert(call(S::zlib_result, word64(waited), length, status) == 0 && value32(status) == 0x811200FFU);
+        assert(inflate(source, stream_size, 0x1001) == signed32(0x81120016U) && inflate(source, stream_size, 0x10800) == signed32(0x81120016U));
+        assert(call(S::zlib_result, 99, length, status) == signed32(0x81120002U)); // not found
+        assert(call(S::zlib_finalize) == 0 && call(S::zlib_finalize) == signed32(0x81120032U));
+        assert(resolve_libkernel("TLar1HULv1Q", "libSceZlib", "libSceZlib", 1) == S::zlib_inflate);
+        assert(general_only(S::zlib_wait));
+    }
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);

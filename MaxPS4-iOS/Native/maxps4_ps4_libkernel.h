@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <condition_variable>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -178,7 +179,9 @@ enum class PS4KernelService : uint32_t {
     // signal sets and masks (no signal is ever delivered); sceKernelError(errno),
     // Gettimezone (UTC, as ConvertLocaltimeToUtc), GetOpenPsId, GetAllowedSdkVersionOnSystem.
     preadv, pwritev, optional_zero, affinity_np, sigset_empty, sigset_add, sigset_del, sigset_member,
-    sig_mask, sig_action, sig_altstack, kernel_error_code, kernel_timezone, open_psid, allowed_sdk
+    sig_mask, sig_action, sig_altstack, kernel_error_code, kernel_timezone, open_psid, allowed_sdk,
+    // libSceZlib: Initialize, Finalize, Inflate (done in the calling thread), WaitForDone, GetResult.
+    zlib_init, zlib_finalize, zlib_inflate, zlib_wait, zlib_result
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -203,7 +206,8 @@ constexpr bool general_only(PS4KernelService service) {
            service == PS4KernelService::thread_exit || service == PS4KernelService::thread_detach ||
            service == PS4KernelService::cond_wait || service == PS4KernelService::cond_timedwait ||
            service == PS4KernelService::equeue_wait || service == PS4KernelService::video_attribute ||
-           service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait;
+           service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait ||
+           service == PS4KernelService::zlib_wait;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends
@@ -326,6 +330,15 @@ private:
     std::map<uint64_t, std::shared_ptr<Barrier>> barriers_;
     uint64_t next_barrier_ = 1;
     std::atomic<uint64_t> barrier_epoch_{0}; // reset() moves it on: waits of the run before end
+    // libSceZlib: each inflate is done before Inflate returns; finished request ids
+    // wait in order for WaitForDone, their outcome for GetResult (the last 4096 kept).
+    struct ZlibResult { uint32_t length; int32_t status; };
+    std::mutex zlib_lock_;
+    std::condition_variable zlib_finished_cv_;
+    bool zlib_ready_ = false;
+    uint64_t zlib_next_ = 1, zlib_epoch_ = 0; // Initialize, Finalize and reset() move the epoch on
+    std::deque<uint64_t> zlib_finished_;
+    std::map<uint64_t, ZlibResult> zlib_results_;
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.

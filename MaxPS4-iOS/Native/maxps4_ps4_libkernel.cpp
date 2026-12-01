@@ -5,6 +5,7 @@
 #include "maxps4_ps4_libkernel.h"
 #include "maxps4_fex_runtime.h"
 #include "maxps4_ps4_kernel_path.h"
+#include "maxps4_zlib_inflate.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -1020,6 +1021,12 @@ constexpr Binding bindings[] = {
     {"sceKernelConfiguredFlexibleMemorySize", "n1-v6FgU7MQ", PS4KernelService::flexible_available},
     {"sceKernelGetModuleList2", "ZzzC3ZGVAkc", PS4KernelService::module_list},
     {"sceKernelGetModuleInfo2", "QgsKEUfkqMA", PS4KernelService::module_info},
+    // libSceZlib (sceSysmoduleLoadModule(ZLIB)): zlib streams inflated into game buffers.
+    {"sceZlibInitialize", "m1YErdIXCp4", PS4KernelService::zlib_init, "libSceZlib"},
+    {"sceZlibFinalize", "6na+Sa-B83w", PS4KernelService::zlib_finalize, "libSceZlib"},
+    {"sceZlibInflate", "TLar1HULv1Q", PS4KernelService::zlib_inflate, "libSceZlib"},
+    {"sceZlibWaitForDone", "uB8VlDD4e0s", PS4KernelService::zlib_wait, "libSceZlib"},
+    {"sceZlibGetResult", "2eDcGHC0YaM", PS4KernelService::zlib_result, "libSceZlib"},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -1292,6 +1299,15 @@ void PS4Libkernel::reset() {
     // Threads still waiting at a barrier go on (the game is stopping).
     barrier_epoch_.fetch_add(1);
     { std::lock_guard<std::mutex> guard(barriers_lock_); barriers_.clear(); }
+    {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        zlib_ready_ = false;
+        zlib_finished_.clear();
+        zlib_results_.clear();
+        zlib_next_ = 1;
+        ++zlib_epoch_;
+    }
+    zlib_finished_cv_.notify_all();
     std::lock_guard<std::mutex> guard(lock_);
     close_files();
     for (auto& mount : mounts_) {
@@ -3183,11 +3199,11 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // sigset_t: 128 bits; signal numbers 1 to 128.
     case S::sigset_empty: return write(c.rdi, 0, 8) && write(c.rdi + 8, 0, 8) ? 0 : kernel_error(fault);
     case S::sigset_add: case S::sigset_del: case S::sigset_member: {
-        const int32_t signal = signed32(c.rsi);
-        if (signal < 1 || signal > 128) return kernel_error(inval);
+        const int32_t number = signed32(c.rsi);
+        if (number < 1 || number > 128) return kernel_error(inval);
         uint8_t set[16];
         if (!c.rdi || !memory_.read(c.rdi, set, sizeof(set))) return kernel_error(fault);
-        const unsigned bit = unsigned(signal - 1);
+        const unsigned bit = unsigned(number - 1);
         if (service == S::sigset_member) return (set[bit / 8] >> (bit % 8)) & 1;
         if (service == S::sigset_add) set[bit / 8] = uint8_t(set[bit / 8] | (1u << (bit % 8)));
         else set[bit / 8] = uint8_t(set[bit / 8] & ~(1u << (bit % 8)));
@@ -3201,8 +3217,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     // sigaction(signal, act*, old*): the old action is the default one (32 zero bytes).
     case S::sig_action: {
-        const int32_t signal = signed32(c.rdi);
-        if (signal < 1 || signal > 128 || signal == 9 || signal == 17 || signal == 32) return kernel_error(inval); // KILL, STOP, THR
+        const int32_t number = signed32(c.rdi);
+        if (number < 1 || number > 128 || number == 9 || number == 17 || number == 32) return kernel_error(inval); // KILL, STOP, THR
         if (!c.rdx) return 0;
         for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rdx + at, 0, 8)) return kernel_error(fault);
         return 0;
@@ -3223,8 +3239,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     // sceKernelError(errno): the Orbis code of a POSIX error.
     case S::kernel_error_code: {
-        const int32_t error = signed32(c.rdi);
-        return error ? signed32(0x80020000U + uint32_t(error)) : 0;
+        const int32_t posix_error = signed32(c.rdi);
+        return posix_error ? signed32(0x80020000U + uint32_t(posix_error)) : 0;
     }
     case S::kernel_timezone: return !c.rdi || write(c.rdi, 0, 8) ? 0 : kernel_error(fault); // {minuteswest, dsttime}
     case S::open_psid: {
@@ -3233,6 +3249,88 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     // The highest SDK version the system (9.00) accepts.
     case S::allowed_sdk: return c.rdi && write(c.rdi, 0x09008fff, 4) ? 0 : kernel_error(inval);
+    // libSceZlib. Initialize(buffer, size) (the work buffer is not needed), Finalize().
+    case S::zlib_init: case S::zlib_finalize: {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (service == S::zlib_init && zlib_ready_) return signed32(0x81120033U);      // already initialized
+        if (service == S::zlib_finalize && !zlib_ready_) return signed32(0x81120032U); // not initialized
+        zlib_ready_ = service == S::zlib_init;
+        zlib_finished_.clear();
+        zlib_results_.clear();
+        zlib_next_ = 1;
+        ++zlib_epoch_;
+        zlib_finished_cv_.notify_all();
+        return 0;
+    }
+    // Inflate(src, u32 srcLength, dst, u32 dstLength, u64* requestId): a zlib stream
+    // into at most 64 KiB (a multiple of 2 KiB), finished before it returns.
+    case S::zlib_inflate: {
+        const uint32_t source_length = uint32_t(c.rsi), room = uint32_t(c.rcx);
+        {
+            std::lock_guard<std::mutex> guard(zlib_lock_);
+            if (!zlib_ready_) return signed32(0x81120032U);
+        }
+        if (!c.rdi || !source_length || !c.rdx || !room || !c.r8 || room > 0x10000 || room % 0x800)
+            return signed32(0x81120016U); // invalid
+        // The stream as far as it is mapped: a game may pass the rest of its buffer.
+        std::vector<uint8_t> source(std::min<uint32_t>(source_length, 0x40000));
+        size_t have = 0;
+        while (have < source.size()) {
+            const size_t piece = std::min<size_t>(source.size() - have, 0x1000 - ((c.rdi + have) & 0xfff));
+            if (!memory_.read(c.rdi + have, source.data() + have, piece)) break;
+            have += piece;
+        }
+        std::vector<uint8_t> out(room);
+        size_t written = 0;
+        const InflateStatus inflated = zlib_uncompress(source.data(), have, out.data(), out.size(), written);
+        if (written && !memory_.write(c.rdx, out.data(), written)) return signed32(0x8112000EU); // fault
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        const uint64_t id = zlib_next_++;
+        if (!write(c.r8, id, 8)) return signed32(0x8112000EU);
+        const int32_t status = inflated == InflateStatus::ok ? 0
+                             : inflated == InflateStatus::no_space ? signed32(0x8112001CU)  // no space
+                                                                   : signed32(0x811200FFU); // fatal
+        zlib_results_[id] = {uint32_t(written), status};
+        while (zlib_results_.size() > 4096) zlib_results_.erase(zlib_results_.begin());
+        zlib_finished_.push_back(id);
+        zlib_finished_cv_.notify_all();
+        return 0;
+    }
+    // WaitForDone(u64* requestId, const u32* timeoutMs): the next finished request,
+    // no timeout without one.
+    case S::zlib_wait: {
+        if (!c.rdi) return signed32(0x81120016U);
+        uint32_t timeout_ms = 0;
+        if (c.rsi) {
+            uint8_t wire[4];
+            if (!memory_.read(c.rsi, wire, sizeof(wire))) return signed32(0x8112000EU);
+            timeout_ms = uint32_t(get_le(wire, 4));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        const uint64_t epoch = zlib_epoch_;
+        while (zlib_finished_.empty()) {
+            if (c.rsi && std::chrono::steady_clock::now() >= deadline) return signed32(0x81120027U); // timed out
+            const auto slice = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            zlib_finished_cv_.wait_until(guard, c.rsi ? std::min(deadline, slice) : slice);
+            if (zlib_epoch_ != epoch || !zlib_ready_) return signed32(0x81120032U); // finalized meanwhile
+        }
+        const uint64_t id = zlib_finished_.front();
+        zlib_finished_.pop_front();
+        guard.unlock();
+        return write(c.rdi, id, 8) ? 0 : signed32(0x8112000EU);
+    }
+    // GetResult(u64 requestId, u32* dstLength, s32* status).
+    case S::zlib_result: {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        if (!c.rsi || !c.rdx) return signed32(0x81120016U);
+        const auto found = zlib_results_.find(c.rdi);
+        if (found == zlib_results_.end()) return signed32(0x81120002U); // not found
+        return write(c.rsi, found->second.length, 4) && write(c.rdx, uint32_t(found->second.status), 4) ? 0 : signed32(0x8112000EU);
+    }
     // sceKernelConvertUtcToLocaltime(time, time_t* local, Timesec* st, u64* dst):
     // the local time zone is UTC.
     case S::utc_to_local:
