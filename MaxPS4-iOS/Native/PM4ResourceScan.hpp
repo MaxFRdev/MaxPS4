@@ -228,6 +228,12 @@ public:
             std::copy(load.words.begin(), load.words.begin() + load.count, table.begin() + site->offset + 2);
             any = true;
         }
+        // A straight-line shader's loads already supplied the whole table.
+        // Reconstructing the scalar registers only helps on paths not scanned.
+        if (scalarLoads_.size() >= sites.size() && std::all_of(sites.begin(), sites.end(), [&](const GCNScalarSite& site) {
+            return table[site.offset] || table[site.offset + 1];
+        })) return any;
+
         std::array<std::uint32_t, 128> s{};
         std::copy(psUser_.begin(), psUser_.begin() + std::min<std::size_t>(psUserCount_, 16), s.begin());
         for (const auto& site : sites) {
@@ -253,11 +259,17 @@ public:
                     const std::uint32_t stride = (s[base + 1] >> 16) & 0x3fff;
                     limit = stride ? std::uint64_t(s[base + 2]) * stride : s[base + 2];
                 } else address = ((std::uint64_t(s[base]) | std::uint64_t(s[base + 1]) << 32) & 0xffffffffffffull) + offset;
+                auto* values = table.data() + site.offset + 2;
+                const auto bytes = 4ull * site.count;
                 bool readable = address != 0;
-                for (unsigned n = 0; readable && n < site.count; ++n) {
-                    std::uint32_t value = 0;
-                    readable = offset + 4 * n + 4 > limit || memory_.read(address + 4 * n, &value, 4);
-                    table[site.offset + 2 + n] = value;
+                // The guest reader may refuse a multiword span even when
+                // its individual words are mapped. Retain the word fallback.
+                if (readable && (site.count == 1 || offset + bytes > limit || !memory_.read(address, values, bytes))) {
+                    for (unsigned n = 0; readable && n < site.count; ++n) {
+                        std::uint32_t value = 0;
+                        readable = offset + 4 * n + 4 > limit || memory_.read(address + 4 * n, &value, 4);
+                        values[n] = value;
+                    }
                 }
                 if (!readable) { std::fill_n(table.begin() + site.offset, 2 + site.count, 0u); continue; }
                 table[site.offset] = std::uint32_t(address);

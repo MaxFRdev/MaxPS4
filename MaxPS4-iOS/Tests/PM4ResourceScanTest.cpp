@@ -128,8 +128,37 @@ int main(int argc, char** argv) {
     const std::vector<GCNScalarSite> skipped = {{skipping + 4, 1, 0}};
     assert(reused.scalarTable(skipped, 3, table));
     assert(table[0] == 0x13800 && table[1] == 0 && table[2] == 0xabcd1234);
+    {
+        unsigned reads = 0;
+        bool splitRead = false;
+        const GCNMemory counted{
+            [&](std::uint64_t address, void* destination, std::size_t size) {
+                ++reads;
+                if (splitRead && address == 0x13800 && size > 4) return false;
+                return arena.memory.read(address, destination, size);
+            },
+            arena.memory.write
+        };
+        PM4ResourceScanner countedScanner(counted);
+        countedScanner.scan(d);
+        reads = 0;
+        const std::vector<GCNScalarSite> reached = {{quadPS + 8, 1, 0}};
+        assert(countedScanner.scalarTable(reached, 3, table) && reads == 0);
+        assert(table[0] == std::uint32_t(load.address) && table[2] == load.words[0]);
+
+        arena.code(skipping, {0xbf820001, 0xc0880d00, 0xbf810000}); // skip s_load_dwordx4
+        arena.code(0x13800, {1, 2, 3, 4});
+        countedScanner.scan(branching);
+        const std::vector<GCNScalarSite> skippedWide = {{skipping + 4, 4, 0}};
+        const std::vector<std::uint32_t> expected = {0x13800, 0, 1, 2, 3, 4};
+        reads = 0;
+        assert(countedScanner.scalarTable(skippedWide, 6, table) && table == expected && reads == 2);
+        splitRead = true;
+        reads = 0;
+        assert(countedScanner.scalarTable(skippedWide, 6, table) && table == expected && reads == 6);
+    }
     arena.code(skipping, {0, 0, 0});
-    arena.put(0x13800, 0);
+    arena.code(0x13800, {0, 0, 0, 0});
     if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
         constexpr unsigned rounds = 6, count = 2000;
         volatile std::uint64_t checksum = 0;
