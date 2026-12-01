@@ -203,6 +203,29 @@ int main() {
     write(left, 10000, 4);
     assert(threads.flag_wait(flag, 0xf0, 2, result, left, false) == timedout && read(left, 4) == 0);
     assert(threads.flag_delete(flag) == ok && threads.flag_delete(flag) == srch);
+    // Timers: a periodic one wakes a wait with no other event, its expirations
+    // in data (filter -7); a high-resolution one fires once (filter -15).
+    {
+        assert(threads.equeue_create(slot, name) == ok);
+        const uint64_t timed = read(slot);
+        assert(threads.timer_event_add(timed + 1, 1, 1000000, 0, false) == badf);
+        assert(threads.timer_event_add(timed, 7, 20000000, 0x99, false) == ok); // 20 ms
+        write(timeout, 1000000, 4); // At most one second.
+        const auto started = std::chrono::steady_clock::now();
+        assert(threads.equeue_wait(timed, events, 4, count, timeout) == ok && read(count, 4) == 1);
+        const auto waited = std::chrono::steady_clock::now() - started;
+        assert(waited >= 15ms && waited < 500ms);
+        assert(read(events) == 7 && int16_t(read(events + 8, 2)) == -7 && read(events + 16) >= 1 && read(events + 24) == 0x99);
+        std::this_thread::sleep_for(70ms); // Three more expirations, counted together.
+        assert(threads.equeue_wait(timed, events, 4, count, timeout) == ok && read(events + 16) >= 3);
+        assert(threads.timer_event_delete(timed, 7, false) == ok && threads.timer_event_delete(timed, 7, false) == noent);
+        write(timeout, 50000, 4);
+        assert(threads.equeue_wait(timed, events, 4, count, timeout) == timedout);
+        assert(threads.timer_event_add(timed, 8, 5000000, 0, true) == ok); // 5 ms, once
+        assert(threads.equeue_wait(timed, events, 4, count, timeout) == ok && int16_t(read(events + 8, 2)) == -15);
+        assert(threads.equeue_wait(timed, events, 4, count, timeout) == timedout);
+        assert(threads.equeue_delete(timed) == ok);
+    }
     std::puts("PASS Orbis event queues: user/edge events, wire ABI, polling, timeout, wakeup, interruption, deletion and bounds");
     std::puts("PASS kernel semaphores and event flags: counts, poll, wakeup, timeout, cancel, delete, modes, single waiter");
 }

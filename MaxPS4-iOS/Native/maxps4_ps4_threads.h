@@ -92,6 +92,11 @@ public:
     ps4::Error user_event_add(uint64_t handle, int32_t id, bool edge);
     ps4::Error user_event_delete(uint64_t handle, int32_t id);
     ps4::Error user_event_trigger(uint64_t handle, int32_t id, uint64_t data);
+    // sceKernelAddTimerEvent (filter -7, every period, data: expirations since
+    // the last wait returned it) and sceKernelAddHRTimerEvent (filter -15,
+    // once). An equeue_wait sleeps until the earliest one is due.
+    ps4::Error timer_event_add(uint64_t handle, int32_t id, uint64_t period_ns, uint64_t user_data, bool once);
+    ps4::Error timer_event_delete(uint64_t handle, int32_t id, bool once);
     // GNM completion events (0..6 compute release-memory, 0x40 graphics EOP).
     // A backend captures a ticket when it schedules work, then signals that
     // ticket only after completion. Delete/re-register/reset invalidate it.
@@ -168,8 +173,13 @@ private:
         uint64_t user_data = 0, data = 0, ticket = 0;
         int16_t filter = -11;
         uint64_t source = 0;
+        // Timers (timer_event_add): the period and the next time due.
+        uint64_t period_ns = 0;
+        std::chrono::steady_clock::time_point due{};
     };
     struct Equeue { uint64_t token = 0; std::array<Event, event_limit> events{}; };
+    // Triggers the timers of `queue` that are due; the earliest still to come.
+    std::chrono::steady_clock::time_point fire_timers(Equeue& queue);
     std::array<Equeue, equeue_limit> equeues_{};
     Equeue* find_equeue(uint64_t handle);
     struct Sema { uint64_t token = 0, generation = 0; int32_t count = 0, max = 0; uint32_t waiters = 0; };

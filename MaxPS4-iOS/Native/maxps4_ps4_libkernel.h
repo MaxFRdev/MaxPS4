@@ -156,7 +156,9 @@ enum class PS4KernelService : uint32_t {
     // sceKernelAio*: requests of several ids, and the states of several.
     aio_read_multiple, aio_write_multiple, aio_states,
     // sceKernelMapDirectMemory2: direct_map with a memory type, the alignment on the stack.
-    direct_map2
+    direct_map2,
+    // Event queue timers (PS4Threads::timer_event_add): periodic, and high-resolution one-shot.
+    timer_event_add, timer_event_delete, hrtimer_event_add, hrtimer_event_delete
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

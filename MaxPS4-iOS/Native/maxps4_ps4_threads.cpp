@@ -576,6 +576,51 @@ Error PS4Threads::user_event_add(uint64_t handle, int32_t id, bool edge) {
     *entry = {true, edge, pending, ident, 0};
     return ok;
 }
+Error PS4Threads::timer_event_add(uint64_t handle, int32_t id, uint64_t period_ns, uint64_t user_data, bool once) {
+    const int16_t filter = once ? -15 : -7;
+    {
+        std::lock_guard<std::mutex> lock(guard_);
+        auto* queue = find_equeue(handle);
+        if (!queue) return badf;
+        const uint64_t ident = uint64_t(int64_t(id));
+        Event* entry = nullptr;
+        for (auto& event : queue->events) if (event.used && event.filter == filter && event.id == ident) { entry = &event; break; }
+        if (!entry) for (auto& event : queue->events) if (!event.used) { entry = &event; break; }
+        if (!entry) return nomem;
+        // A timer of 0 is due at once; one re-added starts over.
+        *entry = {true, true, false, ident, user_data, 0, 0, filter, 0};
+        entry->period_ns = std::max<uint64_t>(period_ns, 1);
+        entry->due = std::chrono::steady_clock::now() + std::chrono::nanoseconds(entry->period_ns);
+    }
+    changed_.notify_all(); // A waiter sleeping until a later deadline looks again.
+    return ok;
+}
+Error PS4Threads::timer_event_delete(uint64_t handle, int32_t id, bool once) {
+    std::lock_guard<std::mutex> lock(guard_);
+    auto* queue = find_equeue(handle);
+    if (!queue) return badf;
+    for (auto& event : queue->events)
+        if (event.used && event.filter == (once ? -15 : -7) && event.id == uint64_t(int64_t(id))) { event = {}; return ok; }
+    return noent;
+}
+std::chrono::steady_clock::time_point PS4Threads::fire_timers(Equeue& queue) {
+    const auto now = std::chrono::steady_clock::now();
+    auto next = std::chrono::steady_clock::time_point::max();
+    for (auto& event : queue.events) {
+        if (!event.used || !event.period_ns) continue;
+        if (event.due <= now) {
+            const uint64_t late = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - event.due).count());
+            const uint64_t expired = 1 + late / event.period_ns;
+            // Expirations add up until a wait returns them (data), as a kqueue timer's.
+            event.data = event.triggered ? event.data + expired : expired;
+            event.triggered = true;
+            if (event.filter == -15) { event.period_ns = 0; continue; } // Once.
+            event.due += std::chrono::nanoseconds(expired * event.period_ns);
+        }
+        next = std::min(next, event.due);
+    }
+    return next;
+}
 Error PS4Threads::user_event_delete(uint64_t handle, int32_t id) {
     std::lock_guard<std::mutex> lock(guard_);
     auto* queue = find_equeue(handle);
@@ -714,9 +759,15 @@ Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
             std::any_of(queue->events.begin(), queue->events.end(),
                 [](const Event& e) { return e.used && e.triggered; });
     };
-    if (!ready()) {
-        if (!timeout) changed_.wait(lock, ready);
-        else changed_.wait_for(lock, std::chrono::microseconds(micros), ready);
+    // Timers are triggered when due: the wait sleeps until the earliest, or
+    // the caller's timeout, whichever comes first.
+    const auto deadline = timeout ? std::chrono::steady_clock::now() + std::chrono::microseconds(micros)
+                                  : std::chrono::steady_clock::time_point::max();
+    for (auto due = fire_timers(*queue); !ready() && std::chrono::steady_clock::now() < deadline; due = fire_timers(*queue)) {
+        const auto wake = std::min(deadline, due);
+        if (wake == std::chrono::steady_clock::time_point::max()) changed_.wait(lock);
+        else changed_.wait_until(lock, wake);
+        if (queue->token != handle) break;
     }
     if (!write_output(output, 0, 4)) return fault;
     if (interrupted_) return intr;

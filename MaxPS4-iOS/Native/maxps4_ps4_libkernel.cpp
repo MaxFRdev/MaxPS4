@@ -299,6 +299,10 @@ constexpr Binding bindings[] = {
     {"sceKernelDeleteEqueue", "jpFjmgAC5AE", PS4KernelService::equeue_delete},
     {"sceKernelWaitEqueue", "fzyMKs9kim0", PS4KernelService::equeue_wait},
     {"sceKernelAddUserEvent", "4R6-OvI2cEA", PS4KernelService::user_event_add},
+    {"sceKernelAddTimerEvent", "57ZK+ODEXWY", PS4KernelService::timer_event_add},
+    {"sceKernelDeleteTimerEvent", "YWQFUyXIVdU", PS4KernelService::timer_event_delete},
+    {"sceKernelAddHRTimerEvent", "R74tt43xP6k", PS4KernelService::hrtimer_event_add},
+    {"sceKernelDeleteHRTimerEvent", "J+LF6LwObXU", PS4KernelService::hrtimer_event_delete},
     {"sceKernelAddUserEventEdge", "WDszmSbWuDk", PS4KernelService::user_event_add_edge},
     {"sceKernelDeleteUserEvent", "LJDwdSNTnDg", PS4KernelService::user_event_delete},
     {"sceKernelTriggerUserEvent", "F6e0kwo4cnk", PS4KernelService::user_event_trigger},
@@ -2727,6 +2731,17 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::user_event_add: case S::user_event_add_edge:
         return kernel_error(threads_.user_event_add(c.rdi, signed32(c.rsi), service == S::user_event_add_edge));
     case S::user_event_delete: return kernel_error(threads_.user_event_delete(c.rdi, signed32(c.rsi)));
+    // AddTimerEvent(queue, id, usec, udata); AddHRTimerEvent(queue, id, const timespec*, udata).
+    case S::timer_event_add: return kernel_error(threads_.timer_event_add(c.rdi, signed32(c.rsi), uint64_t(uint32_t(c.rdx)) * 1000, c.rcx, false));
+    case S::hrtimer_event_add: {
+        uint8_t spec[16];
+        if (!c.rdx || !memory_.read(c.rdx, spec, sizeof(spec))) return kernel_error(fault);
+        const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+        if (seconds < 0 || nanos < 0 || nanos >= 1000000000 || seconds > 86400 * 365) return kernel_error(inval);
+        return kernel_error(threads_.timer_event_add(c.rdi, signed32(c.rsi), uint64_t(seconds) * 1000000000 + uint64_t(nanos), c.rcx, true));
+    }
+    case S::timer_event_delete: case S::hrtimer_event_delete:
+        return kernel_error(threads_.timer_event_delete(c.rdi, signed32(c.rsi), service == S::hrtimer_event_delete));
     case S::user_event_trigger: return kernel_error(threads_.user_event_trigger(c.rdi, signed32(c.rsi), c.rdx));
     case S::event_id: case S::event_filter: case S::event_data: case S::event_fflags:
     case S::event_error: case S::event_user_data: {
