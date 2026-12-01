@@ -728,7 +728,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     // copied in and out: a tiled image never reaches guest memory.
     struct Output { std::uint64_t base; unsigned pitch, height; MTLPixelFormat format; unsigned cbFormat; };
     std::vector<Output> outputs;
-    std::vector<PM4Range> wanted = scanned;
+    std::vector<PM4Range> augmented;
     for (const auto& t : scanner_.images()) {
         const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
         const unsigned dfmt = (t[1] >> 20) & 63, nfmt = (t[1] >> 26) & 15, tiling = (t[3] >> 20) & 31;
@@ -741,7 +741,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
                 lastDispatchNote_ = "compute refusé : image tuilée écrite avec un pas différent de sa cible";
                 return fail("compute writes a tiled image whose pitch differs from its target");
             }
-            wanted.push_back({base, std::uint64_t(pitch) * held->second.texture.height * bytesPerPixel(held->second.texture.pixelFormat)});
+            augmented.push_back({base, std::uint64_t(pitch) * held->second.texture.height * bytesPerPixel(held->second.texture.pixelFormat)});
             continue;
         }
         // T# NUM_FORMAT to CB NUMBER_TYPE: SRGB is 9 in a T#, 6 in a CB.
@@ -757,30 +757,34 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         const std::uint64_t length = std::uint64_t(pitch) * height * bpp;
         if (tiling == 8 && !stored(base, length)) continue;
         outputs.push_back({base, pitch, height, format, dfmt});
-        if (tiling != 8) wanted.push_back({base, length});
+        if (tiling != 8) augmented.push_back({base, length});
     }
     // Overlapping ranges joined: locate() needs each image inside one.
-    if (wanted.size() != scanned.size()) {
-        std::sort(wanted.begin(), wanted.end(), [](const PM4Range& a, const PM4Range& b) { return a.base < b.base; });
+    if (!augmented.empty()) {
+        augmented.insert(augmented.end(), scanned.begin(), scanned.end());
+        std::sort(augmented.begin(), augmented.end(), [](const PM4Range& a, const PM4Range& b) { return a.base < b.base; });
         std::vector<PM4Range> joined;
-        for (const auto& r : wanted) {
+        for (const auto& r : augmented) {
             if (!joined.empty() && r.base <= joined.back().base + joined.back().size)
                 joined.back().size = std::max(joined.back().base + joined.back().size, r.base + r.size) - joined.back().base;
             else joined.push_back(r);
         }
-        wanted.swap(joined);
+        augmented.swap(joined);
     }
+    const auto& wanted = augmented.empty() ? scanned : augmented;
     if (wanted.empty() && !scanner_.stored().empty()) return fail("compute program addresses no memory");
     if (wanted.empty()) { ++dispatchesWithoutEffect; lastDispatchNote_ = "aucune mémoire adressée"; return true; }
     // As for draws: over 16 ranges, joined across their smallest gaps, unless
     // that copies 8 MiB more than the kernel's own ranges.
-    const std::vector<PM4Range> ranges = wanted.size() > 16 ? coalesceRanges(wanted, 16) : wanted;
+    std::vector<PM4Range> coalesced;
     if (wanted.size() > 16) {
+        coalesced = coalesceRanges(wanted, 16);
         std::uint64_t own = 0, joined = 0;
         for (const auto& r : wanted) own += r.size;
-        for (const auto& r : ranges) joined += r.size;
+        for (const auto& r : coalesced) joined += r.size;
         if (joined > own + (8ull << 20)) return fail("compute reads more than 16 memory ranges");
     }
+    const auto& ranges = coalesced.empty() ? wanted : coalesced;
     // Only stores to targets and new images are kept (guest memory never
     // receives the rest): a kernel storing nothing else changes nothing.
     bool visible = !outputs.empty();
@@ -1584,17 +1588,19 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // The draw state holds 16 ranges: more are joined across their
         // smallest gaps (CoD's scene draws read more, and the refusal stopped
         // the whole renderer). The 256 MiB check below still bounds the copy.
-        const std::vector<PM4Range> ranges = scanned.size() > 16 ? coalesceRanges(scanned, 16) : scanned;
+        std::vector<PM4Range> coalesced;
         if (scanned.size() > 16) {
+            coalesced = coalesceRanges(scanned, 16);
             // Joined across wide gaps, a draw would copy megabytes it never
             // reads, every frame (the iPhone ends the app for less): over
             // 8 MiB more than its own ranges, the draw is left out instead.
             std::uint64_t own = 0, joined = 0;
             for (const auto& r : scanned) own += r.size;
-            for (const auto& r : ranges) joined += r.size;
+            for (const auto& r : coalesced) joined += r.size;
             if (joined > own + (8ull << 20)) { ++rangeRefusedDraws; return true; }
             ++coalescedDraws;
         }
+        const auto& ranges = coalesced.empty() ? scanned : coalesced;
         // A large range (a texture atlas, a vertex pool) gets a buffer of its
         // own, copied once per submission and shared by every draw reading it;
         // the rest is copied into this draw's buffer.
