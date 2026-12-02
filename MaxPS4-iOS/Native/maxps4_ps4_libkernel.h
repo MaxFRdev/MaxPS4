@@ -224,7 +224,9 @@ enum class PS4KernelService : uint32_t {
     fiber_rename, fiber_size_check_start, fiber_size_check_stop, fiber_get_self, fiber_frame_pointer,
     fiber_run, fiber_attach_run, fiber_switch, fiber_attach_switch, fiber_return,
     // scePadGetInfo(info*); sceNgs2SystemGetUserData(system, uintptr_t*).
-    pad_info, ngs2_user_data
+    pad_info, ngs2_user_data,
+    // sceVideoOutGetBufferLabelAddress(handle, uintptr_t*).
+    video_label_address
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -371,6 +373,7 @@ private:
     PS4GnmQueue graphics_;
     uint64_t errno_table_ = 0, errno_table_size_ = 0, process_param_ = 0;
     uint64_t heap_trace_ = 0; // sceLibcHeapGetTraceInfo's zeroed tables, mapped on first use.
+    uint64_t video_labels_ = 0; // sceVideoOutGetBufferLabelAddress's 16 labels, mapped on first use.
     std::vector<char> console_;
     // sceGnmMapComputeQueue rings (vqid = index + 1): base, size and read
     // pointer the game gave, and how far DingDong has consumed it (dwords).

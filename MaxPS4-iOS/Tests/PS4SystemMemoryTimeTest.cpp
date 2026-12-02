@@ -157,6 +157,20 @@ int main() {
     assert(invoke(S::title_workaround, {info, 0x3a, prot_out}) == kernel_error(inval) && invoke(S::title_workaround, {0, 1, prot_out}) == kernel_error(fault));
     std::memset(app, 0xcc, sizeof app); assert(memory.write(info, app, sizeof app));
     assert(invoke(S::pool_block_stats, {info, 12}) == 0 && memory.read(info, app, 16) && app[11] == 0 && app[12] == 0xcc);
+    // sceVideoOutGetBufferLabelAddress: 16 labels, all 0 (every buffer free), in a page of their own.
+    {
+        const int64_t port = invoke(S::video_open, {0xff, 0, 0, 0});
+        assert(port > 0);
+        assert(invoke(S::video_label_address, {uint64_t(port), 0}) == int32_t(0x80290002U));
+        assert(invoke(S::video_label_address, {uint64_t(port) + 7, prot_out}) == int32_t(0x8029000BU));
+        assert(invoke(S::video_label_address, {uint64_t(port), prot_out}) == 16 && memory.read(prot_out, word, 8));
+        const uint64_t labels = get_le(word, 8);
+        uint8_t zeros[128];
+        std::memset(zeros, 0xcc, sizeof zeros);
+        assert(labels && memory.read(labels, zeros, sizeof zeros) && std::all_of(zeros, zeros + 128, [](uint8_t b) { return b == 0; }));
+        assert(invoke(S::video_label_address, {uint64_t(port), info}) == 16 && memory.read(info, word, 8) && get_le(word, 8) == labels);
+        assert(invoke(S::video_close, {uint64_t(port)}) == 0);
+    }
     const int64_t anonymous = kernel.invoke(S::posix_mmap, {0, 0x4000, 3, 0x1002, uint64_t(-1LL), 0}, 1, true);
     assert(anonymous > 0 && memory.permitted(uint64_t(anonymous), 0x4000, 6));
     assert(kernel.invoke(S::posix_mmap, {0, 0x4000, 3, 0x2, 3, 0}, 1, true) == -1); // File mapping.

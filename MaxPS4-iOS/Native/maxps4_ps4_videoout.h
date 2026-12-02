@@ -38,6 +38,7 @@ public:
         clear(); return 0;
     }
     void reset() { std::lock_guard<std::mutex> lock(guard_); clear(); }
+    bool is_port(uint64_t port) { std::lock_guard<std::mutex> lock(guard_); return valid(port); }
     int64_t set_attribute(uint64_t output, uint32_t format, uint32_t tiling, uint32_t aspect,
                           uint32_t width, uint32_t height, uint32_t pitch) {
         uint8_t wire[attribute_size]{};

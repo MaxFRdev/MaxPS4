@@ -1298,6 +1298,7 @@ constexpr Binding bindings[] = {
     {"sceNgs2SystemEnumRackHandles", "U-+7HsswcIs", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceVideoOutGetBufferLabelAddress", "OcQybQejHEY", PS4KernelService::video_label_address, "libSceVideoOut"},
     // Progress bars of dialogs that finish at once (msg_open, save_dialog_open).
     {"sceMsgDialogProgressBarInc", "Gc5k1qcK4fs", PS4KernelService::succeed, "libSceMsgDialog"},
     {"sceMsgDialogProgressBarSetMsg", "6H-71OdrpXM", PS4KernelService::succeed, "libSceMsgDialog"},
@@ -1595,7 +1596,7 @@ void PS4Libkernel::reset() {
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
     threads_.reset();
-    errno_table_ = errno_table_size_ = process_param_ = heap_trace_ = 0;
+    errno_table_ = errno_table_size_ = process_param_ = heap_trace_ = video_labels_ = 0;
     console_.clear();
     compute_.fill({});
     save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
@@ -4192,6 +4193,21 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // sceLibcHeapGetTraceInfo(info{u64 size; u32 flag, get_segment_info;
     // u64* mspace_atomic_id_mask; u64* mstate_table}), as shadPS4: no segment
     // info, a zero mask and a zeroed 64-entry table that libc's heap updates.
+    // sceVideoOutGetBufferLabelAddress(handle, uintptr_t* labels): the 16
+    // buffer labels a game may poll before drawing into a buffer again. Flips
+    // here present a copy at once: every label stays 0, every buffer free.
+    // Returns the label count, 16.
+    case S::video_label_address: {
+        if (!c.rsi) return signed32(0x80290002U);
+        if (!videoout_.is_port(c.rdi)) return signed32(0x8029000BU);
+        std::lock_guard<std::mutex> guard(lock_);
+        if (!video_labels_ && (!dynamic_ ||
+                dynamic_->place(0, PS4VirtualMemory::page_size, 0, 3, false, video_labels_))) {
+            video_labels_ = 0;
+            return kernel_error(nomem);
+        }
+        return write(c.rsi, video_labels_, 8) ? 16 : signed32(0x80290002U);
+    }
     case S::heap_trace_info: {
         uint8_t size[8];
         if (!c.rdi || !memory_.read(c.rdi, size, 8)) return kernel_error(fault);
