@@ -755,6 +755,9 @@ int main() {
         assert(call(S::user_color, 4, 0x10f00) == 0 && value32(0x10f00) == 3 && call(S::user_color, 1, 0) == signed32(0x80960005U));
         assert(resolve_libkernel("eNb53LQJmIM", "libSceUserService", "libSceUserService", 1) == S::user_initial);
     }
+    // HTTP stays unavailable whichever way a connection or request is made.
+    for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
+        assert(resolve_libkernel(nid, "libSceHttp", "libSceHttp", 1) == S::net_unavailable);
     // No mouse or keyboard: a disconnected mouse, no key down.
     {
         assert(kernel.invoke(S::mouse_open, {1, 1, 0, 0}) == signed32(0x80DF0001U) && kernel.invoke(S::mouse_open, {1, 0, 2, 0}) == signed32(0x80DF0001U));

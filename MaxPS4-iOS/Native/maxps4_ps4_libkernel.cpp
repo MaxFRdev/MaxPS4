@@ -1142,6 +1142,15 @@ constexpr Binding bindings[] = {
     {"sceHttpAddRequestHeader", "EY28T2bkN7k", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpSendRequest", "1e2BNwI-XzE", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpReadData", "P5pdoykPYTk", PS4KernelService::net_unavailable, "libSceHttp"},
+    // The other ways to make a connection or request, and to wait on one: unavailable too
+    // (unbound, they returned 0, a valid-looking id with nothing behind it).
+    {"sceHttpCreateConnection", "Kiwv9r4IZCc", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequest", "tsGVru3hCe8", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequest2", "rGNm+FjIXKk", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequestWithURL2", "Cnp77podkCU", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateEpoll", "6381dWF+xsQ", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpWaitRequest", "qISjDHrxONc", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpGetAllResponseHeaders", "aCYPMSUIaP8", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpGetStatusCode", "0a2TBNfE3BU", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpGetResponseContentLength", "yuO2H2Uvnos", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpSetRequestContentLength", "PTiFIUxCpJc", PS4KernelService::net_unavailable, "libSceHttp"},
