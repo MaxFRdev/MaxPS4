@@ -236,6 +236,11 @@ constexpr Binding bindings[] = {
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
     {"pthread_cond_wait", "Op8TBGY5KHg", PS4KernelService::cond_wait},
     {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait},
+    // reltimedwait_np takes microseconds: its own service, so that the FEX gate does
+    // not read them as pthread_cond_timedwait's absolute timespec.
+    {"pthread_cond_reltimedwait_np", "K953PF5u6Pc", PS4KernelService::cond_reltimedwait},
+    {"pthread_mutex_isowned_np", "gKqzW-zWhvY", PS4KernelService::mutex_isowned},
+    {"scePthreadMutexIsowned", "W6OrTBO95UY", PS4KernelService::mutex_isowned},
     {"pthread_cond_signal", "2MOy+rUfuhQ", PS4KernelService::cond_signal},
     {"pthread_cond_broadcast", "mkx2fVhNMsg", PS4KernelService::cond_broadcast},
     {"pthread_condattr_init", "mKoTx03HRWA", PS4KernelService::succeed},
@@ -646,6 +651,8 @@ constexpr Binding bindings[] = {
     {"sceRtcFormatRFC2822LocalTime", "AxHBk3eat04", PS4KernelService::rtc_format_2822_local, "libSceRtc"},
     {"sceRtcGetDosTime", "E7AR4o7Ny7E", PS4KernelService::rtc_get_dos, "libSceRtc"},
     {"sceRtcSetDosTime", "aYPCd1cChyg", PS4KernelService::rtc_set_dos, "libSceRtc"},
+    {"sceRtcParseRFC3339", "99bMGglFW3I", PS4KernelService::rtc_parse_3339, "libSceRtc"},
+    {"sceRtcParseDateTime", "NxEI1KByvCI", PS4KernelService::rtc_parse_any, "libSceRtc"},
     {"sceRtcGetCurrentRawNetworkTick", "HWxHOdbM-Pg", PS4KernelService::rtc_current_tick, "libSceRtc"},
     {"sceRtcGetCurrentAdNetworkTick", "LN3Zcb72Q0c", PS4KernelService::rtc_current_tick, "libSceRtc"},
     {"sceRtcGetCurrentDebugNetworkTick", "Ot1DE3gif84", PS4KernelService::rtc_current_tick, "libSceRtc"},
@@ -2196,6 +2203,80 @@ int64_t PS4Libkernel::rtc(PS4KernelService service, const PS4KernelCall& c) {
         }
         return memory_.write(c.rdi, text, std::strlen(text) + 1) ? 0 : bad_pointer;
     }
+    // ParseRFC3339(tick*, text): "2024-01-31T07:00:00.12Z" or "...+hh:mm" (any fraction
+    // digits, up to microseconds); ParseDateTime also reads RFC 2822 "Wed, 31 Jan 2024
+    // 07:00:00 +0000" (day of one or two digits, GMT/UT/Z for +0000). The tick is UTC.
+    case S::rtc_parse_3339: case S::rtc_parse_any: {
+        constexpr int64_t bad_parse = int32_t(0x80B50007U);
+        char text[64]{};
+        if (!c.rdi || !c.rsi || !memory_.read_cstring(c.rsi, text, sizeof(text))) return bad_pointer;
+        const size_t length = std::strlen(text);
+        size_t at = 0;
+        // Exactly `digits` digits, or nothing read.
+        auto number = [&](size_t digits, unsigned& value) {
+            if (length - at < digits) return false;
+            unsigned read = 0;
+            for (size_t i = 0; i < digits; ++i) {
+                const char ch = text[at + i];
+                if (ch < '0' || ch > '9') return false;
+                read = read * 10 + unsigned(ch - '0');
+            }
+            at += digits;
+            value = read;
+            return true;
+        };
+        auto expect = [&](char ch) { if (at < length && text[at] == ch) { ++at; return true; } return false; };
+        unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, micro = 0;
+        int64_t zone = 0; // minutes east of UTC
+        const bool rfc3339 = length > 4 && text[4] == '-';
+        if (rfc3339) {
+            if (!number(4, year) || !expect('-') || !number(2, month) || !expect('-') || !number(2, day)) return bad_parse;
+            if (!(expect('T') || expect('t') || expect(' '))) return bad_parse;
+            if (!number(2, hour) || !expect(':') || !number(2, minute) || !expect(':') || !number(2, second)) return bad_parse;
+            if (expect('.')) {
+                unsigned scale = 100000, digits = 0;
+                while (at < length && text[at] >= '0' && text[at] <= '9') {
+                    micro += unsigned(text[at++] - '0') * scale;
+                    scale /= 10;
+                    ++digits;
+                }
+                if (!digits) return bad_parse;
+            }
+            if (!(expect('Z') || expect('z'))) {
+                const bool east = expect('+');
+                if (!east && !expect('-')) return bad_parse;
+                unsigned zh = 0, zm = 0;
+                if (!number(2, zh) || !expect(':') || !number(2, zm) || zh > 23 || zm > 59) return bad_parse;
+                zone = (east ? 1 : -1) * int64_t(zh * 60 + zm);
+            }
+        } else {
+            if (service == S::rtc_parse_3339) return bad_parse;
+            static constexpr const char* months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            if (length > 4 && text[3] == ',') at = 4; // the day of the week is optional
+            while (expect(' ')) {}
+            if (!number(2, day) && !number(1, day)) return bad_parse;
+            if (!expect(' ') || length - at < 4) return bad_parse;
+            for (unsigned m = 0; m < 12; ++m) if (!strncasecmp(text + at, months[m], 3)) month = m + 1;
+            at += 3;
+            if (!month || !expect(' ') || !number(4, year) || !expect(' ')) return bad_parse;
+            if (!number(2, hour) || !expect(':') || !number(2, minute) || !expect(':') || !number(2, second) || !expect(' ')) return bad_parse;
+            if (!strcmp(text + at, "GMT") || !strcmp(text + at, "UT") || !strcmp(text + at, "Z")) {
+                at = length;
+            } else {
+                const bool east = expect('+');
+                if (!east && !expect('-')) return bad_parse;
+                unsigned zh = 0, zm = 0;
+                if (!number(2, zh) || !number(2, zm) || zh > 23 || zm > 59) return bad_parse;
+                zone = (east ? 1 : -1) * int64_t(zh * 60 + zm);
+            }
+        }
+        if (at != length || !year || year > 9999 || !month || month > 12 || !day || day > days_in_month(year, month) ||
+            hour > 23 || minute > 59 || second > 59)
+            return bad_parse;
+        const int64_t tick = int64_t(unix_epoch_tick) + days_from_civil(year, month, day) * 86400000000LL +
+                             (int64_t(hour * 60 + minute) * 60 + second) * 1000000 + micro - zone * 60000000;
+        return tick >= 0 && put_tick(c.rdi, uint64_t(tick)) ? 0 : bad_parse;
+    }
     // GetDosTime(const dateTime*, u32* dos): seconds / 2, minutes, hours, day, month, year - 1980.
     case S::rtc_get_dos: {
         uint8_t wire[16];
@@ -3024,6 +3105,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // modifiers, u16 codes[32]}*): no key down.
     case S::keyboard_open: return 1;
     case S::answer_true: return 1;
+    case S::mutex_isowned: return threads_.mutex_owned(c.rdi, thread) ? 1 : 0;
     // GetUserColor(user, color*): players 1 to 4 blue, red, green, pink.
     case S::user_color:
         if (!c.rsi) return int32_t(0x80960005U); // invalid argument
@@ -3144,7 +3226,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::rtc_compare: case S::rtc_check_valid: case S::rtc_day_of_week: case S::rtc_days_in_month:
     case S::rtc_leap_year: case S::rtc_local_to_utc: case S::rtc_set_time_t: case S::rtc_get_filetime:
     case S::rtc_set_filetime: case S::rtc_format_3339: case S::rtc_format_3339_local: case S::rtc_format_2822:
-    case S::rtc_format_2822_local: case S::rtc_get_dos: case S::rtc_set_dos:
+    case S::rtc_format_2822_local: case S::rtc_get_dos: case S::rtc_set_dos: case S::rtc_parse_3339: case S::rtc_parse_any:
         return rtc(service, c);
     // GetGameInfo(context, handle, details*, data*), GetGroupInfo and
     // GetTrophyInfo(context, handle, id, details*, data*): each structure
@@ -4178,6 +4260,7 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
     case PS4KernelService::cond_wait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, false, 0));
     // scePthreadCondTimedwait(cond, mutex, usec): a relative timeout.
     case PS4KernelService::cond_timedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
+    case PS4KernelService::cond_reltimedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
     case PS4KernelService::cond_signal:
     case PS4KernelService::cond_broadcast:
         return threads_.known(thread) ?

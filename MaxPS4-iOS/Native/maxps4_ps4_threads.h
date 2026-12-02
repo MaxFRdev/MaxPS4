@@ -53,6 +53,8 @@ public:
     ps4::Error mutexattr_accept(uint64_t slot);
     ps4::Error init(uint64_t slot, uint64_t attributes, uint64_t name);
     ps4::Error trylock(uint64_t slot, uint64_t thread);
+    // pthread_mutex_isowned_np: whether `thread` holds the mutex at `slot` (false for none).
+    bool mutex_owned(uint64_t slot, uint64_t thread);
     // Blocks until the mutex is free. When the caller owns it: a recursive
     // mutex counts once more, an error-checking or adaptive one gives EDEADLK
     // and a normal one blocks (until interrupt()), as POSIX says.

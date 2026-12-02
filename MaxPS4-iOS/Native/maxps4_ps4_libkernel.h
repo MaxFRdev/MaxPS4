@@ -198,7 +198,12 @@ enum class PS4KernelService : uint32_t {
     // no key down), Close.
     mouse_open, mouse_read, mouse_close, keyboard_open, keyboard_read,
     // 1 (true): sceSaveDataDialogIsReadyToDisplay. sceUserServiceGetUserColor(user, color*).
-    answer_true, user_color
+    answer_true, user_color,
+    // pthread_mutex_isowned_np(mutex): 1 when the caller holds it. pthread_cond_reltimedwait_np(cond,
+    // mutex, u64 usec): cond_timedwait's relative wait, apart from the FEX gate's deadline conversion.
+    mutex_isowned, cond_reltimedwait,
+    // sceRtcParseRFC3339 / ParseDateTime(tick*, const char*): RFC 3339, or RFC 2822 too.
+    rtc_parse_3339, rtc_parse_any
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -224,7 +229,7 @@ constexpr bool general_only(PS4KernelService service) {
            service == PS4KernelService::cond_wait || service == PS4KernelService::cond_timedwait ||
            service == PS4KernelService::equeue_wait || service == PS4KernelService::video_attribute ||
            service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait ||
-           service == PS4KernelService::zlib_wait;
+           service == PS4KernelService::zlib_wait || service == PS4KernelService::cond_reltimedwait;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends

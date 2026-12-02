@@ -242,6 +242,12 @@ Error PS4Threads::init(uint64_t slot, uint64_t attributes, uint64_t name) {
     }
     return again;
 }
+bool PS4Threads::mutex_owned(uint64_t slot, uint64_t thread) {
+    std::lock_guard<std::mutex> lock(guard_);
+    if (!slot || !thread) return false;
+    const Mutex* mutex = lookup(slot);
+    return mutex && mutex->owner == thread;
+}
 Error PS4Threads::trylock(uint64_t slot, uint64_t thread) {
     std::lock_guard<std::mutex> lock(guard_);
     if (!known_locked(thread)) return inval;

@@ -591,6 +591,26 @@ int main() {
         assert(memory.read(0x11b80, back_dos, 16) && get_le(back_dos, 2) == 2024 && get_le(back_dos + 4, 2) == 31 && get_le(back_dos + 10, 2) == 58);
         put_le(dos_date, 2, 13, 2);
         assert(memory.write(0x11b40, dos_date, 16) && call(S::rtc_get_dos, 0x11b40, 0x11b60) == signed32(0x80b50009U));
+        // Parsing RFC 3339 and RFC 2822 back to UTC ticks; malformed text is a parse error.
+        auto parse = [&](S service, const char* string) {
+            assert(memory.write(0x11b00, string, std::strlen(string) + 1));
+            return call(service, 0x11a50, 0x11b00);
+        };
+        assert(parse(S::rtc_parse_3339, "2024-01-31T07:00:00.12Z") == 0 && tick_at(0x11a50) == jan31 + 120000);
+        assert(parse(S::rtc_parse_3339, "2024-01-31T01:30:00.123456-05:30") == 0 && tick_at(0x11a50) == jan31 + 123456);
+        assert(parse(S::rtc_parse_3339, "2024-01-31t07:00:00z") == 0 && tick_at(0x11a50) == jan31);
+        assert(parse(S::rtc_parse_any, "Wed, 31 Jan 2024 09:00:00 +0200") == 0 && tick_at(0x11a50) == jan31);
+        assert(parse(S::rtc_parse_any, "Wed, 1 Feb 2024 07:00:00 GMT") == 0 && tick_at(0x11a50) == jan31 + 86400000000ULL);
+        assert(parse(S::rtc_parse_any, "2024-01-31T07:00:00Z") == 0 && tick_at(0x11a50) == jan31);
+        for (const char* bad : {"", "garbage", "2024-13-01T00:00:00Z", "2023-02-29T00:00:00Z", "2024-01-31T07:00:00", "2024-01-31T07:00:00.Z",
+                                "2024-01-31T07:00:00Z junk", "Wed, 31 Foo 2024 07:00:00 +0000", "Wed, 31 Jan 2024 07:00:00 +2400"})
+            assert(parse(S::rtc_parse_any, bad) == signed32(0x80b50007U));
+        assert(parse(S::rtc_parse_3339, "Wed, 31 Jan 2024 07:00:00 +0000") == signed32(0x80b50007U)); // RFC 3339 only
+        assert(call(S::rtc_parse_3339, 0, 0x11b00) == signed32(0x80b50001U));
+        // What the format calls write parses back.
+        set_tick(0x11a40, jan31 + 340000);
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, uint64_t(-90)) == 0 && call(S::rtc_parse_3339, 0x11a50, 0x11b00) == 0 && tick_at(0x11a50) == jan31 + 340000);
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 600) == 0 && call(S::rtc_parse_any, 0x11a50, 0x11b00) == 0 && tick_at(0x11a50) == jan31);
     }
     // Timed locks take a deadline (CLOCK_REALTIME timespec) or a relative time in microseconds.
     {
@@ -754,6 +774,15 @@ int main() {
         assert(call(S::user_color, 1, 0x10f00) == 0 && value32(0x10f00) == 0 && call(S::user_color, 2, 0x10f00) == 0 && value32(0x10f00) == 1);
         assert(call(S::user_color, 4, 0x10f00) == 0 && value32(0x10f00) == 3 && call(S::user_color, 1, 0) == signed32(0x80960005U));
         assert(resolve_libkernel("eNb53LQJmIM", "libSceUserService", "libSceUserService", 1) == S::user_initial);
+    }
+    // pthread_mutex_isowned_np: 1 for the holder only; reltimedwait_np on its own service.
+    {
+        assert(call(S::mutex_init, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 0);
+        assert(call(S::mutex_lock, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 1);
+        assert(call(S::mutex_unlock, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 0 && call(S::mutex_destroy, 0x10f20) == 0);
+        assert(call(S::mutex_isowned, 0x10f60) == 0); // no mutex there
+        assert(resolve_libkernel("K953PF5u6Pc", "libScePosix", "libScePosix", 1) == S::cond_reltimedwait && general_only(S::cond_reltimedwait));
+        assert(resolve_libkernel("W6OrTBO95UY", "libkernel", "libkernel", 1) == S::mutex_isowned);
     }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
