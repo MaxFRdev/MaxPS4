@@ -30,6 +30,15 @@ int main() {
     assert(audio.open(1,0,0,256,48000,1) == PS4AudioOut::error(0x0f));
     assert(audio.output(1,0) == PS4AudioOut::error(0x03));
     assert(audio.initialize() == 0 && audio.initialize() == PS4AudioOut::error(0x0e));
+    {
+        // Last output: none before the first buffer, then a start no older than its output.
+        const auto port = audio.open(1,0,0,256,48000,1);
+        int64_t age = -1; bool played = true;
+        assert(port > 0 && audio.last_output(int32_t(port), age, played) == 0 && !played && age == 0);
+        assert(audio.output(int32_t(port), 0) == 0 && audio.last_output(int32_t(port), age, played) == 0 && played);
+        assert(age >= 0 && age < 1000000 && audio.last_output(99, age, played) == PS4AudioOut::error(0x03));
+        assert(audio.close(int32_t(port)) == 0);
+    }
     assert(audio.open(1,5,0,256,48000,1) == PS4AudioOut::error(0x0a));
     assert(audio.open(1,0,1,256,48000,1) == PS4AudioOut::error(0x03));
     assert(audio.open(1,0,0,0,48000,1) == PS4AudioOut::error(0x06));

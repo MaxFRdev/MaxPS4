@@ -727,6 +727,8 @@ constexpr Binding bindings[] = {
     {"sceAudioOutOutput", "QOQtbeDqsT4", PS4KernelService::audio_output, "libSceAudioOut"},
     {"sceAudioOutOutputs", "w3PdaSTSwGE", PS4KernelService::audio_outputs, "libSceAudioOut"},
     {"sceAudioOutGetPortState", "GrQ9s4IrNaQ", PS4KernelService::audio_port_state, "libSceAudioOut"},
+    {"sceAudioOutGetLastOutputTime", "Ptlts326pds", PS4KernelService::audio_last_time, "libSceAudioOut"},
+    {"sceAudioOutGetSystemState", "R5hemoKKID8", PS4KernelService::audio_system_state, "libSceAudioOut"},
     {"sceAudioOutSetVolume", "b+uAV89IlxE", PS4KernelService::succeed, "libSceAudioOut"},
     {"msync", "tZY4+SZNFhA", PS4KernelService::succeed, "libkernel", true},
     {"sceKernelMlock", "3k6kx-zOOSQ", PS4KernelService::succeed},
@@ -2959,6 +2961,22 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return audio_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9));
     case S::audio_close: return audio_.close(signed32(c.rdi));
     case S::audio_output: return audio_.output(signed32(c.rdi), c.rsi);
+    // GetLastOutputTime(handle, u64*): the process time (microseconds, as
+    // sceKernelGetProcessTime) at which the last buffer began to play; 0 before any.
+    case S::audio_last_time: {
+        int64_t age = 0;
+        bool played = false;
+        if (const int64_t e = audio_.last_output(signed32(c.rdi), age, played)) return e;
+        if (!c.rsi) return signed32(0x80260004U); // invalid pointer
+        const uint64_t now = monotonic_us(), process = now >= started_us_ ? now - started_us_ : 0;
+        const uint64_t at = !played ? 0 : age >= 0 ? (uint64_t(age) < process ? process - uint64_t(age) : 0) : process + uint64_t(-age);
+        return write(c.rsi, at, 8) ? 0 : signed32(0x80260004U);
+    }
+    // GetSystemState({float loudness, u8[4], u64[3]}*): all zero, as shadPS4.
+    case S::audio_system_state:
+        if (!c.rdi) return signed32(0x80260004U);
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rdi + at, 0, 8)) return signed32(0x80260004U);
+        return 0;
     case S::user_terminate: return user_service_.terminate();
     case S::user_initial: return user_service_.initial_user(c.rdi);
     // Local multiplayer: users 2..4 exist once their controller was reported.

@@ -105,11 +105,23 @@ public:
             if (samples) push(*port, stereo);
             // The previous buffer ends at `due`; this one plays after it.
             previous = port->due;
+            port->started = std::max(previous, now);
+            port->played = true;
             port->due = std::max(port->due, now) + period;
         }
         // Interrupted when the run stops: the thread goes back to guest code.
         if (previous > now)
             (void)threads_.sleep(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(previous - now).count()));
+        return 0;
+    }
+    // sceAudioOutGetLastOutputTime: how long ago the last buffer began to play
+    // (negative: it begins later); played is false before the first output.
+    int64_t last_output(int32_t handle, int64_t& age_us, bool& played) {
+        std::lock_guard<std::mutex> lock(lock_);
+        Port* port = find(handle);
+        if (!port) return error(0x03);
+        played = port->played;
+        age_us = played ? int64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - port->started).count()) : 0;
         return 0;
     }
     // Host: mixes up to `frames` interleaved stereo frames into `out` (zeros
@@ -151,6 +163,8 @@ private:
         std::vector<float> ring; // ring_frames stereo frames once open.
         size_t head = 0, count = 0;
         std::chrono::steady_clock::time_point due{};
+        std::chrono::steady_clock::time_point started{}; // the last buffer's start
+        bool played = false;
     };
     Port* find(int32_t handle) {
         return handle >= 1 && uint32_t(handle) <= port_limit && ports_[handle - 1].open ? &ports_[handle - 1] : nullptr;

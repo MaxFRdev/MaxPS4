@@ -191,7 +191,9 @@ enum class PS4KernelService : uint32_t {
     audioin_open, audioin_input, audioin_close, audioin_silent,
     // sceRtcFormatRFC3339/RFC2822(char*, const tick* (null: now), int zoneMinutes) and their
     // LocalTime forms (char*, const tick*); Get/SetDosTime.
-    rtc_format_3339, rtc_format_3339_local, rtc_format_2822, rtc_format_2822_local, rtc_get_dos, rtc_set_dos
+    rtc_format_3339, rtc_format_3339_local, rtc_format_2822, rtc_format_2822_local, rtc_get_dos, rtc_set_dos,
+    // sceAudioOutGetLastOutputTime(handle, u64* processTime), GetSystemState(state*).
+    audio_last_time, audio_system_state
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

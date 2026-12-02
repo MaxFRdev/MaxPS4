@@ -727,6 +727,25 @@ int main() {
         assert(call(S::png_delete, 0x10e00) == 0 && call(S::png_decode, 0, param, info) == signed32(0x80690004U));
         assert(resolve_libkernel("WC216DD3El4", "libScePngDec", "libScePngDec", 1) == S::png_decode);
     }
+    // sceAudioOutGetLastOutputTime: 0 before any output, then the process time of
+    // the last buffer's start (here the output just made).
+    {
+        assert(call(S::audio_init) == 0);
+        const auto port = kernel.invoke(S::audio_open, {1, 0, 0, 256, 48000, 1});
+        assert(port > 0);
+        uint8_t when[8]; put_le(when, 0, ~0ull, 8);
+        assert(memory.write(0x10f00, when, 8) && call(S::audio_last_time, uint64_t(port), 0x10f00) == 0);
+        assert(memory.read(0x10f00, when, 8) && get_le(when, 8) == 0);
+        const auto before = call(S::process_time);
+        assert(call(S::audio_output, uint64_t(port), 0) == 0);
+        assert(call(S::audio_last_time, uint64_t(port), 0x10f00) == 0 && memory.read(0x10f00, when, 8));
+        assert(int64_t(get_le(when, 8)) >= before && int64_t(get_le(when, 8)) <= call(S::process_time));
+        assert(call(S::audio_last_time, 99, 0x10f00) == signed32(0x80260003U) && call(S::audio_last_time, uint64_t(port), 0) == signed32(0x80260004U));
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::audio_system_state, 0x10f00) == 0);
+        assert(memory.read(0x10f00, when, 8) && get_le(when, 8) == 0);
+        assert(call(S::audio_close, uint64_t(port)) == 0);
+        assert(resolve_libkernel("Ptlts326pds", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_last_time);
+    }
     // libSceAudioIn without a microphone: silence, one block per block duration.
     {
         auto open = [&](uint32_t samples, uint32_t rate, uint32_t format) { return kernel.invoke(S::audioin_open, {1, 0, 0, samples, rate, format}); };
