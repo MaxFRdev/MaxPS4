@@ -442,6 +442,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         if (@available(macOS 13.0, iOS 16.0, *)) size.optimizationLevel = MTLLibraryOptimizationLevelSize;
         { std::lock_guard<std::mutex> lock(async->mutex);
           ++async->sizing;
+          async->lastSizeAsked = std::chrono::steady_clock::now();
           async->later.push_back([async, build, fastest, ps = d.ps, key, vertexOnly = !fragment] {
               // No pixel program (depth only): nothing for default optimisation
               // to speed up once the size build worked; it runs only if that failed.
@@ -624,12 +625,34 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
         sizeBuild = compileOptions();
         if (@available(macOS 13.0, iOS 16.0, *)) sizeBuild.optimizationLevel = MTLLibraryOptimizationLevelSize;
     }
-    id<MTLLibrary> library = this->library(source, sizeBuild);
-    if (!library) return nil;
-    NSError* failure = nil;
-    id<MTLComputePipelineState> state = [device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"]
-                                                                               error:&failure];
-    if (!state) { fail(std::string("compute pipeline: ") + failure.localizedDescription.UTF8String); return nil; }
+    // In game, asked at user-interactive QoS from a queue of its own: Metal's
+    // compiler service works at the asking thread's priority, and this compile,
+    // which the submission waits for, queued behind the pipelines' (CoD's
+    // mission: 38.9 s of submissions in compute, 4.9 s the time before).
+    id<MTLDevice> device = device_;
+    NSString* text = [NSString stringWithUTF8String:source.c_str()];
+    MTLCompileOptions* settings = sizeBuild ? sizeBuild : compileOptions();
+    __block id<MTLLibrary> library = nil;
+    __block id<MTLComputePipelineState> state = nil;
+    __block NSError* failure = nil;
+    dispatch_block_t build = ^{
+        NSError* error = nil;
+        library = [device newLibraryWithSource:text options:settings error:&error];
+        if (!library) { failure = error; return; }
+        state = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"] error:&error];
+        if (!state) failure = error;
+    };
+    compiling = 1;
+    if (asyncPipelines) {
+        static dispatch_queue_t urgent = dispatch_queue_create("maxps4.metal.kernel",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        dispatch_semaphore_t built = dispatch_semaphore_create(0);
+        dispatch_async(urgent, ^{ build(); dispatch_semaphore_signal(built); });
+        dispatch_semaphore_wait(built, DISPATCH_TIME_FOREVER);
+    } else build();
+    compiling = 0;
+    if (!library) { fail(std::string("MSL: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
+    if (!state) { fail(std::string("compute pipeline: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
     ++kernelsBuilt;
     if (cs.lds) { ldsKernels_[key] = ldsBytes; ++ldsKernelsBuilt; }
     if (kernelsBuilt <= 4) listProgram("CS", c.program, c.user, c.userCount, true);
@@ -1143,6 +1166,8 @@ void PM4MetalRenderer::listProgram(const char* stage, std::uint64_t address, con
 }
 
 void PM4MetalRenderer::endBatch() {
+    // Default builds start once the compiler has been quiet a while (AsyncPipelines::next).
+    if (asyncPipelines) async_->next();
     if (visibility_ && visibilityCount_) { lastVisibility = visibility_; lastVisibilityCount = visibilityCount_; }
     visibility_ = nil; visibilityCount_ = 0;
     endPass(encoder_, commands_);

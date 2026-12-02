@@ -362,10 +362,19 @@ private:
         std::uint64_t buildingPS = 0; // The default build running, for the report.
         std::chrono::steady_clock::time_point buildingSince;
         std::string defaultsDone;
+        // Default builds wait for a quiet compiler too: started the moment no size
+        // build was left, one ran 42 s in CoD's mission (default optimisation
+        // of a 383-instruction pixel program) while 163 pipelines queued behind
+        // it and the scene stayed missing. They begin once no size build was
+        // asked for quietBeforeDefaults; the renderer calls next() after each
+        // batch to notice that.
+        static constexpr std::chrono::seconds quietBeforeDefaults{20};
+        std::chrono::steady_clock::time_point lastSizeAsked{};
         void next() {
             std::function<void()> start;
             { std::lock_guard<std::mutex> lock(mutex);
-              if (sizing || running || later.empty()) return;
+              if (sizing || running || later.empty() ||
+                  std::chrono::steady_clock::now() - lastSizeAsked < quietBeforeDefaults) return;
               start = std::move(later.front()); later.pop_front(); running = true; }
             start();
         }
@@ -409,6 +418,12 @@ private:
         static constexpr unsigned compileLimit = 6;
         unsigned compilesRunning = 0, pipelinesRunning = 0;
         std::deque<Queued> compileQueue;
+        // Library compiles and pipeline creations share the compiler service:
+        // ten in flight in all, as before, but a freed place goes to a pipeline
+        // waiting for creation first (its libraries are done: its draws appear
+        // once it is made), then to a library. CoD's mission had 163 pipelines
+        // waiting behind four creations while six library compiles went on.
+        static constexpr unsigned jobLimit = 10;
         // Every compile and pipeline creation is asked from this queue, at
         // user-initiated QoS: Metal's compiler service works at the asking
         // thread's priority, and the asks came from the game's submission
@@ -422,15 +437,34 @@ private:
             dispatch_async(launchQueue, ^{ job(); });
         }
         void startCompile(std::function<void()> job, Wanted wanted = nullptr) {
+            { std::lock_guard<std::mutex> lock(mutex); compileQueue.push_back({std::move(wanted), std::move(job)}); }
+            pump();
+        }
+        // Starts what the limits allow, pipelines first (see jobLimit).
+        void pump() {
+            std::vector<std::function<void()>> jobs;
             { std::lock_guard<std::mutex> lock(mutex);
-              if (compilesRunning >= compileLimit) { compileQueue.push_back({std::move(wanted), std::move(job)}); return; }
-              ++compilesRunning; }
-            launch(std::move(job));
+              while (compilesRunning + pipelinesRunning < jobLimit) {
+                  if (!pipelineQueue.empty() && pipelinesRunning < pipelineLimit) {
+                      // Recently wanted first, the oldest every pipelineFifoInterval starts.
+                      if (++pipelinePriorityStarts == pipelineFifoInterval) {
+                          jobs.push_back(std::move(pipelineQueue.front().job));
+                          pipelineQueue.pop_front();
+                          pipelinePriorityStarts = 0;
+                      } else jobs.push_back(takeNewest(pipelineQueue));
+                      ++pipelinesRunning;
+                  } else if (!compileQueue.empty() && compilesRunning < compileLimit) {
+                      jobs.push_back(takeNewest(compileQueue));
+                      ++compilesRunning;
+                  } else break;
+              } }
+            for (auto& job : jobs) launch(std::move(job));
         }
         // Pipeline creations have a queue of their own: unbounded, 49 ran at once
         // and the slowest took 70 s (59 built in a session, 756 waiting);
         // sharing the library limit starved them (38 built).
-        static constexpr unsigned pipelineLimit = 4; // four since launchQueue (see compileLimit)
+        // Six since they come first (jobLimit): four left a slow one (32 s) holding a quarter of them.
+        static constexpr unsigned pipelineLimit = 6;
         static constexpr bool kUseBinaryArchive = false; // see openArchive
         std::deque<Queued> pipelineQueue;
         // Preserve recency priority while guaranteeing progress for older requests.
@@ -450,34 +484,19 @@ private:
         PipelineTiming pipelineWait, pipelineMetal;
         std::multiset<Clock::time_point> pipelineActive;
         void startPipeline(std::function<void()> job, Wanted wanted) {
-            { std::lock_guard<std::mutex> lock(mutex);
-              if (pipelinesRunning >= pipelineLimit) { pipelineQueue.push_back({std::move(wanted), std::move(job)}); return; }
-              ++pipelinesRunning; }
-            launch(std::move(job));
+            { std::lock_guard<std::mutex> lock(mutex); pipelineQueue.push_back({std::move(wanted), std::move(job)}); }
+            pump();
         }
         void pipelineDone(Clock::time_point started, Clock::time_point finished) {
-            std::function<void()> job;
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                pipelineActive.erase(pipelineActive.find(started));
-                pipelineMetal.add(finished - started);
-                if (pipelineQueue.empty()) { --pipelinesRunning; return; }
-                if (++pipelinePriorityStarts == pipelineFifoInterval) {
-                    job = std::move(pipelineQueue.front().job);
-                    pipelineQueue.pop_front();
-                    pipelinePriorityStarts = 0;
-                } else {
-                    job = takeNewest(pipelineQueue);
-                }
-            }
-            launch(std::move(job));
+            { std::lock_guard<std::mutex> lock(mutex);
+              pipelineActive.erase(pipelineActive.find(started));
+              pipelineMetal.add(finished - started);
+              --pipelinesRunning; }
+            pump();
         }
         void compileDone() {
-            std::function<void()> job;
-            { std::lock_guard<std::mutex> lock(mutex);
-              if (compileQueue.empty()) { --compilesRunning; return; }
-              job = takeNewest(compileQueue); }
-            launch(std::move(job));
+            { std::lock_guard<std::mutex> lock(mutex); --compilesRunning; }
+            pump();
         }
     };
     std::shared_ptr<AsyncPipelines> async_ = std::make_shared<AsyncPipelines>();
