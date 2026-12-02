@@ -451,6 +451,9 @@ constexpr Binding bindings[] = {
     {"sceUserServiceGetLoginUserIdList", "fPhymKNvK-A", PS4KernelService::user_login_list, "libSceUserService"},
     {"sceUserServiceGetEvent", "yH17Q6NWtVg", PS4KernelService::user_event, "libSceUserService"},
     {"sceUserServiceGetUserName", "1xxcMiGu2fo", PS4KernelService::user_name, "libSceUserService"},
+    // GetForegroundUser(userId*): the user the game started with.
+    {"sceUserServiceGetForegroundUser", "eNb53LQJmIM", PS4KernelService::user_initial, "libSceUserService"},
+    {"sceUserServiceGetUserColor", "lUoqwTQu4Go", PS4KernelService::user_color, "libSceUserService"},
     {"sceVideoOutOpen", "Up36PTk687E", PS4KernelService::video_open, "libSceVideoOut"},
     {"sceVideoOutClose", "uquVH4-Du78", PS4KernelService::video_close, "libSceVideoOut"},
     {"sceVideoOutSetBufferAttribute", "i6-sR91Wt-4", PS4KernelService::video_attribute, "libSceVideoOut"},
@@ -548,6 +551,8 @@ constexpr Binding bindings[] = {
     {"sceSaveDataDialogInitialize", "s9e3+YpRnzw", PS4KernelService::save_dialog_init, "libSceSaveDataDialog"},
     {"sceSaveDataDialogOpen", "4tPhsP6FpDI", PS4KernelService::save_dialog_open, "libSceSaveDataDialog"},
     {"sceSaveDataDialogUpdateStatus", "KK3Bdg1RWK0", PS4KernelService::save_dialog_update, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogGetStatus", "ERKzksauAJA", PS4KernelService::save_dialog_update, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogIsReadyToDisplay", "en7gNVnh878", PS4KernelService::answer_true, "libSceSaveDataDialog"},
     {"sceSaveDataDialogGetResult", "yEiJ-qqr6Cg", PS4KernelService::save_dialog_result, "libSceSaveDataDialog"},
     {"sceSaveDataDialogTerminate", "YuH2FA7azqQ", PS4KernelService::save_dialog_term, "libSceSaveDataDialog"},
     // PSN: always signed out, so games take their offline path (shadPS4 np_manager).
@@ -3009,6 +3014,11 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // sceKeyboardOpen: handle 1; ReadState(1, {s64 time, u8[8], u32 1, u32 keys, locks,
     // modifiers, u16 codes[32]}*): no key down.
     case S::keyboard_open: return 1;
+    case S::answer_true: return 1;
+    // GetUserColor(user, color*): players 1 to 4 blue, red, green, pink.
+    case S::user_color:
+        if (!c.rsi) return int32_t(0x80960005U); // invalid argument
+        return write(c.rsi, uint32_t(signed32(c.rdi) - 1) & 3, 4) ? 0 : int32_t(0x80960005U);
     case S::keyboard_read: {
         if (signed32(c.rdi) != 1) return int32_t(0x80DA0003U); // invalid handle
         uint8_t data[96]{};

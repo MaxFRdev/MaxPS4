@@ -196,7 +196,9 @@ enum class PS4KernelService : uint32_t {
     audio_last_time, audio_system_state,
     // libSceMouse / libSceKeyboard with no device: Open, Read (a disconnected mouse,
     // no key down), Close.
-    mouse_open, mouse_read, mouse_close, keyboard_open, keyboard_read
+    mouse_open, mouse_read, mouse_close, keyboard_open, keyboard_read,
+    // 1 (true): sceSaveDataDialogIsReadyToDisplay. sceUserServiceGetUserColor(user, color*).
+    answer_true, user_color
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

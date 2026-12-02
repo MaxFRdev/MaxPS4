@@ -746,6 +746,15 @@ int main() {
         assert(call(S::audio_close, uint64_t(port)) == 0);
         assert(resolve_libkernel("Ptlts326pds", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_last_time);
     }
+    // Save dialog status follows UpdateStatus; user colors; the foreground user.
+    {
+        assert(call(S::save_dialog_init) == 0 && resolve_libkernel("ERKzksauAJA", "libSceSaveDataDialog", "libSceSaveDataDialog", 1) == S::save_dialog_update);
+        assert(call(S::save_dialog_update) == 1 && call(S::save_dialog_open, 0) == 0 && call(S::save_dialog_update) == 3 && call(S::save_dialog_term) == 0);
+        assert(call(S::answer_true) == 1 && resolve_libkernel("en7gNVnh878", "libSceSaveDataDialog", "libSceSaveDataDialog", 1) == S::answer_true);
+        assert(call(S::user_color, 1, 0x10f00) == 0 && value32(0x10f00) == 0 && call(S::user_color, 2, 0x10f00) == 0 && value32(0x10f00) == 1);
+        assert(call(S::user_color, 4, 0x10f00) == 0 && value32(0x10f00) == 3 && call(S::user_color, 1, 0) == signed32(0x80960005U));
+        assert(resolve_libkernel("eNb53LQJmIM", "libSceUserService", "libSceUserService", 1) == S::user_initial);
+    }
     // No mouse or keyboard: a disconnected mouse, no key down.
     {
         assert(kernel.invoke(S::mouse_open, {1, 1, 0, 0}) == signed32(0x80DF0001U) && kernel.invoke(S::mouse_open, {1, 0, 2, 0}) == signed32(0x80DF0001U));
