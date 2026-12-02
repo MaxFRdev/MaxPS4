@@ -296,6 +296,22 @@ int main() {
         assert(call(S::ajm_codec_type, (1u << 14) | 5) == 1 && call(S::ajm_codec_type, 7) == 0);
         uint32_t status = 7;
         assert(memory.write(0x11c40, &status, 4) && call(S::remoteplay_status, 1, 0x11c40) == 0 && memory.read(0x11c40, &status, 4) && status == 0);
+        // Epoll: an id, waits that time out after the time asked, an abort that wakes one with EINTR.
+        assert(call(S::net_epoll_create, 0x11c00, 1) == int32_t(0x80410116));
+        const int64_t epoll = call(S::net_epoll_create, 0x11c00, 0);
+        assert(epoll > 0 && kernel.invoke(S::net_epoll_control, {uint64_t(epoll), 1, 5, 0x11c60}) == 0);
+        assert(kernel.invoke(S::net_epoll_wait, {uint64_t(epoll), 0x11c60, 4, 0}) == 0);
+        assert(kernel.invoke(S::net_epoll_wait, {uint64_t(epoll), 0, 4, 0}) == int32_t(0x80410116));
+        const auto before = std::chrono::steady_clock::now();
+        assert(kernel.invoke(S::net_epoll_wait, {uint64_t(epoll), 0x11c60, 4, 20000}) == 0);
+        assert(std::chrono::steady_clock::now() - before >= std::chrono::milliseconds(19));
+        std::thread aborter([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            assert(call(S::net_epoll_abort, uint64_t(epoll), 0) == 0);
+        });
+        assert(kernel.invoke(S::net_epoll_wait, {uint64_t(epoll), 0x11c60, 4, uint64_t(-1)}) == int32_t(0x80410104));
+        aborter.join();
+        assert(call(S::net_epoll_destroy, uint64_t(epoll)) == 0 && kernel.invoke(S::net_epoll_wait, {uint64_t(epoll), 0x11c60, 4, 0}) == int32_t(0x80410109));
         uint8_t noise[64];
         std::memset(noise, 0xa5, sizeof(noise));
         assert(memory.write(0x11600, noise, sizeof(noise)));

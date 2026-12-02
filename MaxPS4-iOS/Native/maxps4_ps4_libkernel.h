@@ -215,7 +215,8 @@ enum class PS4KernelService : uint32_t {
     audio3d_queue_level, audio3d_attributes_supported, audio3d_out_open, audio3d_out_output, audio3d_out_outputs,
     audio3d_out_close,
     main_soc_id, app_info, title_workaround, direct_type, pool_block_stats, debug_text, pad_class_information,
-    ngs2_reset_option, ajm_job_split, ajm_job_inline, ajm_codec_type, ajm_mp3_parse, trophy_no_icon, pad_ext_information, remoteplay_status
+    ngs2_reset_option, ajm_job_split, ajm_job_inline, ajm_codec_type, ajm_mp3_parse, trophy_no_icon, pad_ext_information, remoteplay_status,
+    net_epoll_create, net_epoll_control, net_epoll_wait, net_epoll_abort, net_epoll_destroy
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -355,6 +356,10 @@ private:
     struct ComputeQueue { uint64_t ring = 0, read_pointer = 0; uint32_t size = 0, offset = 0; };
     std::array<ComputeQueue, 64> compute_{};
     std::map<uint64_t, uint64_t> direct_; // Allocated physical ranges: start -> length.
+    // libSceNet epolls (id -> aborted): no socket ever opens, so waits only time out.
+    std::mutex epoll_lock_;
+    std::map<int32_t, bool> epolls_;
+    int32_t next_epoll_ = 0;
     std::string save_root_;
     int32_t system_language_ = 1;
     // AvPlayer and Ngs2 handles: opaque, distinct, never dereferenced by a game.

@@ -1268,6 +1268,11 @@ constexpr Binding bindings[] = {
     {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
     {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
     {"sceNetGetMemoryPoolStats", "rMyh97BU5pY", PS4KernelService::pool_stats, "libSceNet"},
+    {"sceNetEpollCreate", "SF47kB2MNTo", PS4KernelService::net_epoll_create, "libSceNet"},
+    {"sceNetEpollControl", "ZVw46bsasAk", PS4KernelService::net_epoll_control, "libSceNet"},
+    {"sceNetEpollWait", "drjIbDbA7UQ", PS4KernelService::net_epoll_wait, "libSceNet"},
+    {"sceNetEpollAbort", "w21YgGGNtBk", PS4KernelService::net_epoll_abort, "libSceNet"},
+    {"sceNetEpollDestroy", "Inp1lfL+Jdw", PS4KernelService::net_epoll_destroy, "libSceNet"},
     {"sceHttpDeleteTemplate", "4I8vEpuEhZ8", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteConnection", "P6A3ytpsiYc", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteRequest", "qe7oZ+v4PWA", PS4KernelService::succeed, "libSceHttp"},
@@ -1517,6 +1522,10 @@ void PS4Libkernel::reset() {
     compute_.fill({});
     save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
     direct_.clear();
+    {
+        std::lock_guard<std::mutex> epoll_guard(epoll_lock_);
+        epolls_.clear();
+    }
     started_us_ = monotonic_us();
 }
 int64_t PS4Libkernel::mount(const char* guest, const char* directory) {
@@ -3169,6 +3178,45 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::sched_param_get:
         return (!c.rsi || write(c.rsi, 1, 4)) && (!c.rdx || write(c.rdx, 700, 4)) ? 0 : kernel_error(fault);
     case S::net_unavailable: return kernel_error(notsup);
+    // libSceNet epoll. No socket ever opens, so a wait has nothing to report:
+    // it sleeps the time asked (a negative one: until EpollAbort or the run
+    // stops) instead of returning at once to a thread that would spin on it.
+    // Errors are libSceNet's: 0x80410100 | errno.
+    case S::net_epoll_create: {
+        if (c.rsi) return signed32(0x80410116U); // EINVAL: no flag exists
+        std::lock_guard<std::mutex> guard(epoll_lock_);
+        if (epolls_.size() >= 256) return signed32(0x80410118U); // EMFILE
+        int32_t id;
+        do id = 0x4000 + (next_epoll_++ & 0x3fff); while (epolls_.count(id));
+        epolls_[id] = false;
+        return id;
+    }
+    case S::net_epoll_control: case S::net_epoll_destroy: case S::net_epoll_abort: {
+        std::lock_guard<std::mutex> guard(epoll_lock_);
+        auto found = epolls_.find(signed32(c.rdi));
+        if (found == epolls_.end()) return signed32(0x80410109U); // EBADF
+        if (service == S::net_epoll_destroy) epolls_.erase(found);
+        else if (service == S::net_epoll_abort) found->second = true;
+        return 0;
+    }
+    // EpollWait(id, events*, count, timeout in microseconds): 0 events, or EINTR once aborted.
+    case S::net_epoll_wait: {
+        const int32_t id = signed32(c.rdi), timeout = signed32(c.rcx);
+        uint64_t left = timeout < 0 ? UINT64_MAX : uint64_t(timeout);
+        for (bool first = true;; first = false) {
+            {
+                std::lock_guard<std::mutex> guard(epoll_lock_);
+                auto found = epolls_.find(id);
+                if (found == epolls_.end()) return signed32(0x80410109U); // EBADF
+                if (first && (!c.rsi || signed32(c.rdx) <= 0)) return signed32(0x80410116U); // EINVAL
+                if (found->second) { found->second = false; return signed32(0x80410104U); } // EINTR
+            }
+            if (!left) return 0;
+            const uint64_t step = std::min<uint64_t>(left, 100000);
+            if (threads_.sleep(step) != ok) return signed32(0x80410104U);
+            if (left != UINT64_MAX) left -= step;
+        }
+    }
     // No PRT aperture is set: index, void** address, size_t* size.
     case S::prt_aperture: return (!c.rsi || write(c.rsi, 0, 8)) && (!c.rdx || write(c.rdx, 0, 8)) ? 0 : kernel_error(fault);
     // DiscMap: the game files are all installed, so there is no disc bitmap;
