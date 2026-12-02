@@ -366,6 +366,15 @@ private:
         std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernelsReady;
         // Default builds wait here until no size build is left, then run one at a time.
         std::deque<std::function<void()>> later;
+        // At most laterLimit wait, the oldest dropped first: each holds its
+        // pipeline's sources, and in a game that keeps asking for pipelines
+        // they may never run (see quietBeforeDefaults). With mutex held.
+        static constexpr std::size_t laterLimit = 512;
+        unsigned defaultsDropped = 0;
+        void deferDefault(std::function<void()> job) {
+            later.push_back(std::move(job));
+            while (later.size() > laterLimit) { later.pop_front(); ++defaultsDropped; }
+        }
         unsigned sizing = 0, defaultsSkipped = 0; // default builds left out: depth-only pipelines whose size build worked
         bool running = false;
         std::uint64_t buildingPS = 0; // The default build running, for the report.
@@ -415,7 +424,31 @@ private:
         // to 370 KB of Metal; each is compiled once. Waiters of a compile in
         // flight are called when it finishes.
         using LibraryKey = std::tuple<std::size_t, std::size_t, bool>;
-        std::map<LibraryKey, id<MTLLibrary>> libraries;
+        // Kept for later pipelines of the same source (another render state), at
+        // most libraryLimit, the least recently used let go first: a mission
+        // after another made thousands, all kept until now. One let go is
+        // compiled again if a pipeline asks for it (Metal's cache may answer).
+        struct Kept { id<MTLLibrary> library = nil; std::uint64_t used = 0; };
+        std::map<LibraryKey, Kept> libraries;
+        static constexpr std::size_t libraryLimit = 1024;
+        std::uint64_t libraryTick = 0;
+        unsigned librariesDropped = 0;
+        // With mutex held.
+        id<MTLLibrary> findLibrary(const LibraryKey& key) {
+            const auto found = libraries.find(key);
+            if (found == libraries.end()) return nil;
+            found->second.used = ++libraryTick;
+            return found->second.library;
+        }
+        void keepLibrary(const LibraryKey& key, id<MTLLibrary> library) {
+            libraries[key] = {library, ++libraryTick};
+            if (libraries.size() <= libraryLimit) return;
+            auto oldest = libraries.begin();
+            for (auto it = libraries.begin(); it != libraries.end(); ++it)
+                if (it->second.used < oldest->second.used) oldest = it;
+            libraries.erase(oldest);
+            ++librariesDropped;
+        }
         std::map<LibraryKey, std::vector<std::function<void(id<MTLLibrary>, NSError*)>>> compiling;
         unsigned librariesShared = 0, librariesCompiled = 0;
         // At most compileLimit library compiles in flight: hundreds started

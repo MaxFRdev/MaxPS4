@@ -404,11 +404,10 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 id<MTLLibrary> have = nil;
                 bool start = false;
                 { std::lock_guard<std::mutex> lock(async->mutex);
-                  auto found = async->libraries.find(libraryKey);
+                  id<MTLLibrary> kept = async->findLibrary(libraryKey);
                   // A stage already built with default optimisation serves a size build too.
-                  if (found == async->libraries.end() && !fast)
-                      found = async->libraries.find(AsyncPipelines::LibraryKey{stages[which].hash, stages[which].length, true});
-                  if (found != async->libraries.end()) { have = found->second; ++async->librariesShared; }
+                  if (!kept && !fast) kept = async->findLibrary(AsyncPipelines::LibraryKey{stages[which].hash, stages[which].length, true});
+                  if (kept) { have = kept; ++async->librariesShared; }
                   else {
                       auto& waiters = async->compiling[libraryKey];
                       start = waiters.empty();
@@ -425,7 +424,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                           const auto took = AsyncPipelines::Clock::now() - asked;
                           async->libraryMetal.add(took);
                           if (took < std::chrono::milliseconds(100)) ++async->librariesCached;
-                          if (library) async->libraries[libraryKey] = library;
+                          if (library) async->keepLibrary(libraryKey, library);
                           // Its size build is no longer asked for (see above): its memory goes.
                           if (library && std::get<2>(libraryKey))
                               async->libraries.erase(AsyncPipelines::LibraryKey{std::get<0>(libraryKey), std::get<1>(libraryKey), false});
@@ -449,7 +448,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         { std::lock_guard<std::mutex> lock(async->mutex);
           ++async->sizing;
           async->lastSizeAsked = std::chrono::steady_clock::now();
-          async->later.push_back([async, build, fastest, ps = d.ps, key, vertexOnly = !fragment] {
+          async->deferDefault([async, build, fastest, ps = d.ps, key, vertexOnly = !fragment] {
               // No pixel program (depth only): nothing for default optimisation
               // to speed up once the size build worked; it runs only if that failed.
               if (vertexOnly) {
@@ -542,8 +541,8 @@ std::string PM4MetalRenderer::pipelineStatus() const {
                   async_->pipelineWait.mean(), async_->pipelineWait.maximum, async_->pipelineWait.count, oldestQueued,
                   async_->pipelineMetal.mean(), async_->pipelineMetal.maximum, async_->pipelineMetal.count, oldestActive);
     defaults += queue;
-    std::snprintf(queue, sizeof queue, " · builds par défaut : %zu en attente, %u inutiles (profondeur seule) · MSL : %llu Ko, %llu Ko après élagage",
-                  async_->later.size(), async_->defaultsSkipped, (unsigned long long)(mslBytes >> 10), (unsigned long long)(mslPrunedBytes >> 10));
+    std::snprintf(queue, sizeof queue, " · builds par défaut : %zu en attente, %u inutiles (profondeur seule), %u abandonnés · bibliothèques gardées : %zu, %u libérées · MSL : %llu Ko, %llu Ko après élagage",
+                  async_->later.size(), async_->defaultsSkipped, async_->defaultsDropped, async_->libraries.size(), async_->librariesDropped, (unsigned long long)(mslBytes >> 10), (unsigned long long)(mslPrunedBytes >> 10));
     defaults = async_->archiveReport() + defaults + queue;
     if (async_->running) {
         std::snprintf(queue, sizeof queue, ", PS 0x%llx depuis %.1f s", (unsigned long long)async_->buildingPS,
@@ -680,7 +679,7 @@ void PM4MetalRenderer::upgradeKernel(std::pair<std::uint64_t, std::uint32_t> key
     { std::lock_guard<std::mutex> lock(async->mutex);
       // A default build, as the pipelines': one at a time once no size build is
       // left (AsyncPipelines::next), which it lets run again when it ends.
-      async->later.push_back([async, device, text, options, key] {
+      async->deferDefault([async, device, text, options, key] {
           // The blocks capture plain locals only (see pipeline()).
           std::shared_ptr<AsyncPipelines> pool = async;
           id<MTLDevice> gpu = device;
