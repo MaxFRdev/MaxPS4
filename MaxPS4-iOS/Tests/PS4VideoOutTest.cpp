@@ -71,6 +71,18 @@ int main() {
     assert(video.register_buffers(port, 5, addresses, 1, attribute) == PS4VideoOut::error(15));
     assert(video.unregister_buffers(port, 1) == 0);
     assert(video.register_buffers(port, 2, addresses, 1, attribute) == 1);
+    // SubmitChangeBufferAttribute: a group's attribute replaced, checked as at
+    // registration, its buffers large enough; then back to the original.
+    assert(video.change_attribute(port + 1, 0, attribute) == PS4VideoOut::error(11));
+    assert(video.change_attribute(port, 9, attribute) == PS4VideoOut::error(10));
+    write(attribute + 12, 1920, 4); write(attribute + 16, 1080, 4); write(attribute + 20, 2048, 4);
+    assert(video.change_attribute(port, 0, attribute) == PS4VideoOut::error(0x13));
+    write(attribute, 7, 4);
+    assert(video.change_attribute(port, 0, attribute) == PS4VideoOut::error(3));
+    write(attribute, PS4VideoOut::rgba, 4); write(attribute + 12, 4, 4); write(attribute + 16, 2, 4); write(attribute + 20, 4, 4);
+    assert(video.change_attribute(port, 0, attribute) == 0);
+    write(attribute + 12, 3, 4);
+    assert(video.change_attribute(port, 0, attribute) == 0);
     uint8_t original[32];
     for (size_t i = 0; i < sizeof(original); ++i) original[i] = uint8_t(i * 7);
     assert(memory.write(pixels, original, sizeof(original)));

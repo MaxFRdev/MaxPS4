@@ -239,7 +239,9 @@ enum class PS4KernelService : uint32_t {
     save_transfer_mount, entitlement_key,
     // sceGnmDraw(Index)IndirectMulti(cmdbuf, size, data_offset, max_count, stage,
     // vertex_sgpr, instance_sgpr, flags): the last two on the stack.
-    gnm_draw_indirect_multi, gnm_draw_index_indirect_multi
+    gnm_draw_indirect_multi, gnm_draw_index_indirect_multi,
+    // sceVideoOutSubmitChangeBufferAttribute(handle, group, attribute*).
+    video_change_attribute
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

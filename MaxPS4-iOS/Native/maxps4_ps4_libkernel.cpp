@@ -1306,6 +1306,7 @@ constexpr Binding bindings[] = {
     {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
     {"sceVideoOutGetBufferLabelAddress", "OcQybQejHEY", PS4KernelService::video_label_address, "libSceVideoOut"},
+    {"sceVideoOutSubmitChangeBufferAttribute", "IOdgHlCGU-k", PS4KernelService::video_change_attribute, "libSceVideoOut"},
     // Save data memory is written through and saves need no backup; another
     // title's save is not there; add-ons have no entitlement keys; PlayGo has
     // the whole game installed.
@@ -3470,6 +3471,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (!c.rsp || c.rsp > UINT64_MAX - 8 || !memory_.read(c.rsp + 8, pitch, 8)) return PS4VideoOut::error(2);
         return videoout_.set_attribute(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9), uint32_t(get_le(pitch, 8)));
     }
+    case S::video_change_attribute: return videoout_.change_attribute(c.rdi, signed32(c.rsi), c.rdx);
     case S::video_register: {
         const int64_t result = videoout_.register_buffers(c.rdi, signed32(c.rsi), c.rdx, signed32(c.rcx), c.r8);
         // A refused buffer address (0x80290013): which one and how much of it

@@ -51,22 +51,10 @@ public:
         std::lock_guard<std::mutex> lock(guard_);
         if (!valid(port)) return error(11);
         if (start < 0 || count < 1 || count > int32_t(buffer_limit) || start > int32_t(buffer_limit) - count) return error(10);
-        uint8_t wire[attribute_size]{}, pointers[buffer_limit * 8]{};
-        if (!memory_.read(attribute, wire, sizeof(wire)) || !memory_.read(addresses, pointers, size_t(count) * 8)) return error(2);
+        uint8_t pointers[buffer_limit * 8]{};
+        if (!memory_.read(addresses, pointers, size_t(count) * 8)) return error(2);
         Attribute attr{};
-        attr.format = uint32_t(ps4::get_le(wire, 4));
-        attr.width = uint32_t(ps4::get_le(wire + 12, 4)); attr.height = uint32_t(ps4::get_le(wire + 16, 4));
-        attr.pitch = uint32_t(ps4::get_le(wire + 20, 4));
-        if (attr.format != rgba && attr.format != bgra) return error(3);
-        // Tiling 0 (tiled, what games use) or 1 (linear). Tiled frames are
-        // marked as such, never presented as linear rows.
-        const uint64_t tiling = ps4::get_le(wire + 4, 4);
-        if (tiling > 1) return error(7);
-        attr.tiled = tiling == 0;
-        if (ps4::get_le(wire + 8, 4) != 0) return error(8);
-        if (!attr.width || !attr.height || attr.width > 1920 || attr.height > 1080) return error(5);
-        if (attr.pitch < attr.width || attr.pitch > 2048) return error(4);
-        for (size_t i = 24; i < sizeof(wire); ++i) if (wire[i]) return error(0x1a);
+        if (const int64_t refused = read_attribute(attribute, attr)) return refused;
         size_t group = 0;
         while (group < groups_.size() && groups_[group].used) ++group;
         if (group == groups_.size()) return error(15);
@@ -79,6 +67,21 @@ public:
         for (int32_t i = 0; i < count; ++i)
             buffers_[size_t(start + i)] = {true, group, ps4::get_le(pointers + size_t(i) * 8, 8)};
         return int64_t(group);
+    }
+    // sceVideoOutSubmitChangeBufferAttribute(handle, group, attribute*): the
+    // group's buffers are read with the new attribute from the next flip on;
+    // each must hold a frame of the new size.
+    int64_t change_attribute(uint64_t port, int32_t group, uint64_t attribute) {
+        std::lock_guard<std::mutex> lock(guard_);
+        if (!valid(port)) return error(11);
+        if (group < 0 || size_t(group) >= groups_.size() || !groups_[size_t(group)].used) return error(10);
+        Attribute attr{};
+        if (const int64_t refused = read_attribute(attribute, attr)) return refused;
+        for (const auto& buffer : buffers_)
+            if (buffer.used && buffer.group == size_t(group) &&
+                (!memory_.permitted(buffer.address, attr.bytes(), 4) || memory_.permitted(buffer.address, attr.bytes(), 1))) return error(0x13);
+        groups_[size_t(group)].attribute = attr;
+        return 0;
     }
     int64_t unregister_buffers(uint64_t port, int32_t group) {
         std::lock_guard<std::mutex> lock(guard_);
@@ -312,6 +315,26 @@ private:
     struct Attribute { uint32_t format = 0, width = 0, height = 0, pitch = 0; bool tiled = false; size_t bytes() const { return size_t(pitch) * height * 4; } };
     struct Group { bool used = false; Attribute attribute; };
     struct Buffer { bool used = false; size_t group = 0; uint64_t address = 0; };
+    // An OrbisVideoOutBufferAttribute (40 bytes) as register_buffers and
+    // change_attribute accept it: 0, or VideoOut's error for the field refused.
+    int64_t read_attribute(uint64_t attribute, Attribute& attr) {
+        uint8_t wire[attribute_size]{};
+        if (!memory_.read(attribute, wire, sizeof(wire))) return error(2);
+        attr.format = uint32_t(ps4::get_le(wire, 4));
+        attr.width = uint32_t(ps4::get_le(wire + 12, 4)); attr.height = uint32_t(ps4::get_le(wire + 16, 4));
+        attr.pitch = uint32_t(ps4::get_le(wire + 20, 4));
+        if (attr.format != rgba && attr.format != bgra) return error(3);
+        // Tiling 0 (tiled, what games use) or 1 (linear). Tiled frames are
+        // marked as such, never presented as linear rows.
+        const uint64_t tiling = ps4::get_le(wire + 4, 4);
+        if (tiling > 1) return error(7);
+        attr.tiled = tiling == 0;
+        if (ps4::get_le(wire + 8, 4) != 0) return error(8);
+        if (!attr.width || !attr.height || attr.width > 1920 || attr.height > 1080) return error(5);
+        if (attr.pitch < attr.width || attr.pitch > 2048) return error(4);
+        for (size_t i = 24; i < sizeof(wire); ++i) if (wire[i]) return error(0x1a);
+        return 0;
+    }
     struct Deferred { bool pending = false, label = false, interrupt = false; uint64_t address = 0; uint32_t value = 0; };
     static constexpr int pace_timeout_ms = 50;
     static constexpr uint64_t sleep_below_us = 8000; // Half a 60 Hz frame.
