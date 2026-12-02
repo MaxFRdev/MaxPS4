@@ -271,7 +271,7 @@ int main(int argc, char** argv) {
     assert(metalGather.find("float4 gcn_gather4(") != std::string::npos);
     assert(metalGather.find("float4 gcn_sample_compare(") != std::string::npos);
     std::uint32_t loadUser[12];
-    loadIntegerImageCS(arena, 4, 8, loadUser);
+    loadIntegerImageCS(arena, integerImageFormats[0], 4, 8, loadUser);
     GCNTranslateOptions loadOptions = cs; loadOptions.name = "cs_image_load"; loadOptions.userCount = 12;
     const auto integerLoad = translateGCN(arena.memory, imageLoadCS, loadOptions);
     assert(integerLoad && integerLoad.stores && integerLoad.source.find("uint4 c = gcn_image_load_words(") != std::string::npos);

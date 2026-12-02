@@ -232,19 +232,37 @@ inline constexpr std::uint32_t imageLoadSgprs[12] = {
     std::uint32_t(imageLoadData >> 8), (4u << 20) | (4u << 26), 2, 0x90800204, 2u << 13, 0, 0, 0,
     std::uint32_t(imageLoadOutput), 8u << 16, 4, 0x77fac
 };
-inline constexpr std::uint32_t imageLoadExpected[8] = {0x01000001, 1, 0xffffffff, 1, 0x80000001, 1, 0, 0};
-inline void loadIntegerImageCS(Arena& arena, unsigned number, unsigned tiling, std::uint32_t (&user)[12]) {
+struct IntegerImageFormat { unsigned format, channels, componentBytes; };
+inline constexpr IntegerImageFormat integerImageFormats[] = {
+    {4, 1, 4}, {1, 1, 1}, {2, 1, 2}, {3, 2, 1}, {5, 2, 2},
+    {10, 4, 1}, {11, 2, 4}, {12, 4, 2}, {13, 3, 4}, {14, 4, 4}
+};
+inline std::array<std::uint32_t, 8> loadIntegerImageCS(Arena& arena, IntegerImageFormat layout, unsigned number,
+                                                       unsigned tiling, std::uint32_t (&user)[12]) {
     std::copy_n(imageLoadSgprs, 12, user);
-    user[1] = (4u << 20) | (number << 26);
-    user[3] = (user[3] & ~(31u << 20)) | (tiling << 20);
+    user[1] = (layout.format << 20) | (number << 26);
+    // Swizzle the last stored channel to R, and select the integer constant 1 for A.
+    user[3] = (user[3] & ~((31u << 20) | 7u)) | (tiling << 20) | (3u + layout.channels);
     arena.code(imageLoadCS, {
         0xf0000900, 0x00000400, // image_load v[4:5], v[0:1], s[0:7], dmask R/A
         0xe0702000, 0x80020400, // buffer_store_dword v4, v0, s[8:11], idxen
         0xe0702004, 0x80020500, // buffer_store_dword v5, v0, s[8:11], idxen offset:4
         0xbf810000
     });
-    for (unsigned x = 0; x < 3; ++x)
-        arena.put(imageLoadData + gcnElementOffset(tiling, x, 0, 3, 4), imageLoadExpected[2 * x]);
+    constexpr std::uint32_t raw[][3] = {{0x01, 0xff, 0x81}, {0x0201, 0xffff, 0x8001}, {0x01000001, 0xffffffff, 0x80000001}};
+    constexpr std::uint32_t signedExpected[][3] = {{0x01, 0xffffffff, 0xffffff81}, {0x0201, 0xffffffff, 0xffff8001}, {0x01000001, 0xffffffff, 0x80000001}};
+    const unsigned row = layout.componentBytes == 4 ? 2 : layout.componentBytes - 1;
+    std::array<std::uint32_t, 8> expected{};
+    for (unsigned x = 0; x < 3; ++x) {
+        const auto address = imageLoadData + gcnElementOffset(tiling, x, 0, 3, layout.channels * layout.componentBytes);
+        for (unsigned c = 0; c < layout.channels; ++c) {
+            const std::uint32_t word = c + 1 == layout.channels ? raw[row][x] : 42 + c;
+            arena.memory.write(address + c * layout.componentBytes, &word, layout.componentBytes);
+        }
+        expected[2 * x] = number == 5 ? signedExpected[row][x] : raw[row][x];
+        expected[2 * x + 1] = 1;
+    }
+    return expected;
 }
 
 } // namespace gcn_test

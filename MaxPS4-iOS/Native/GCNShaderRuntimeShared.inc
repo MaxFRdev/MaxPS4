@@ -111,18 +111,23 @@ GCN_FN uint gcn_packed_component(uint word, uint dfmt, uint c, uint nfmt) {
     if (nfmt == 7u) return width > 5u ? gcn_ufloat(raw, width - 5u) : gu(float(raw));
     return gcn_convert(raw, width, nfmt);
 }
+// Unpacked layouts shared by buffer formats and integer image loads.
+GCN_FN void gcn_component_layout(uint dfmt, GCN_THREAD uint& channels, GCN_THREAD uint& bits) {
+    channels = 0u; bits = 32u;
+    if (dfmt == 1u) { channels = 1u; bits = 8u; } else if (dfmt == 2u) { channels = 1u; bits = 16u; }
+    else if (dfmt == 3u) { channels = 2u; bits = 8u; } else if (dfmt == 4u) { channels = 1u; bits = 32u; }
+    else if (dfmt == 5u) { channels = 2u; bits = 16u; } else if (dfmt == 10u) { channels = 4u; bits = 8u; }
+    else if (dfmt == 11u) { channels = 2u; bits = 32u; } else if (dfmt == 12u) { channels = 4u; bits = 16u; }
+    else if (dfmt == 13u) { channels = 3u; bits = 32u; } else if (dfmt == 14u) { channels = 4u; bits = 32u; }
+}
 // buffer_load_format_*: V# data/number format and DST_SEL applied.
 GCN_FN uint4 gcn_buffer_format(GCNMemory M, GCNRes4 r, uint index, uint voffset, uint soffset, uint inst, bool idxen, bool offen) {
     uint4 out;
     ulong base = ulong(r.d[0]) | (ulong(r.d[1] & 0xfffu) << 32); // 44 bits, then the memory type
     uint stride = (r.d[1] >> 16) & 0x3fffu; uint records = r.d[2];
     uint dfmt = (r.d[3] >> 15) & 15u; uint nfmt = (r.d[3] >> 12) & 7u;
-    uint channels = 0u; uint bits = 32u;
-    if (dfmt == 1u) { channels = 1u; bits = 8u; } else if (dfmt == 2u) { channels = 1u; bits = 16u; }
-    else if (dfmt == 3u) { channels = 2u; bits = 8u; } else if (dfmt == 4u) { channels = 1u; bits = 32u; }
-    else if (dfmt == 5u) { channels = 2u; bits = 16u; } else if (dfmt == 10u) { channels = 4u; bits = 8u; }
-    else if (dfmt == 11u) { channels = 2u; bits = 32u; } else if (dfmt == 12u) { channels = 4u; bits = 16u; }
-    else if (dfmt == 13u) { channels = 3u; bits = 32u; } else if (dfmt == 14u) { channels = 4u; bits = 32u; }
+    uint channels, bits;
+    gcn_component_layout(dfmt, channels, bits);
     uint idx = idxen ? index : 0u; uint off = offen ? voffset : 0u;
     bool inside = stride != 0u ? idx < records : ulong(inst) + off < ulong(records);
     ulong address = base + soffset + inst + ulong(idx) * stride + off;
@@ -175,12 +180,8 @@ GCN_FN void gcn_buffer_store_format(GCNMemory M, GCNRes4 r, uint index, uint vof
     ulong base = ulong(r.d[0]) | (ulong(r.d[1] & 0xfffu) << 32); // 44 bits, then the memory type
     uint stride = (r.d[1] >> 16) & 0x3fffu; uint records = r.d[2];
     uint dfmt = (r.d[3] >> 15) & 15u; uint nfmt = (r.d[3] >> 12) & 7u;
-    uint channels = 0u; uint bits = 32u;
-    if (dfmt == 1u) { channels = 1u; bits = 8u; } else if (dfmt == 2u) { channels = 1u; bits = 16u; }
-    else if (dfmt == 3u) { channels = 2u; bits = 8u; } else if (dfmt == 4u) { channels = 1u; bits = 32u; }
-    else if (dfmt == 5u) { channels = 2u; bits = 16u; } else if (dfmt == 10u) { channels = 4u; bits = 8u; }
-    else if (dfmt == 11u) { channels = 2u; bits = 32u; } else if (dfmt == 12u) { channels = 4u; bits = 16u; }
-    else if (dfmt == 13u) { channels = 3u; bits = 32u; } else if (dfmt == 14u) { channels = 4u; bits = 32u; }
+    uint channels, bits;
+    gcn_component_layout(dfmt, channels, bits);
     uint idx = idxen ? index : 0u; uint off = offen ? voffset : 0u;
     bool inside = stride != 0u ? idx < records : ulong(inst) + off < ulong(records);
     if (!inside) return;
@@ -297,6 +298,15 @@ GCN_FN ulong gcn_surface_bytes(uint tiling, uint pitch, uint height, uint bytes)
     if (!gcn_micro_tiled(tiling)) return ulong(pitch) * height * bytes;
     return ulong((pitch + 7u) >> 3) * ((height + 7u) >> 3) * 64ul * bytes;
 }
+// Byte size of an uncompressed texel. Block-compressed formats count blocks instead.
+GCN_FN uint gcn_texel_bytes(uint dfmt) {
+    if (dfmt == 1u) return 1u;
+    if (dfmt == 2u || dfmt == 3u || (dfmt >= 16u && dfmt <= 19u)) return 2u;
+    if (dfmt == 11u || dfmt == 12u) return 8u;
+    if (dfmt == 13u) return 12u;
+    if (dfmt == 14u) return 16u;
+    return 4u;
+}
 // One slice of a 2D array or a cube (T# TYPE 13 or 11), from the instruction's
 // slice coordinate (DA set), between BASE_ARRAY and LAST_ARRAY: the T# moved
 // to that slice, each slice one level 0 surface rounded to 256 bytes. Slice
@@ -319,12 +329,7 @@ GCN_FN GCNRes8 gcn_slice_at(GCNRes8 t, uint index) {
     uint height = ((t.d[2] >> 14) & 0x3fffu) + 1u; uint tiling = (t.d[3] >> 20) & 0x1fu;
     ulong slice;
     if (dfmt >= 35u && dfmt <= 41u) slice = gcn_surface_bytes(tiling, (pitch + 3u) / 4u, (height + 3u) / 4u, (dfmt == 35u || dfmt == 38u) ? 8u : 16u);
-    else {
-        uint bytes = 4u;
-        if (dfmt == 1u) bytes = 1u; else if (dfmt == 2u || dfmt == 3u || (dfmt >= 16u && dfmt <= 19u)) bytes = 2u;
-        else if (dfmt == 11u || dfmt == 12u) bytes = 8u; else if (dfmt == 13u) bytes = 12u; else if (dfmt == 14u) bytes = 16u;
-        slice = gcn_surface_bytes(tiling, pitch, height, bytes);
-    }
+    else slice = gcn_surface_bytes(tiling, pitch, height, gcn_texel_bytes(dfmt));
     slice = (slice + 255ul) & ~255ul;
     ulong base = ((ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8) + slice * ulong(index);
     GCNRes8 moved = t;
@@ -372,9 +377,7 @@ GCN_FN float4 gcn_texel_at(GCNMemory M, GCNRes8 t, int x, int y, bool resolved, 
         if (number == 9u) for (uint c = 0u; c < 3u; ++c) colour[c] = gcn_srgb_linear(colour[c]);
         return gcn_texture_swizzle(t, colour);
     }
-    uint bytes = 4u;
-    if (dfmt == 1u) bytes = 1u; else if (dfmt == 2u || dfmt == 3u || (dfmt >= 16u && dfmt <= 19u)) bytes = 2u;
-    else if (dfmt == 11u || dfmt == 12u) bytes = 8u; else if (dfmt == 13u) bytes = 12u; else if (dfmt == 14u) bytes = 16u;
+    uint bytes = gcn_texel_bytes(dfmt);
     ulong relative = gcn_element_offset(tiling, uint(x), uint(y), pitch, bytes);
     ulong at = base + relative;
     ulong packed = offset + relative;
@@ -482,7 +485,7 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
         ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
         uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u;
         uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u, dfmt = (t.d[1] >> 20) & 0x3fu;
-        uint bytes = dfmt == 1u ? 1u : (dfmt == 2u || dfmt == 3u || (dfmt >= 16u && dfmt <= 19u)) ? 2u : dfmt == 14u ? 16u : 4u;
+        uint bytes = gcn_texel_bytes(dfmt);
         // Address modes in gcn_fetch_at constrain every texel to [0,width)x[0,height).
         // Resolve that complete footprint once, not once per tap/channel. Sparse or
         // truncated resources retain the original checked-load path and zero reads.
@@ -493,7 +496,7 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
             : blocks
             ? (ulong((height + 3u) / 4u - 1u) * ((pitch + 3u) / 4u) + (width + 3u) / 4u) * ulong(blockBytes)
             : ((ulong(height) - 1ul) * pitch + width) * bytes;
-        resolved = gcn_locate(M, base, footprint, offset);
+        resolved = pitch >= width && gcn_locate(M, base, footprint, offset);
         if (!resolved) offset = 0ul;
     }
     return gcn_sample_at(M, t, s, unorm, u, v, resolved, offset);
@@ -607,11 +610,13 @@ GCN_FN float4 gcn_image_load_linear(GCNMemory M, GCNRes8 t, uint x, uint y) {
     if (tiling != 8u && !gcn_micro_tiled(tiling)) t.d[3] = (t.d[3] & ~(0x1fu << 20)) | (8u << 20);
     return gcn_image_load(M, t, x, y);
 }
-// A GCN image load writes register words; integer R32 texels must not pass
+// A GCN image load writes register words; integer texels must not pass
 // through float, even as a bit cast (e.g. 0xffffffff is a NaN bit pattern).
 GCN_OUTLINE uint4 gcn_image_load_words(GCNMemory M, GCNRes8 t, uint x, uint y, bool compute) {
     const uint dfmt = (t.d[1] >> 20) & 63u, nfmt = (t.d[1] >> 26) & 15u;
-    if (dfmt != 4u || (nfmt != 4u && nfmt != 5u)) {
+    uint channels = 0u, bits = 0u;
+    if (nfmt == 4u || nfmt == 5u) gcn_component_layout(dfmt, channels, bits);
+    if (channels == 0u) {
         const float4 value = compute ? gcn_image_load_linear(M, t, x, y) : gcn_image_load(M, t, x, y);
         return uint4(gu(value[0]), gu(value[1]), gu(value[2]), gu(value[3]));
     }
@@ -619,10 +624,17 @@ GCN_OUTLINE uint4 gcn_image_load_words(GCNMemory M, GCNRes8 t, uint x, uint y, b
     const uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     uint tiling = (t.d[3] >> 20) & 31u;
     if (compute && !gcn_micro_tiled(tiling)) tiling = 8u;
-    if (x >= width || y >= height || (tiling != 8u && !gcn_micro_tiled(tiling) && !gcn_macro_tiled(tiling, 4u)))
+    const uint componentBytes = bits / 8u, bytes = channels * componentBytes;
+    if (x >= width || y >= height || !gcn_tiling_readable(tiling, bytes))
         return uint4(0u, 0u, 0u, 0u);
     const ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
-    const uint4 components = uint4(gcn_ld32(M, base + gcn_element_offset(tiling, x, y, pitch, 4u)), 0u, 0u, 1u);
+    const ulong address = base + gcn_element_offset(tiling, x, y, pitch, bytes);
+    uint4 components = uint4(0u, 0u, 0u, 1u);
+    for (uint c = 0u; c < channels; ++c) {
+        const ulong at = address + c * componentBytes;
+        const uint raw = bits == 32u ? gcn_ld32(M, at) : bits == 16u ? gcn_ld16(M, at) : gcn_ld8(M, at);
+        components[c] = gcn_convert(raw, bits, nfmt);
+    }
     return uint4(gcn_sel(t.d[3] & 7u, components, 1u), gcn_sel((t.d[3] >> 3) & 7u, components, 1u),
                  gcn_sel((t.d[3] >> 6) & 7u, components, 1u), gcn_sel((t.d[3] >> 9) & 7u, components, 1u));
 }

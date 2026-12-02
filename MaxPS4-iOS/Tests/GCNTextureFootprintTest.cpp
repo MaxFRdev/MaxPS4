@@ -7,13 +7,16 @@ int main() {
     unsigned cases = 0;
     constexpr rt::ulong base = 0x100000;
     const float coordinates[] = {-1.25f, -0.01f, 0.0f, 0.37f, 0.5f, 0.75f, 0.99f, 1.25f};
-    for (const unsigned format : {1u,2u,3u,4u,10u,14u,16u,17u,18u,19u,35u,36u,37u,38u,39u}) {
-        const unsigned bytes = (format == 35 || format == 38) ? 8 : format >= 36 ? 16 : format == 1 ? 1 : (format == 2 || format == 3 || format >= 16) ? 2 : format == 14 ? 16 : 4;
+    constexpr struct { unsigned format, bytes; } formats[] = {
+        {1, 1}, {2, 2}, {3, 2}, {4, 4}, {5, 4}, {10, 4}, {11, 8}, {12, 8}, {13, 12}, {14, 16},
+        {16, 2}, {17, 2}, {18, 2}, {19, 2}, {35, 8}, {36, 16}, {37, 16}, {38, 8}, {39, 16}
+    };
+    for (const auto& [format, bytes] : formats) {
         constexpr unsigned width = 3, height = 2, pitch = 5;
         const unsigned span = format >= 35 ? (((height+3)/4-1)*((pitch+3)/4)+(width+3)/4)*bytes :
                                              ((height - 1) * pitch + width) * bytes;
         for (unsigned layout = 0; layout < 5; ++layout) {
-            // The last layout omits the last byte physically as well as logically,
+            // The truncated layout omits the last byte physically as well as logically,
             // so ASan catches an unchecked access on the fallback path.
             std::vector<unsigned char> data(32 + span - (layout == 3 ? 1 : 0));
             for (std::size_t n = 0; n < data.size(); ++n) data[n] = static_cast<unsigned char>(n * 37 + 11);
@@ -46,6 +49,17 @@ int main() {
                 for (unsigned c = 0; c < 4; ++c) assert(tiled[c] == 0);
             }
         }
+    }
+    {
+        // A pitch narrower than the image cannot cover the second micro tile.
+        // The last column needs checked loads even if the first tile is backed.
+        unsigned char data[8 * 8 * 4] = {};
+        const rt::GCNMemory memory{data, base, sizeof(data)};
+        const rt::GCNRes8 texture{{unsigned(base >> 8), 10u << 20, 8u | (7u << 14),
+                                  (13u << 20) | 0xfacu, 7u << 13, 0, 0, 0}};
+        const auto missing = rt::gcn_sample(memory, texture, rt::GCNRes4{}, true, 8.0f, 0.0f);
+        for (unsigned c = 0; c < 4; ++c) assert(missing[c] == 0.0f);
+        ++cases;
     }
     {
         // gcn_slice: a 2D array's layer, clamped to BASE_ARRAY..LAST_ARRAY, one

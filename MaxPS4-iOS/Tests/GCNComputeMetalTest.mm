@@ -261,7 +261,7 @@ int main() {
         {
             Arena input;
             std::uint32_t user[12];
-            loadIntegerImageCS(input, 4, 8, user);
+            loadIntegerImageCS(input, integerImageFormats[0], 4, 8, user);
             GCNTranslateOptions options;
             options.stage = GCNStage::compute; options.name = "cs_image_load"; options.userCount = 12;
             const auto shader = translateGCN(input.memory, imageLoadCS, options);
@@ -271,8 +271,8 @@ int main() {
             if (!library) { std::printf("FAIL integer image load MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
             id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"] error:&error];
             if (!pipeline) { std::printf("FAIL integer image load pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
-            for (unsigned number : {4u, 5u}) {
-                loadIntegerImageCS(input, number, 8, user);
+            for (const auto& layout : integerImageFormats) for (unsigned number : {4u, 5u}) {
+                const auto expected = loadIntegerImageCS(input, layout, number, 8, user);
                 id<MTLBuffer> memory = [device newBufferWithBytes:input.bytes.data() length:input.bytes.size() options:MTLResourceStorageModeShared];
                 DispatchState state{};
                 state.base = Arena::start; state.size = input.bytes.size(); state.userCount = 12;
@@ -286,9 +286,9 @@ int main() {
                 [stage endEncoding]; [run commit]; [run waitUntilCompleted];
                 assert(run.status == MTLCommandBufferStatusCompleted && !run.error);
                 const auto* result = static_cast<const std::uint8_t*>(memory.contents) + imageLoadOutput - Arena::start;
-                assert(std::memcmp(result, imageLoadExpected, sizeof imageLoadExpected) == 0);
+                assert(std::memcmp(result, expected.data(), expected.size() * sizeof(expected[0])) == 0);
             }
-            std::puts("PASS GCN image_load preserves R32_UINT and R32_SINT register bits on Metal");
+            std::puts("PASS GCN image_load preserves unpacked UINT and SINT register bits on Metal");
         }
         // 64-bit scalar and bit instructions, division and byte VALU: one
         // thread stores each result (bitsExpected, worked out by hand).

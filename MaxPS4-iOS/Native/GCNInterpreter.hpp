@@ -1222,7 +1222,8 @@ private:
         const unsigned written = gather ? 15 : dmask;
         const bool load = op == 0 || op == 1, store = op == 8;
         if (!sampleOp && !load && !store) return false;
-        const bool integerLoad = load && t.dfmt == 4 && (t.nfmt == 4 || t.nfmt == 5);
+        unsigned channels = 0, bits = 0;
+        const bool integerLoad = load && (t.nfmt == 4 || t.nfmt == 5) && bufferLayout(t.dfmt, channels, bits);
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
             float c[4] = {0, 0, 0, 0};
@@ -1247,9 +1248,15 @@ private:
                     continue;
                 }
                 if (integerLoad) {
-                    std::uint32_t raw = 0;
-                    if (!readTexel(t, x, y, &raw, 4)) return false;
-                    const std::uint32_t components[4] = {raw, 0, 0, 1};
+                    std::uint8_t data[16]{};
+                    const unsigned componentBytes = bits / 8;
+                    if (!readTexel(t, x, y, data, channels * componentBytes)) return false;
+                    std::uint32_t components[4] = {0, 0, 0, 1};
+                    for (unsigned n = 0; n < channels; ++n) {
+                        std::uint32_t raw = 0;
+                        std::memcpy(&raw, data + n * componentBytes, componentBytes);
+                        components[n] = convertIn(raw, bits, t.nfmt);
+                    }
                     for (unsigned n = 0, out = 0; n < 4; ++n) {
                         if (!((dmask >> n) & 1u)) continue;
                         const unsigned sel = t.sel[n];
