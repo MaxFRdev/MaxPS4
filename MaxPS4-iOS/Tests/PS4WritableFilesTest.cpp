@@ -784,6 +784,17 @@ int main() {
         assert(resolve_libkernel("K953PF5u6Pc", "libScePosix", "libScePosix", 1) == S::cond_reltimedwait && general_only(S::cond_reltimedwait));
         assert(resolve_libkernel("W6OrTBO95UY", "libkernel", "libkernel", 1) == S::mutex_isowned);
     }
+    // What Call of Duty: Modern Warfare Remastered called unbound: pool statistics
+    // (zeros), party members (not in a party).
+    {
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::pool_stats, 1, 0x10f00) == 0);
+        assert(value32(0x10f00) == 0 && value32(0x10f1c) == 0 && call(S::pool_stats, 1, 0) == 0);
+        assert(call(S::np_party_members, 0x10f00) == signed32(0x80552506U));
+        assert(call(S::np_party_state, 0x10f00) == 0 && (value32(0x10f00) & 0xffff) == 2);
+        for (auto [nid, library] : {std::pair{"16sMmVuOvgU", "libSceHttp"}, {"-PoIzr3PEk0", "libSceSsl"}, {"3OnubUs02UM", "libSceNpWebApi"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::pool_stats);
+        assert(resolve_libkernel("T2UOKf00ZN0", "libSceNpParty", "libSceNpParty", 1) == S::np_party_members);
+    }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
         assert(resolve_libkernel(nid, "libSceHttp", "libSceHttp", 1) == S::net_unavailable);

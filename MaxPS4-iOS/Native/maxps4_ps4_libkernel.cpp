@@ -689,6 +689,9 @@ constexpr Binding bindings[] = {
     {"scePlayGoPrefetch", "-Q1-u1a7p0g", PS4KernelService::succeed, "libScePlayGo"},
     {"sceContentExportInit", "FzEWeYnAFlI", PS4KernelService::succeed, "libSceContentExport"},
     {"sceNpPartyInitialize", "lhYCTQmBkds", PS4KernelService::succeed, "libSceNpParty"},
+    // Call of Duty: Modern Warfare Remastered reads its party members once at start.
+    {"sceNpPartyGetMembers", "T2UOKf00ZN0", PS4KernelService::np_party_members, "libSceNpParty"},
+    {"sceNpPartyGetState", "aEzKdJzATZ0", PS4KernelService::np_party_state, "libSceNpParty"},
     {"sceNpPartyRegisterHandler", "kA88gbv71ao", PS4KernelService::succeed, "libSceNpParty"},
     {"sceSharePlayInitialize", "isruqthpYcw", PS4KernelService::succeed, "libSceSharePlay"},
     {"sceSharePlaySetProhibition", "co2NCj--pnc", PS4KernelService::succeed, "libSceSharePlay"},
@@ -1139,6 +1142,10 @@ constexpr Binding bindings[] = {
     // HTTP, HTTP/2 and Web API contexts open; every request fails (offline).
     {"sceHttpInit", "A9cVMUtEp4Y", PS4KernelService::net_pool, "libSceHttp"},
     {"sceHttpTerm", "Ik-KpLTlf7Q", PS4KernelService::succeed, "libSceHttp"},
+    // Memory pool statistics, read at start by Call of Duty: Modern Warfare Remastered.
+    {"sceHttpGetMemoryPoolStats", "16sMmVuOvgU", PS4KernelService::pool_stats, "libSceHttp"},
+    {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
+    {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
     {"sceHttpDeleteTemplate", "4I8vEpuEhZ8", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteConnection", "P6A3ytpsiYc", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteRequest", "qe7oZ+v4PWA", PS4KernelService::succeed, "libSceHttp"},
@@ -3105,6 +3112,13 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // modifiers, u16 codes[32]}*): no key down.
     case S::keyboard_open: return 1;
     case S::answer_true: return 1;
+    // Pool statistics: nothing allocated (the pools are not used).
+    case S::pool_stats:
+        if (!c.rsi) return 0;
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    case S::np_party_members: return int32_t(0x80552506U); // not in a party
+    case S::np_party_state: return !c.rdi || write(c.rdi, 2, 2) ? 0 : int32_t(0x80552506U); // NotInParty
     case S::mutex_isowned: return threads_.mutex_owned(c.rdi, thread) ? 1 : 0;
     // GetUserColor(user, color*): players 1 to 4 blue, red, green, pink.
     case S::user_color:

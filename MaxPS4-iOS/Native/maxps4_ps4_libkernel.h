@@ -203,7 +203,10 @@ enum class PS4KernelService : uint32_t {
     // mutex, u64 usec): cond_timedwait's relative wait, apart from the FEX gate's deadline conversion.
     mutex_isowned, cond_reltimedwait,
     // sceRtcParseRFC3339 / ParseDateTime(tick*, const char*): RFC 3339, or RFC 2822 too.
-    rtc_parse_3339, rtc_parse_any
+    rtc_parse_3339, rtc_parse_any,
+    // GetMemoryPoolStats(context, {u64 pool, max in use, in use, s32}*) of libSceHttp, libSceSsl and
+    // libSceNpWebApi (zeros); sceNpPartyGetMembers (not in a party), sceNpPartyGetState(u16*).
+    pool_stats, np_party_members, np_party_state
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
