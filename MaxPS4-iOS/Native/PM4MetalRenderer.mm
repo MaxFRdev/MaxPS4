@@ -214,11 +214,21 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         for (unsigned k = 1; k < 8; ++k)
             if (d.more[k - 1].base) note(k, targetFormat(d.more[k - 1].format, d.more[k - 1].number, d.more[k - 1].swap));
     }
+    // Without colour, the pixel program only matters when it may discard.
+    const bool fragment = d.colour || ps.mayKill;
+    // Each stage in a library of its own: a vertex program drawn with many
+    // pixel programs (CoD: one per material) is compiled once, not with each
+    // of them (564 libraries for 648 pipelines, about one a second on the
+    // iPhone, the mission's scene missing for minutes). The interface is
+    // declared the same in both (gcnMetalVertexEntry).
     static const std::uint32_t noInputs[32] = {};
-    std::string source = gcnMetalPrelude(native_, gcnHighestUsed(vs.params), gcnHighestUsed(ps.attributes), gcnHighestUsed(ps.colors)) + vs.source + ps.source +
-                               gcnMetalEntryPoints(vs, ps, "vs_program", "ps_program", depthOnly ? 0u : d.psInputAddr,
-                                                   depthOnly ? noInputs : d.inputCntl, native_, colourSlots(d),
-                                                   uintSlots, intSlots, d.primitive == 1 ? pointPixels(d.pointSize) : 0.0f);
+    const std::uint32_t flatParams = fragment ? gcnFlatParams(ps, d.inputCntl) : 0u;
+    std::string vertexSource = gcnMetalPrelude(native_, gcnHighestUsed(vs.params), 1, 1) + vs.source +
+                               gcnMetalVertexEntry(vs, "vs_program", flatParams, native_, d.primitive == 1 ? pointPixels(d.pointSize) : 0.0f);
+    std::string source = fragment ?
+        gcnMetalPrelude(native_, 1, gcnHighestUsed(ps.attributes), gcnHighestUsed(ps.colors)) + ps.source +
+        gcnMetalFragmentEntry(vs.params, ps, "ps_program", depthOnly ? 0u : d.psInputAddr, depthOnly ? noInputs : d.inputCntl, native_,
+                              colourSlots(d), uintSlots, intSlots) : std::string();
     // Tests: a sample Metal's sampler refuses reads as zero instead of filtering in
     // software, which shows whether a draw really takes the native path.
     // Programs with many samples get the same: each inlined gcn_sample carries
@@ -228,23 +238,25 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     std::size_t sampleSites = 0;
     for (const char* call : {"gcn_sample(M", "gcn_sample_compare(M", "gcn_gather4(M"})
         for (std::size_t at = 0; (at = ps.source.find(call, at)) != std::string::npos; ++at) ++sampleSites;
-    if (native_ && (nativeSamplesOnly || sampleSites >= manySamples)) {
+    if (native_ && fragment && (nativeSamplesOnly || sampleSites >= manySamples)) {
         if (!nativeSamplesOnly) ++nativeOnlyPrograms;
         // Both forms of gcn_sample (two and three coordinates), the software
         // sampler dropped from the source (gcnNativeOnlyMetal).
         source = gcnNativeOnlyMetal(std::move(source));
     }
+    // The vertex program's own samples (rare) too when every sample is native:
+    // decided by its pixel program, it would no longer be one library for all.
+    if (native_ && nativeSamplesOnly) vertexSource = gcnNativeOnlyMetal(std::move(vertexSource));
     // Only the functions the program reaches: Metal compiles all of them.
-    mslBytes += source.size();
-    source = gcnPruneMetal(gcnOutlineMetal(std::move(source), outline));
-    mslPrunedBytes += source.size();
+    mslBytes += vertexSource.size() + source.size();
+    vertexSource = gcnPruneMetal(gcnOutlineMetal(std::move(vertexSource), outline));
+    if (fragment) source = gcnPruneMetal(gcnOutlineMetal(std::move(source), outline));
+    mslPrunedBytes += vertexSource.size() + source.size();
     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
     NSError* failure = nil;
     descriptor.depthAttachmentPixelFormat = depth;
     // The depth texture carries the stencil too.
     descriptor.stencilAttachmentPixelFormat = depth == MTLPixelFormatDepth32Float_Stencil8 ? depth : MTLPixelFormatInvalid;
-    // Without colour, the pixel program only matters when it may discard.
-    const bool fragment = d.colour || ps.mayKill;
     // Slot 0 is CB_COLOR0; slots 1-7 are the draw's other targets.
     auto attach = [&](unsigned slot, MTLPixelFormat pixelFormat, unsigned mask, std::uint32_t blendControl, bool exported) {
         MTLRenderPipelineColorAttachmentDescriptor* color = descriptor.colorAttachments[slot];
@@ -285,7 +297,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         std::string programs = programWords("VS", d.vs, d.vsUser, d.vsUserCount);
         if (d.vsUserCount >= 2) programs += programWords("Fetch", std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, d.vsUser, 0);
         programs += programWords("PS", d.ps, d.psUser, d.psUserCount);
-        programs += "\nSource Metal : " + std::to_string(source.size()) + " octets";
+        programs += "\nSources Metal : " + std::to_string(vertexSource.size()) + " octets (sommets), " + std::to_string(source.size()) + " (pixels)";
         auto async = async_;
         const AsyncPipelines::Wanted wanted = std::make_shared<std::atomic<std::int64_t>>(AsyncPipelines::nowNs());
         { std::lock_guard<std::mutex> lock(async->mutex);
@@ -317,21 +329,28 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         };
         id<MTLDevice> device = device_;
         async->openArchive(device);
-        NSString* text = [NSString stringWithUTF8String:source.c_str()];
-        const std::size_t sourceHash = std::hash<std::string>{}(source), sourceLength = source.size();
-        if (pipelineSources_.insert(sourceHash).second) ++pipelineSourcesSeen;
+        // The stages' sources: each library is compiled once for all the
+        // pipelines whose stage has the same source (AsyncPipelines::libraries).
+        struct Stage { NSString* text; std::size_t hash, length; };
+        const Stage stages[2] = {{[NSString stringWithUTF8String:vertexSource.c_str()], std::hash<std::string>{}(vertexSource), vertexSource.size()},
+                                 {fragment ? [NSString stringWithUTF8String:source.c_str()] : nil, std::hash<std::string>{}(source), source.size()}};
+        if (pipelineSources_.insert(stages[0].hash).second) ++vertexSourcesSeen;
+        if (fragment && pipelineSources_.insert(stages[1].hash).second) ++pipelineSourcesSeen;
         if (programPairs_.insert({d.vs, fragment ? d.ps : 0}).second) ++programPairsSeen;
+        // Both stages' libraries (the vertex one alone without a pixel program),
+        // in whichever order they arrive: the pipeline is made with the last.
+        struct Libraries { std::mutex mutex; id<MTLLibrary> got[2]; NSError* error = nil; unsigned left = 0; };
         auto build = [=](MTLCompileOptions* options, bool fast) {
             // Default builds come after every size build: no claim on the order.
             const AsyncPipelines::Wanted order = fast ? nullptr : wanted;
-            auto made = [=](id<MTLLibrary> library, NSError* error) {
-                if (!library) { finished(nil, error, fast); return; }
+            auto made = [=](id<MTLLibrary> vertexLibrary, id<MTLLibrary> fragmentLibrary, NSError* error) {
+                if (!vertexLibrary || (fragment && !fragmentLibrary)) { finished(nil, error, fast); return; }
                 { std::lock_guard<std::mutex> lock(async->mutex);
                   const auto pending = async->pending.find(key);
                   if (pending != async->pending.end()) pending->second.stage = "pipeline Metal (file ou création)"; }
                 MTLRenderPipelineDescriptor* own = [descriptor copy];
-                own.vertexFunction = [library newFunctionWithName:@"gcn_vertex"];
-                own.fragmentFunction = fragment ? [library newFunctionWithName:@"gcn_fragment"] : nil;
+                own.vertexFunction = [vertexLibrary newFunctionWithName:@"gcn_vertex"];
+                own.fragmentFunction = fragment ? [fragmentLibrary newFunctionWithName:@"gcn_fragment"] : nil;
                 // The blocks below capture plain locals only: a block in a lambda
                 // nested in this one, reading that lambda's captured descriptor,
                 // was copied by Metal from a stack address (the app died in
@@ -363,31 +382,48 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 if (first) [[NSFileManager defaultManager] removeItemAtURL:[archiveFolder() URLByAppendingPathComponent:@"unfinished"] error:nil];
                 if (found) done(found, nil); else pool->compile(gpu, desc, done, order);
             };
-            const AsyncPipelines::LibraryKey libraryKey{sourceHash, sourceLength, fast};
-            id<MTLLibrary> have = nil;
-            bool start = false;
-            { std::lock_guard<std::mutex> lock(async->mutex);
-              const auto found = async->libraries.find(libraryKey);
-              if (found != async->libraries.end()) { have = found->second; ++async->librariesShared; }
-              else {
-                  auto& waiters = async->compiling[libraryKey];
-                  start = waiters.empty();
-                  if (start) ++async->librariesCompiled; else ++async->librariesShared;
-                  waiters.push_back(made);
-              } }
-            if (have) { made(have, nil); return; }
-            if (!start) return; // the compile in flight calls it
-            async->startCompile([=] {
-                [device newLibraryWithSource:text options:options completionHandler:^(id<MTLLibrary> library, NSError* error) {
-                    std::vector<std::function<void(id<MTLLibrary>, NSError*)>> waiters;
-                    { std::lock_guard<std::mutex> lock(async->mutex);
-                      if (library) async->libraries[libraryKey] = library;
-                      waiters.swap(async->compiling[libraryKey]);
-                      async->compiling.erase(libraryKey); }
-                    async->compileDone();
-                    for (auto& waiter : waiters) waiter(library, error);
-                }];
-            }, order);
+            auto libraries = std::make_shared<Libraries>();
+            libraries->left = fragment ? 2 : 1;
+            auto arrived = [libraries, made](unsigned which, id<MTLLibrary> library, NSError* error) {
+                id<MTLLibrary> vertexLibrary = nil, fragmentLibrary = nil;
+                NSError* failure = nil;
+                { std::lock_guard<std::mutex> lock(libraries->mutex);
+                  libraries->got[which] = library;
+                  if (!library && !libraries->error) libraries->error = error;
+                  if (--libraries->left) return;
+                  vertexLibrary = libraries->got[0]; fragmentLibrary = libraries->got[1]; failure = libraries->error; }
+                made(vertexLibrary, fragmentLibrary, failure);
+            };
+            for (unsigned which = 0; which < (fragment ? 2u : 1u); ++which) {
+                const AsyncPipelines::LibraryKey libraryKey{stages[which].hash, stages[which].length, fast};
+                NSString* text = stages[which].text;
+                std::function<void(id<MTLLibrary>, NSError*)> waiter =
+                    [arrived, which](id<MTLLibrary> library, NSError* error) { arrived(which, library, error); };
+                id<MTLLibrary> have = nil;
+                bool start = false;
+                { std::lock_guard<std::mutex> lock(async->mutex);
+                  const auto found = async->libraries.find(libraryKey);
+                  if (found != async->libraries.end()) { have = found->second; ++async->librariesShared; }
+                  else {
+                      auto& waiters = async->compiling[libraryKey];
+                      start = waiters.empty();
+                      if (start) ++async->librariesCompiled; else ++async->librariesShared;
+                      waiters.push_back(waiter);
+                  } }
+                if (have) { waiter(have, nil); continue; }
+                if (!start) continue; // the compile in flight calls it
+                async->startCompile([=] {
+                    [device newLibraryWithSource:text options:options completionHandler:^(id<MTLLibrary> library, NSError* error) {
+                        std::vector<std::function<void(id<MTLLibrary>, NSError*)>> waiters;
+                        { std::lock_guard<std::mutex> lock(async->mutex);
+                          if (library) async->libraries[libraryKey] = library;
+                          waiters.swap(async->compiling[libraryKey]);
+                          async->compiling.erase(libraryKey); }
+                        async->compileDone();
+                        for (auto& waiter : waiters) waiter(library, error);
+                    }];
+                }, order);
+            }
         };
         // Default optimisation did not finish some programs on the iPhone, large or
         // small (over 52 s for one, 2.8 s for size; 0.4 s on a Mac), their draws
@@ -418,10 +454,12 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         deferred_ = true;
         return nil;
     }
-    id<MTLLibrary> library = this->library(source);
-    if (!library) return nil;
-    descriptor.vertexFunction = [library newFunctionWithName:@"gcn_vertex"];
-    descriptor.fragmentFunction = fragment ? [library newFunctionWithName:@"gcn_fragment"] : nil;
+    id<MTLLibrary> vertexLibrary = this->library(vertexSource);
+    if (!vertexLibrary) return nil;
+    id<MTLLibrary> fragmentLibrary = fragment ? this->library(source) : nil;
+    if (fragment && !fragmentLibrary) return nil;
+    descriptor.vertexFunction = [vertexLibrary newFunctionWithName:@"gcn_vertex"];
+    descriptor.fragmentFunction = fragment ? [fragmentLibrary newFunctionWithName:@"gcn_fragment"] : nil;
     compiling = 2;
     id<MTLRenderPipelineState> state = [device_ newRenderPipelineStateWithDescriptor:descriptor error:&failure];
     compiling = 0;
@@ -478,7 +516,7 @@ std::string PM4MetalRenderer::pipelineStatus() const {
     std::lock_guard<std::mutex> lock(async_->mutex);
     // Which programs still run their size build, and what the queue is doing.
     char queue[384];
-    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file (%u sources MSL pour %u paires de programmes) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), pipelineSourcesSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
+    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file (sources MSL : %u de sommets, %u de pixels, pour %u paires de programmes) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), vertexSourcesSeen.load(), pipelineSourcesSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
     const auto now = AsyncPipelines::Clock::now();
     const double oldestQueued = async_->pipelineQueue.empty() ? 0 :

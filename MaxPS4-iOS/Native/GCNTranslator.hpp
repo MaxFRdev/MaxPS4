@@ -1757,25 +1757,39 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
 // negates clip-space y. psInputAddr is SPI_PS_INPUT_ADDR and inputCntl
 // SPI_PS_INPUT_CNTL_0..31, read when the pipeline is built. The fragment
 // returns colour target 0.
-inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTranslation& ps, const std::string& vsName,
-                                       const std::string& psName, std::uint32_t psInputAddr, const std::uint32_t inputCntl[32], bool nativeTextures = false,
-                                       unsigned colorTargets = 1, unsigned uintTargets = 0, unsigned intTargets = 0, float pointSize = 0.0f) {
-    // `colorTargets`: bit k, colour attachment k receives MRT k (0 when the
-    // program does not export it). Target 0 alone keeps the float4 return.
-    // `uintTargets`/`intTargets`: attachments in an integer format, which
-    // receive the exported bits as they are (GCN exports raw 32-bit values to
-    // integer targets); they need the struct return for their type.
-    colorTargets = (colorTargets | 1u) & 0xffu;
-    uintTargets &= colorTargets; intTargets &= colorTargets & ~uintTargets;
-    const bool mrt = colorTargets != 1u || uintTargets || intTargets;
+// Parameters the pixel program reads flat (bit N: VS parameter N), from the
+// attributes it reads and SPI_PS_INPUT_CNTL.
+inline std::uint32_t gcnFlatParams(const GCNTranslation& ps, const std::uint32_t inputCntl[32]) {
     std::uint32_t flatParams = 0;
     for (unsigned a = 0; a < 32; ++a)
         if (((ps.attributes >> a) & 1) && ((ps.flat >> a) & 1) && !(inputCntl[a] & 0x20)) flatParams |= 1u << (inputCntl[a] & 0x1f);
+    return flatParams;
+}
+// The stages' interface: the position and the vertex program's parameters.
+// Both stages declare it the same way, whether in one library or two.
+inline std::string gcnMetalVaryings(std::uint32_t params, std::uint32_t flatParams) {
     std::string s = "struct GCNVaryings {\n    float4 position [[position]];\n";
     for (unsigned p = 0; p < 32; ++p)
-        if ((vs.params >> p) & 1)
+        if ((params >> p) & 1)
             s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
     s += "};\n";
+    return s;
+}
+// The native texture table (GCNNativeTexture, buffer 3) passed down to the programs.
+inline std::string gcnMetalNativeEntry(std::string s) {
+    auto replace = [&](const std::string& from, const std::string& to) {
+        for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) s.replace(at, from.size(), to);
+    };
+    replace("constant GCNDrawState& D) {", "constant GCNDrawState& D, constant GCNNativeTexture& N) {");
+    replace("device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {", "device const uint* indices [[buffer(2)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
+    replace("constant GCNDrawState& D [[buffer(1)]] GCN_SLOT_PARAMS) {", "constant GCNDrawState& D [[buffer(1)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
+    replace("iid, mem, S, D)", "iid, mem, S, D, N)");
+    replace("D.rangeCount }", "D.rangeCount, &N }");
+    return s;
+}
+// The vertex stage after gcnMetalVaryings: gcn_run_vertex and gcn_vertex.
+inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::string& vsName, std::uint32_t flatParams, float pointSize) {
+    std::string s;
     // Points (pointSize > 0, in pixels): the vertex stage returns their size too,
     // in a struct of its own (the fragment stage's input cannot hold it).
     if (pointSize > 0.0f) {
@@ -1830,6 +1844,20 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
             if ((vs.params >> p) & 1) s += "    q.p" + std::to_string(p) + " = o.p" + std::to_string(p) + ";\n";
         s += "    return q;\n}\n";
     } else s += "    return o;\n}\n";
+    return s;
+}
+// The fragment stage after gcnMetalVaryings: its outputs and gcn_fragment.
+inline std::string gcnMetalFragmentPart(std::uint32_t vsParams, const GCNTranslation& ps, const std::string& psName, std::uint32_t psInputAddr,
+                                        const std::uint32_t inputCntl[32], unsigned colorTargets, unsigned uintTargets, unsigned intTargets) {
+    // `colorTargets`: bit k, colour attachment k receives MRT k (0 when the
+    // program does not export it). Target 0 alone keeps the float4 return.
+    // `uintTargets`/`intTargets`: attachments in an integer format, which
+    // receive the exported bits as they are (GCN exports raw 32-bit values to
+    // integer targets); they need the struct return for their type.
+    colorTargets = (colorTargets | 1u) & 0xffu;
+    uintTargets &= colorTargets; intTargets &= colorTargets & ~uintTargets;
+    const bool mrt = colorTargets != 1u || uintTargets || intTargets;
+    std::string s;
     s += "struct GCNFragment { float4 color [[color(0)]]; uint coverage [[sample_mask]]; };\n";
     if (mrt) {
         s += "struct GCNFragmentMRT {";
@@ -1858,7 +1886,7 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
         if (cntl & 0x20) {
             const unsigned dv = (cntl >> 8) & 3;
             value = std::string("float4(") + (dv >> 1 ? "1.0f, 1.0f, 1.0f, " : "0.0f, 0.0f, 0.0f, ") + (dv & 1 ? "1.0f)" : "0.0f)");
-        } else if ((vs.params >> (cntl & 0x1f)) & 1) value = "in.p" + std::to_string(cntl & 0x1f);
+        } else if ((vsParams >> (cntl & 0x1f)) & 1) value = "in.p" + std::to_string(cntl & 0x1f);
         else value = "float4(0.0f)";
         s += "    L.attr[" + std::to_string(a) + "] = " + value + ";\n";
     }
@@ -1894,17 +1922,31 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     } else
     s += ps.mayKill ? "    return { L.color[0], L.killed ? 0u : 0xffffffffu };\n}\n"
                     : "    return L.color[0];\n}\n";
-    if (nativeTextures) {
-        auto replace = [&](const std::string& from, const std::string& to) {
-            for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) s.replace(at, from.size(), to);
-        };
-        replace("constant GCNDrawState& D) {", "constant GCNDrawState& D, constant GCNNativeTexture& N) {");
-        replace("device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {", "device const uint* indices [[buffer(2)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
-        replace("constant GCNDrawState& D [[buffer(1)]] GCN_SLOT_PARAMS) {", "constant GCNDrawState& D [[buffer(1)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
-        replace("iid, mem, S, D)", "iid, mem, S, D, N)");
-        replace("D.rangeCount }", "D.rangeCount, &N }");
-    }
     return s;
+}
+inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTranslation& ps, const std::string& vsName,
+                                       const std::string& psName, std::uint32_t psInputAddr, const std::uint32_t inputCntl[32], bool nativeTextures = false,
+                                       unsigned colorTargets = 1, unsigned uintTargets = 0, unsigned intTargets = 0, float pointSize = 0.0f) {
+    const std::uint32_t flatParams = gcnFlatParams(ps, inputCntl);
+    std::string s = gcnMetalVaryings(vs.params, flatParams) + gcnMetalVertexPart(vs, vsName, flatParams, pointSize) +
+                    gcnMetalFragmentPart(vs.params, ps, psName, psInputAddr, inputCntl, colorTargets, uintTargets, intTargets);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
+}
+// Each stage in a library of its own (the game's renderer): a vertex program
+// drawn with many pixel programs (one per material) is compiled once, not once
+// per pair. `flatParams` (gcnFlatParams) is the pixel program's, 0 without one:
+// the interface is declared the same in both libraries.
+inline std::string gcnMetalVertexEntry(const GCNTranslation& vs, const std::string& vsName, std::uint32_t flatParams = 0,
+                                       bool nativeTextures = false, float pointSize = 0.0f) {
+    std::string s = gcnMetalVaryings(vs.params, flatParams) + gcnMetalVertexPart(vs, vsName, flatParams, pointSize);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
+}
+inline std::string gcnMetalFragmentEntry(std::uint32_t vsParams, const GCNTranslation& ps, const std::string& psName, std::uint32_t psInputAddr,
+                                         const std::uint32_t inputCntl[32], bool nativeTextures = false, unsigned colorTargets = 1,
+                                         unsigned uintTargets = 0, unsigned intTargets = 0) {
+    std::string s = gcnMetalVaryings(vsParams, gcnFlatParams(ps, inputCntl)) +
+                    gcnMetalFragmentPart(vsParams, ps, psName, psInputAddr, inputCntl, colorTargets, uintTargets, intTargets);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
 }
 // Runtime functions kept out of line (__attribute__((noinline))): one copy
 // called from every site instead of one inlined copy per site. Inlined, the

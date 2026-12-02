@@ -64,10 +64,10 @@ public:
     std::uint64_t mslBytes = 0, mslPrunedBytes = 0; // pipelines' MSL before and after gcnPruneMetal
     unsigned kernelsBuilt = 0, ldsKernelsBuilt = 0, targetsSynced = 0, dispatchesWithoutEffect = 0;
     unsigned kernelsUpgraded = 0; // size-built kernels replaced by their default build (asyncPipelines)
-    // Distinct pipeline sources and program pairs (VS, PS or none) behind them
-    // (asyncPipelines): many more sources than pairs say draw state, not
-    // programs, makes the libraries Metal compiles.
-    std::atomic<unsigned> pipelineSourcesSeen{0}, programPairsSeen{0};
+    // Distinct sources of each stage's library and program pairs (VS, PS or
+    // none) behind them (asyncPipelines): many more sources than programs say
+    // draw state, not programs, makes the libraries Metal compiles.
+    std::atomic<unsigned> vertexSourcesSeen{0}, pipelineSourcesSeen{0}, programPairsSeen{0};
     unsigned dispatchesEncoded = 0;
     // Compute traffic with guest memory, cumulated: copied in while encoding,
     // written back after the GPU.

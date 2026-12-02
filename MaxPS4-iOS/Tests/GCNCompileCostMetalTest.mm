@@ -72,7 +72,17 @@ int main() {
             return source;
         };
         auto nativeOnly = [](std::string source) { return gcnNativeOnlyMetal(std::move(source)); }; // as the renderer's
-        struct Case { const char* name; std::string source; bool fragment; bool size; bool trial = false; };
+        // Each stage in a library of its own, as the game's renderer builds them:
+        // the vertex library is compiled once for all its pixel programs, so a
+        // pair costs its pixel library and the pipeline (`fragmentOnly` cases
+        // take their vertex function from a library compiled beforehand).
+        const std::string splitVertex = gcnPruneMetal(gcnMetalPrelude(false, gcnHighestUsed(vs.params), 1, 1) + vs.source +
+                                                      gcnMetalVertexEntry(vs, "vs_program", gcnFlatParams(ps1800, inputCntl)));
+        auto splitFragment = [&](const GCNTranslation& p) {
+            return gcnPruneMetal(gcnMetalPrelude(false, 1, gcnHighestUsed(p.attributes), gcnHighestUsed(p.colors)) + p.source +
+                                 gcnMetalFragmentEntry(vs.params, p, "ps_program", 0x302, inputCntl));
+        };
+        struct Case { const char* name; std::string source; bool fragment; bool size; bool trial = false; bool fragmentOnly = false; };
         const std::vector<Case> cases = {
             {"PS 1800 in order, size", program(vs, ps1800), true, true},
             {"PS 1800 loop, size", program(vs, loop1800), true, true},
@@ -92,11 +102,18 @@ int main() {
             {"PS 1800 native only, outlined, pruned", gcnPruneMetal(noinlineNative(nativeOnly(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 native, all outlined, pruned", gcnPruneMetal(noinlineNative(noinlineSampler(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 sampler noinline, size", gcnPruneMetal(noinlineSampler(program(vs, ps1800))), true, true, true},
+            {"split: fetch VS library, size", splitVertex, false, true},
+            {"split: PS 1800 library, size", splitFragment(ps1800), true, true, false, true},
+            // A trial: its flat parameters may differ from PS 1800's, which the vertex library declares.
+            {"split: PS 2000 library, size", splitFragment(ps2000), true, true, true, true},
         };
         MTLCompileOptions* defaults = [MTLCompileOptions new];
         if (@available(macOS 15.0, iOS 18.0, *)) defaults.mathMode = MTLMathModeSafe;
         MTLCompileOptions* size = [defaults copy];
         if (@available(macOS 13.0, iOS 16.0, *)) size.optimizationLevel = MTLLibraryOptimizationLevelSize;
+        NSError* vertexError = nil;
+        id<MTLLibrary> sharedVertex = [device newLibraryWithSource:[NSString stringWithUTF8String:splitVertex.c_str()] options:size error:&vertexError];
+        if (!sharedVertex) { std::printf("FAIL compile cost split vertex library: %s\n", vertexError.localizedDescription.UTF8String); return 1; }
         std::printf("COMPILE COST on %s, cold compiles, median of %u (ms):\n", device.name.UTF8String, runs);
         std::printf("COMPILE %-34s %10s %10s %10s %9s\n", "case", "library", "pipeline", "total", "MSL KiB");
         // Runs interleaved (every case once, then again): a runner slowing
@@ -120,7 +137,8 @@ int main() {
                 double pipelineMs = 0;
                 if (built) {
                     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
-                    descriptor.vertexFunction = [built newFunctionWithName:[NSString stringWithUTF8String:vertexName.c_str()]];
+                    descriptor.vertexFunction = c.fragmentOnly ? [sharedVertex newFunctionWithName:@"gcn_vertex"]
+                                                               : [built newFunctionWithName:[NSString stringWithUTF8String:vertexName.c_str()]];
                     if (c.fragment) descriptor.fragmentFunction = [built newFunctionWithName:[NSString stringWithUTF8String:fragmentName.c_str()]];
                     descriptor.colorAttachments[0].pixelFormat = c.fragment ? MTLPixelFormatBGRA8Unorm : MTLPixelFormatInvalid;
                     descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;

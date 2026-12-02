@@ -98,6 +98,33 @@ int main(int argc, char** argv) {
         const std::string plain = gcnMetalEntryPoints(embedded, quad, "vs_embedded", "ps_quad", 0x302, cntl);
         assert(plain.find("as_type<uint4>") == std::string::npos && plain.find("GCNFragmentMRT") == std::string::npos);
     }
+    {
+        // Each stage in a library of its own: the vertex entry without the pixel
+        // program, the fragment entry without the vertex one, the interface
+        // (GCNVaryings) declared alike in both, flat parameters included; the
+        // one-library form is the same pieces together.
+        std::uint32_t cntl[32] = {};
+        GCNTranslation flatQuad = quad;
+        flatQuad.flat = quad.attributes;
+        GCNTranslation exporting = embedded;
+        exporting.params |= 1;
+        const std::uint32_t flats = gcnFlatParams(flatQuad, cntl);
+        assert(flats == (quad.attributes ? 1u : 0u) && gcnFlatParams(quad, cntl) == 0);
+        const std::string vertex = gcnMetalVertexEntry(exporting, "vs_embedded", flats, true);
+        const std::string fragment = gcnMetalFragmentEntry(exporting.params, flatQuad, "ps_quad", 0x302, cntl, true);
+        assert(vertex.find("vertex GCNVaryings gcn_vertex(") != std::string::npos && vertex.find("gcn_fragment") == std::string::npos &&
+               vertex.find("ps_quad") == std::string::npos && vertex.find("constant GCNNativeTexture& N [[buffer(3)]]") != std::string::npos);
+        assert(fragment.find("gcn_fragment(GCNVaryings in [[stage_in]]") != std::string::npos && fragment.find("gcn_vertex") == std::string::npos &&
+               fragment.find("vs_embedded") == std::string::npos && fragment.find("constant GCNNativeTexture& N [[buffer(3)]]") != std::string::npos);
+        const std::string varyings = gcnMetalVaryings(exporting.params, flats);
+        assert(vertex.compare(0, varyings.size(), varyings) == 0 && fragment.compare(0, varyings.size(), varyings) == 0);
+        assert(!flats || varyings.find("[[user(locn0), flat]]") != std::string::npos);
+        const std::string together = gcnMetalEntryPoints(exporting, flatQuad, "vs_embedded", "ps_quad", 0x302, cntl, true);
+        assert(together == varyings + vertex.substr(varyings.size()) + fragment.substr(varyings.size()));
+        // Points: their own vertex output, the fragment's input unchanged.
+        const std::string points = gcnMetalVertexEntry(exporting, "vs_embedded", 0, false, 4.0f);
+        assert(points.find("vertex GCNPointVaryings gcn_vertex(") != std::string::npos && points.find("q.point_size = 4.0000f;") != std::string::npos);
+    }
     GCNTranslateOptions fetch; fetch.stage = GCNStage::vertex; fetch.name = "vs_fetch";
     fetch.userCount = 4; fetch.userData[0] = std::uint32_t(fetchShader); fetch.userData[2] = std::uint32_t(vertexTable);
     const auto fetched = translateGCN(arena.memory, fetchVS, fetch);
