@@ -1164,8 +1164,16 @@ private:
                 call = "gcn_sample_compare(M, t, sm, " + unorm + ", " + u + ", " + y + ", gf(" + v(vaddr + reference) + "))";
             else
                 call = "gcn_sample(M, t, sm, " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
-        } else if (op == 0 || op == 1 || op == 2) {
-            // image_load_mip reads level 0 like image_load.
+        } else if (op == 0 || op == 1) {
+            // image_load_mip currently uses the base level, like image_load.
+            body_ += "if (" + std::string(ex()) + ") { " + res + "uint4 c = gcn_image_load_words(M, t, " +
+                     v(vaddr) + ", " + v(vaddr + 1) + (options_.stage == GCNStage::compute ? ", true); " : ", false); ");
+            for (unsigned n = 0, out = 0; n < 4; ++n)
+                if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = c[" + std::to_string(n) + "]; ";
+            body_ += "}";
+            sregs_.insert(126);
+            return out_.error.empty();
+        } else if (op == 2) {
             call = std::string(options_.stage == GCNStage::compute ? "gcn_image_load_linear" : "gcn_image_load") + "(M, t, " +
                    v(vaddr) + ", " + v(vaddr + 1) + ")";
         } else if (op == 96) {

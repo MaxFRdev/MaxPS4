@@ -256,6 +256,40 @@ int main() {
             if (texel != 64 * 1000 + 63 * 64 / 2) { std::printf("FAIL image atomic: texel %u (%u expected)\n", texel, 64 * 1000 + 63 * 64 / 2); return 1; }
             std::puts("PASS GCN compute on Metal: buffer_atomic_add from 64 threads, buffer_atomic_umax and image_atomic_add");
         }
+        // A compute image_load and a raw buffer store expose the exact GCN
+        // register bits on Metal, including values that look like float NaNs.
+        {
+            Arena input;
+            std::uint32_t user[12];
+            loadIntegerImageCS(input, 4, 8, user);
+            GCNTranslateOptions options;
+            options.stage = GCNStage::compute; options.name = "cs_image_load"; options.userCount = 12;
+            const auto shader = translateGCN(input.memory, imageLoadCS, options);
+            assert(shader && shader.stores);
+            const auto source = gcnPruneMetal(gcnMetalPrelude() + shader.source + gcnMetalComputeEntry("cs_image_load"));
+            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:nil error:&error];
+            if (!library) { std::printf("FAIL integer image load MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"] error:&error];
+            if (!pipeline) { std::printf("FAIL integer image load pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
+            for (unsigned number : {4u, 5u}) {
+                loadIntegerImageCS(input, number, 8, user);
+                id<MTLBuffer> memory = [device newBufferWithBytes:input.bytes.data() length:input.bytes.size() options:MTLResourceStorageModeShared];
+                DispatchState state{};
+                state.base = Arena::start; state.size = input.bytes.size(); state.userCount = 12;
+                std::copy_n(user, 12, state.user);
+                id<MTLCommandBuffer> run = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+                [stage setComputePipelineState:pipeline];
+                [stage setBuffer:memory offset:0 atIndex:0];
+                [stage setBytes:&state length:sizeof state atIndex:1];
+                [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(4, 1, 1)];
+                [stage endEncoding]; [run commit]; [run waitUntilCompleted];
+                assert(run.status == MTLCommandBufferStatusCompleted && !run.error);
+                const auto* result = static_cast<const std::uint8_t*>(memory.contents) + imageLoadOutput - Arena::start;
+                assert(std::memcmp(result, imageLoadExpected, sizeof imageLoadExpected) == 0);
+            }
+            std::puts("PASS GCN image_load preserves R32_UINT and R32_SINT register bits on Metal");
+        }
         // 64-bit scalar and bit instructions, division and byte VALU: one
         // thread stores each result (bitsExpected, worked out by hand).
         {

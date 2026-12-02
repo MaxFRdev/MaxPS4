@@ -270,7 +270,12 @@ int main(int argc, char** argv) {
         gcnMetalEntryPoints(embedded, gather, "vs_embedded", "ps_gather", 0, gatherInputs));
     assert(metalGather.find("float4 gcn_gather4(") != std::string::npos);
     assert(metalGather.find("float4 gcn_sample_compare(") != std::string::npos);
+    std::uint32_t loadUser[12];
+    loadIntegerImageCS(arena, 4, 8, loadUser);
+    GCNTranslateOptions loadOptions = cs; loadOptions.name = "cs_image_load"; loadOptions.userCount = 12;
+    const auto integerLoad = translateGCN(arena.memory, imageLoadCS, loadOptions);
+    assert(integerLoad && integerLoad.stores && integerLoad.source.find("uint4 c = gcn_image_load_words(") != std::string::npos);
     std::ofstream out(argv[1]);
-    out << gather.source << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
+    out << integerLoad.source << gather.source << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");
 }

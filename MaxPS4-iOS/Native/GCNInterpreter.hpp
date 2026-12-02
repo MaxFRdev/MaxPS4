@@ -956,13 +956,10 @@ private:
         return (t.dfmt >= 35 && t.dfmt <= 39) ? gcnSurfaceBytes(t.tiling, (t.pitch + 3) / 4, (t.height + 3) / 4, bytes) :
                               gcnSurfaceBytes(t.tiling, t.pitch, t.height, bytes);
     }
-    bool texel(const Image& t, int x, int y, float out[4]) {
-        unsigned bytes = 0;
-        imageBytes(t.dfmt, bytes);
-        std::uint8_t data[16] = {};
+    bool readTexel(const Image& t, unsigned x, unsigned y, void* data, unsigned bytes) {
         const std::uint64_t offset = (t.dfmt >= 35 && t.dfmt <= 39) ?
-            gcnElementOffset(t.tiling, std::uint32_t(x) / 4, std::uint32_t(y) / 4, (t.pitch + 3) / 4, bytes) :
-            gcnElementOffset(t.tiling, std::uint32_t(x), std::uint32_t(y), t.pitch, bytes);
+            gcnElementOffset(t.tiling, x / 4, y / 4, (t.pitch + 3) / 4, bytes) :
+            gcnElementOffset(t.tiling, x, y, t.pitch, bytes);
         const std::vector<std::uint8_t>* surface = nullptr;
         if (images) {
             // Whole level 0 read once per cache lifetime (one draw).
@@ -977,6 +974,13 @@ private:
         }
         if (surface && offset + bytes <= surface->size()) std::memcpy(data, surface->data() + offset, bytes);
         else if (!memory_.read(t.base + offset, data, bytes)) return fail("unreadable texel");
+        return true;
+    }
+    bool texel(const Image& t, int x, int y, float out[4]) {
+        unsigned bytes = 0;
+        imageBytes(t.dfmt, bytes);
+        std::uint8_t data[16] = {};
+        if (!readTexel(t, unsigned(x), unsigned(y), data, bytes)) return false;
         std::uint32_t raw = 0;
         std::memcpy(&raw, data, std::min(bytes, 4u));
         auto unorm = [](std::uint32_t value, unsigned bits) { return float(value) / float((1u << bits) - 1); };
@@ -1218,6 +1222,7 @@ private:
         const unsigned written = gather ? 15 : dmask;
         const bool load = op == 0 || op == 1, store = op == 8;
         if (!sampleOp && !load && !store) return false;
+        const bool integerLoad = load && t.dfmt == 4 && (t.nfmt == 4 || t.nfmt == 5);
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
             float c[4] = {0, 0, 0, 0};
@@ -1239,6 +1244,17 @@ private:
                     }
                     if (images) images->erase(t.base);
                     if (!memory_.write(t.base + (std::uint64_t(y) * t.pitch + x) * 4, &packed, 4)) return fail("unwritable image store");
+                    continue;
+                }
+                if (integerLoad) {
+                    std::uint32_t raw = 0;
+                    if (!readTexel(t, x, y, &raw, 4)) return false;
+                    const std::uint32_t components[4] = {raw, 0, 0, 1};
+                    for (unsigned n = 0, out = 0; n < 4; ++n) {
+                        if (!((dmask >> n) & 1u)) continue;
+                        const unsigned sel = t.sel[n];
+                        v(vdata + out++, lane) = sel >= 4 ? components[sel - 4] : unsigned(sel == 1);
+                    }
                     continue;
                 }
                 if (!texel(t, int(x), int(y), c)) return false;

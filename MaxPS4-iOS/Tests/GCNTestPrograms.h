@@ -227,4 +227,24 @@ inline void loadImageAtomicCS(Arena& arena) {
     for (unsigned n = 0; n < 16; ++n) arena.put(imageAtomicData + 4 * n, 100u + n);
 }
 
+constexpr std::uint64_t imageLoadCS = 0x1d200, imageLoadData = 0x1d300, imageLoadOutput = 0x1d400;
+inline constexpr std::uint32_t imageLoadSgprs[12] = {
+    std::uint32_t(imageLoadData >> 8), (4u << 20) | (4u << 26), 2, 0x90800204, 2u << 13, 0, 0, 0,
+    std::uint32_t(imageLoadOutput), 8u << 16, 4, 0x77fac
+};
+inline constexpr std::uint32_t imageLoadExpected[8] = {0x01000001, 1, 0xffffffff, 1, 0x80000001, 1, 0, 0};
+inline void loadIntegerImageCS(Arena& arena, unsigned number, unsigned tiling, std::uint32_t (&user)[12]) {
+    std::copy_n(imageLoadSgprs, 12, user);
+    user[1] = (4u << 20) | (number << 26);
+    user[3] = (user[3] & ~(31u << 20)) | (tiling << 20);
+    arena.code(imageLoadCS, {
+        0xf0000900, 0x00000400, // image_load v[4:5], v[0:1], s[0:7], dmask R/A
+        0xe0702000, 0x80020400, // buffer_store_dword v4, v0, s[8:11], idxen
+        0xe0702004, 0x80020500, // buffer_store_dword v5, v0, s[8:11], idxen offset:4
+        0xbf810000
+    });
+    for (unsigned x = 0; x < 3; ++x)
+        arena.put(imageLoadData + gcnElementOffset(tiling, x, 0, 3, 4), imageLoadExpected[2 * x]);
+}
+
 } // namespace gcn_test

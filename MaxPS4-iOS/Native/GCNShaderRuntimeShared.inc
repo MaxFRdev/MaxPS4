@@ -607,6 +607,25 @@ GCN_FN float4 gcn_image_load_linear(GCNMemory M, GCNRes8 t, uint x, uint y) {
     if (tiling != 8u && !gcn_micro_tiled(tiling)) t.d[3] = (t.d[3] & ~(0x1fu << 20)) | (8u << 20);
     return gcn_image_load(M, t, x, y);
 }
+// A GCN image load writes register words; integer R32 texels must not pass
+// through float, even as a bit cast (e.g. 0xffffffff is a NaN bit pattern).
+GCN_OUTLINE uint4 gcn_image_load_words(GCNMemory M, GCNRes8 t, uint x, uint y, bool compute) {
+    const uint dfmt = (t.d[1] >> 20) & 63u, nfmt = (t.d[1] >> 26) & 15u;
+    if (dfmt != 4u || (nfmt != 4u && nfmt != 5u)) {
+        const float4 value = compute ? gcn_image_load_linear(M, t, x, y) : gcn_image_load(M, t, x, y);
+        return uint4(gu(value[0]), gu(value[1]), gu(value[2]), gu(value[3]));
+    }
+    const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u;
+    const uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
+    uint tiling = (t.d[3] >> 20) & 31u;
+    if (compute && !gcn_micro_tiled(tiling)) tiling = 8u;
+    if (x >= width || y >= height || (tiling != 8u && !gcn_micro_tiled(tiling) && !gcn_macro_tiled(tiling, 4u)))
+        return uint4(0u, 0u, 0u, 0u);
+    const ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    const uint4 components = uint4(gcn_ld32(M, base + gcn_element_offset(tiling, x, y, pitch, 4u)), 0u, 0u, 1u);
+    return uint4(gcn_sel(t.d[3] & 7u, components, 1u), gcn_sel((t.d[3] >> 3) & 7u, components, 1u),
+                 gcn_sel((t.d[3] >> 6) & 7u, components, 1u), gcn_sel((t.d[3] >> 9) & 7u, components, 1u));
+}
 // A depth-compare sample: the reference against the fetched depth by the
 // S# DEPTH_COMPARE_FUNC (0 never ... 7 always), 1.0 where it passes.
 GCN_FN float gcn_compare_depth(float z, float q, uint f) {

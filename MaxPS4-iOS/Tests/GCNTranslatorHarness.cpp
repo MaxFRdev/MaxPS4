@@ -200,6 +200,29 @@ int main() {
         assert(lanes[1].color[1][0] == 1 && lanes[1].color[1][1] == 1 &&
                lanes[1].color[1][2] == 0 && lanes[1].color[1][3] == 0);
     }
+    // R32 integers reach the result buffer verbatim, including bit patterns
+    // that cannot travel through a numerical or bit-cast float intermediate.
+    for (unsigned number : {4u, 5u}) for (unsigned tiling : {8u, 13u}) {
+        Arena interpreted, translated;
+        std::uint32_t user[12];
+        loadIntegerImageCS(interpreted, number, tiling, user);
+        loadIntegerImageCS(translated, number, tiling, user);
+        GCNWave wave(interpreted.memory, 4);
+        std::copy_n(user, 12, wave.s.begin());
+        for (unsigned lane = 0; lane < 4; ++lane) wave.v(0, lane) = lane;
+        assert(wave.run(imageLoadCS));
+        for (unsigned lane = 0; lane < 4; ++lane) {
+            rt::GCNLane L;
+            std::copy_n(user, 12, L.user);
+            L.vinit[0] = lane;
+            rt::cs_image_load(L, window(translated), unusedQuad);
+        }
+        std::uint32_t cpu[8]{}, generated[8]{};
+        assert(interpreted.memory.read(imageLoadOutput, cpu, sizeof cpu));
+        assert(translated.memory.read(imageLoadOutput, generated, sizeof generated));
+        assert(std::equal(std::begin(cpu), std::end(cpu), imageLoadExpected));
+        assert(std::equal(std::begin(generated), std::end(generated), imageLoadExpected));
+    }
     // Compute: two groups of 32 threads; the stores leave identical memory.
     {
         Arena interpreted, translated;
