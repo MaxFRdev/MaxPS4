@@ -8,6 +8,7 @@
 #include "maxps4_ps4_audio_out.h"
 #include "maxps4_ps4_ajm.h"
 #include "maxps4_ps4_audio3d.h"
+#include "maxps4_ps4_fiber.h"
 #include "maxps4_ps4_gnm.h"
 #include "maxps4_ps4_gnm_queue.h"
 #include <algorithm>
@@ -216,7 +217,14 @@ enum class PS4KernelService : uint32_t {
     audio3d_out_close,
     main_soc_id, app_info, title_workaround, direct_type, pool_block_stats, debug_text, pad_class_information,
     ngs2_reset_option, ajm_job_split, ajm_job_inline, ajm_codec_type, ajm_mp3_parse, trophy_no_icon, pad_ext_information, remoteplay_status,
-    net_epoll_create, net_epoll_control, net_epoll_wait, net_epoll_abort, net_epoll_destroy
+    net_epoll_create, net_epoll_control, net_epoll_wait, net_epoll_abort, net_epoll_destroy,
+    // libSceFiber (maxps4_ps4_fiber.h). Run, switch and return switch contexts:
+    // served by the FEX Orbis HLE gate through PS4Libkernel::fiber.
+    fiber_initialize, fiber_initialize_option, fiber_option_initialize, fiber_finalize, fiber_get_info,
+    fiber_rename, fiber_size_check_start, fiber_size_check_stop, fiber_get_self, fiber_frame_pointer,
+    fiber_run, fiber_attach_run, fiber_switch, fiber_attach_switch, fiber_return,
+    // scePadGetInfo(info*); sceNgs2SystemGetUserData(system, uintptr_t*).
+    pad_info, ngs2_user_data
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -306,6 +314,18 @@ public:
     // `posix`: the trampoline's token had posix_token; an Orbis error result
     // becomes -1 with that error in the thread's errno cell.
     int64_t invoke(PS4KernelService service, const PS4KernelCall& call, uint64_t thread = 1, bool posix = false);
+    // The fiber services that switch contexts (run, switch, return to thread).
+    static bool fiber_switches(PS4KernelService service) {
+        return service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
+               service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
+               service == PS4KernelService::fiber_return;
+    }
+    // One of them for `thread`, whose registers at the call are in
+    // `registers`: when `switched` comes back true, it holds those to go on
+    // with (PS4Fibers). `exit`: where a fiber entry that returns goes.
+    int64_t fiber(PS4KernelService service, const PS4KernelCall& call, uint64_t thread, PS4FiberRegisters& registers,
+                  uint64_t exit, bool& switched);
+    PS4Fibers& fibers() { return fibers_; }
     // Fills a linked data object (stack_chk_guard, progname, errno_table) at
     // its guest address. Returns false for an unknown service or bad memory.
     bool initialize_data(PS4KernelService service, uint64_t address, uint64_t size);
@@ -345,6 +365,7 @@ private:
     PS4Pad pad_;
     PS4AudioOut audio_;
     PS4Audio3d audio3d_;
+    PS4Fibers fibers_;
     PS4Ajm ajm_;
     PS4Gnm gnm_;
     PS4GnmQueue graphics_;

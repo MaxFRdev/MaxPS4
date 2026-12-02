@@ -54,6 +54,11 @@ int main() {
         assert(pad.class_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, info, sizeof info));
         for (uint8_t b : info) assert(b == 0); // a standard controller
         assert(pad.class_information(handle + 77, output + 0x100) == PS4Pad::error(3));
+        // scePadGetInfo: the first controller, as shadPS4 fills it.
+        uint32_t padInfo[38];
+        std::memset(padInfo, 0xcc, sizeof padInfo); assert(memory.write(output + 0x200, padInfo, sizeof padInfo));
+        assert(pad.info(0) == PS4Pad::error(1) && pad.info(output + 0x200) == 0 && memory.read(output + 0x200, padInfo, sizeof padInfo));
+        assert(padInfo[0] == 1 && padInfo[1] == 0 && padInfo[2] == 1 && padInfo[3] == 0x101 && padInfo[6] == 0 && padInfo[37] == 0);
         uint8_t ext[44];
         std::memset(ext, 0xcc, sizeof ext); assert(memory.write(output + 0x100, ext, sizeof ext));
         assert(pad.ext_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, ext, sizeof ext));

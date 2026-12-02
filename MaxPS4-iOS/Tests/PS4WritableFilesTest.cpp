@@ -803,8 +803,20 @@ int main() {
         // Then its WebApi context and callbacks with nothing to report.
         assert(resolve_libkernel("G3AnLNdRBjE", "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool && call(S::net_pool, 1, 0x10000) > 0);
         assert(resolve_libkernel("htyBOoWeS58", "libSceHttp", "libSceHttp", 1) == S::succeed);
-        for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4"})
+        for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4", "KswxLxk4c1Y", "aJZyCcHxzu4", "mjjTXh+NHWY",
+                                "xViqJdDgKl0", "cRILAEvn+9M", "-QglDeRr8D8", "OzKvTvg3ZYU"})
             assert(resolve_libkernel(nid, "libSceNpManager", "libSceNpManager", 1) == S::succeed);
+        assert(resolve_libkernel("C0gNCiRIi4U", "libSceNpManager", "libSceNpManager", 1) == S::np_signed_out);
+        for (const char* nid : {"39iV5E1HoCk", "ynFKQ5bfGks"}) assert(resolve_libkernel(nid, "libSceSysmodule", "libSceSysmodule", 1) == S::succeed);
+        assert(resolve_libkernel("+g+UP8Pyfmo", "libkernel", "libkernel", 1) == S::succeed);
+        assert(resolve_libkernel("1Odcw19nADw", "libScePad", "libScePad", 1) == S::pad_info);
+        for (const char* nid : {"u-WrYDaJA3k", "gThZqM5PYlQ", "JXRC5n0RQls", "GZB2v0XnG0k", "-tbc2SxQD60", "l4Q2dWEH6UM", "U-+7HsswcIs",
+                                "uBIN24Tv2MI", "nPzb7Ly-VjE"})
+            assert(resolve_libkernel(nid, "libSceNgs2", "libSceNgs2", 1) == S::succeed);
+        // sceNgs2SystemGetUserData: none kept.
+        assert(resolve_libkernel("4lFaRxd-aLs", "libSceNgs2", "libSceNgs2", 1) == S::ngs2_user_data);
+        assert(memory.write(0x10f00, "0123456789abcdef", 16) && call(S::ngs2_user_data, 0x1234, 0x10f00) == 0 && value32(0x10f00) == 0 && value32(0x10f04) == 0);
+        assert(call(S::ngs2_user_data, 0, 0x10f00) == signed32(0x804A0230U));
     }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})

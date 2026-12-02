@@ -347,6 +347,27 @@ public:
                 // both end with HLT after their SYSCALL.
                 result = threads ? guest_thread_service(*threads,orbis,call) :
                     maxps4::ps4::kernel_error(maxps4::ps4::nosys);
+            } else if (maxps4::PS4Libkernel::fiber_switches(orbis)) {
+                // libSceFiber's switches (maxps4_ps4_fiber.h): the caller's
+                // callee-saved registers and RSP (at the return address the
+                // thunk's RET pops) are kept and the other side's loaded. FEX
+                // spilled every guest register before this SYSCALL and reloads
+                // them from State after it. Identity-mapped images only: the
+                // values are guest addresses there.
+                if (!image->general()) {
+                    result = maxps4::PS4Fibers::error_permission;
+                } else {
+                    maxps4::PS4FiberRegisters registers{r[x86::REG_RSP], r[x86::REG_RBX], r[x86::REG_RBP], r[x86::REG_R12],
+                        r[x86::REG_R13], r[x86::REG_R14], r[x86::REG_R15], r[x86::REG_RDI], r[x86::REG_RSI]};
+                    bool switched = false;
+                    // An entry that returns ends its thread, as a thread entry does.
+                    result = kernel->fiber(orbis, call, guest_thread, registers, image->thread_return(), switched);
+                    if (switched) {
+                        r[x86::REG_RSP] = registers.rsp; r[x86::REG_RBX] = registers.rbx; r[x86::REG_RBP] = registers.rbp;
+                        r[x86::REG_R12] = registers.r12; r[x86::REG_R13] = registers.r13; r[x86::REG_R14] = registers.r14;
+                        r[x86::REG_R15] = registers.r15; r[x86::REG_RDI] = registers.rdi; r[x86::REG_RSI] = registers.rsi;
+                    }
+                }
             } else {
                 result = kernel->invoke(orbis,call,guest_thread,posix);
             }
@@ -390,7 +411,9 @@ public:
                 uint8_t back[8];
                 const uint64_t exit_at = image->thread_return();
                 std::memcpy(back, &exit_at, sizeof back);
-                if (memory->write(rsp, back, sizeof back)) stop_exits.fetch_add(1, std::memory_order_relaxed);
+                // The return address the RET takes: the caller's, or after a
+                // fiber switch the side switched to.
+                if (memory->write(r[x86::REG_RSP], back, sizeof back)) stop_exits.fetch_add(1, std::memory_order_relaxed);
             }
             return static_cast<uint64_t>(result);
         }

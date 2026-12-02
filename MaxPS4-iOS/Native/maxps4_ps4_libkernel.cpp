@@ -1271,6 +1271,50 @@ constexpr Binding bindings[] = {
     // unresolved until now: the WebApi library's context (as sceHttpInit's) and
     // callbacks registered with nothing ever to report while signed out.
     {"sceNpWebApiInitialize", "G3AnLNdRBjE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    // Callbacks with nothing to report while signed out, request settings and
+    // presence: the remaining NpManager calls of the shadPS4 list.
+    {"sceNpRegisterGamePresenceCallbackA", "KswxLxk4c1Y", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterGamePresenceCallbackA", "aJZyCcHxzu4", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterStateCallback", "mjjTXh+NHWY", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterPlusEventCallback", "xViqJdDgKl0", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterNpReachabilityStateCallback", "cRILAEvn+9M", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpSetTimeout", "-QglDeRr8D8", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpAbortRequest", "OzKvTvg3ZYU", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpSetGamePresenceOnlineA", "C0gNCiRIi4U", PS4KernelService::np_signed_out, "libSceNpManager"},
+    // The internal forms of LoadModule and IsLoaded: every module is there.
+    {"sceSysmoduleLoadModuleInternal", "39iV5E1HoCk", PS4KernelService::succeed, "libSceSysmodule"},
+    {"sceSysmoduleIsLoadedInternal", "ynFKQ5bfGks", PS4KernelService::succeed, "libSceSysmodule"},
+    // sceKernelGetProcessType(pid): ORBIS_KERNEL_PROCESS_TYPE_BIG_APP (0).
+    {"sceKernelGetProcessType", "+g+UP8Pyfmo", PS4KernelService::succeed, "libkernel"},
+    {"scePadGetInfo", "1Odcw19nADw", PS4KernelService::pad_info, "libScePad"},
+    // Ngs2 system calls shadPS4 accepts without effect.
+    {"sceNgs2SystemDestroy", "u-WrYDaJA3k", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemLock", "gThZqM5PYlQ", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemUnlock", "JXRC5n0RQls", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemSetUserData", "GZB2v0XnG0k", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemGetUserData", "4lFaRxd-aLs", PS4KernelService::ngs2_user_data, "libSceNgs2"},
+    {"sceNgs2SystemSetSampleRate", "-tbc2SxQD60", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemSetGrainSamples", "l4Q2dWEH6UM", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemEnumRackHandles", "U-+7HsswcIs", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
+    // libSceFiber (maxps4_ps4_fiber.h): sceFiberInitialize is the SDK's inline
+    // wrapper of _sceFiberInitializeImpl, as GetThreadFramePointerAddress is.
+    {"_sceFiberInitializeImpl", "hVYD7Ou2pCQ", PS4KernelService::fiber_initialize, "libSceFiber"},
+    {"_sceFiberInitializeWithInternalOptionImpl", "7+OJIpko9RY", PS4KernelService::fiber_initialize_option, "libSceFiber"},
+    {"sceFiberOptParamInitialize", "asjUJJ+aa8s", PS4KernelService::fiber_option_initialize, "libSceFiber"},
+    {"sceFiberFinalize", "JeNX5F-NzQU", PS4KernelService::fiber_finalize, "libSceFiber"},
+    {"sceFiberRun", "a0LLrZWac0M", PS4KernelService::fiber_run, "libSceFiber"},
+    {"sceFiberSwitch", "PFT2S-tJ7Uk", PS4KernelService::fiber_switch, "libSceFiber"},
+    {"sceFiberGetSelf", "p+zLIOg27zU", PS4KernelService::fiber_get_self, "libSceFiber"},
+    {"sceFiberReturnToThread", "B0ZX2hx9DMw", PS4KernelService::fiber_return, "libSceFiber"},
+    {"_sceFiberAttachContextAndRun", "avfGJ94g36Q", PS4KernelService::fiber_attach_run, "libSceFiber"},
+    {"_sceFiberAttachContextAndSwitch", "ZqhZFuzKT6U", PS4KernelService::fiber_attach_switch, "libSceFiber"},
+    {"sceFiberGetInfo", "uq2Y5BFz0PE", PS4KernelService::fiber_get_info, "libSceFiber"},
+    {"sceFiberStartContextSizeCheck", "Lcqty+QNWFc", PS4KernelService::fiber_size_check_start, "libSceFiber"},
+    {"sceFiberStopContextSizeCheck", "Kj4nXMpnM8Y", PS4KernelService::fiber_size_check_stop, "libSceFiber"},
+    {"sceFiberRename", "JzyT91ucGDc", PS4KernelService::fiber_rename, "libSceFiber"},
+    {"_sceFiberGetThreadFramePointerAddress", "0dy4JtMUcMQ", PS4KernelService::fiber_frame_pointer, "libSceFiber"},
     {"sceHttpsSetSslCallback", "htyBOoWeS58", PS4KernelService::succeed, "libSceHttp"},
     {"sceNpRegisterStateCallback", "VfRSmPmj8Q8", PS4KernelService::succeed, "libSceNpManager"},
     {"sceNpRegisterPlusEventCallback", "GImICnh+boA", PS4KernelService::succeed, "libSceNpManager"},
@@ -1486,7 +1530,7 @@ PS4KernelService resolve_libkernel(std::string_view symbol, std::string_view lib
     return PS4KernelService::unresolved;
 }
 PS4Libkernel::PS4Libkernel(PS4GuestMemory& memory, PS4VirtualMemory* dynamic)
-    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
+    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), fibers_(memory), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
 PS4Libkernel::~PS4Libkernel() {
     reset();
 }
@@ -1521,6 +1565,7 @@ void PS4Libkernel::reset() {
     user_service_.reset();
     pad_.reset();
     audio3d_.reset();
+    fibers_.reset();
     audio_.reset();
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
@@ -3249,6 +3294,11 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::pad_information: return pad_.information(signed32(c.rdi), c.rsi);
     case S::pad_class_information: return pad_.class_information(signed32(c.rdi), c.rsi);
     case S::pad_ext_information: return pad_.ext_information(signed32(c.rdi), c.rsi);
+    case S::pad_info: return pad_.info(c.rdi);
+    // sceNgs2SystemGetUserData(system, uintptr_t*): none set (SetUserData keeps nothing).
+    case S::ngs2_user_data:
+        if (!c.rdi) return signed32(0x804A0230U);
+        return !c.rsi || write(c.rsi, 0, 8) ? 0 : signed32(0x804A0230U);
     // RemoteplayGetConnectionStatus(user, s32* status): no Remote Play session (0, disconnected).
     case S::remoteplay_status: if (c.rsi) write(c.rsi, 0, 4); return 0;
     case S::audio_init: return audio_.initialize();
@@ -3524,6 +3574,28 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::ajm_codec_type: return int64_t((c.rdi >> 14) & 0x1f);
     case S::ajm_batch_start: return ajm_.batch_start(c.rsi, c.rdx, c.r9);
     // libSceAudio3d (maxps4_ps4_audio3d.h).
+    // libSceFiber (maxps4_ps4_fiber.h). _sceFiberInitializeImpl(fiber, name,
+    // entry, argOnInitialize, addrContext, sizeContext, optParam, buildVersion)
+    // and the internal-option form (optParam, flags, buildVersion): seventh
+    // and later on the stack, past the return address.
+    case S::fiber_initialize:
+    case S::fiber_initialize_option: {
+        uint64_t stack[2] = {};
+        if (!c.rsp || c.rsp > UINT64_MAX - 24 || !memory_.read(c.rsp + 8, stack, sizeof stack)) return PS4Fibers::error_null;
+        const uint32_t flags = service == S::fiber_initialize_option ? uint32_t(stack[1]) : 0u;
+        return fibers_.initialize(c.rdi, c.rsi, c.rdx, c.rcx, c.r8, c.r9, stack[0], flags);
+    }
+    case S::fiber_option_initialize: return fibers_.option_initialize(c.rdi);
+    case S::fiber_finalize: return fibers_.finalize(c.rdi);
+    case S::fiber_get_info: return fibers_.get_info(c.rdi, c.rsi);
+    case S::fiber_rename: return fibers_.rename(c.rdi, c.rsi);
+    case S::fiber_size_check_start: return fibers_.start_size_check(uint32_t(c.rdi));
+    case S::fiber_size_check_stop: return fibers_.stop_size_check();
+    case S::fiber_get_self: return fibers_.get_self(thread, c.rdi);
+    case S::fiber_frame_pointer: return fibers_.frame_pointer(thread, c.rdi);
+    // Context switches need the caller's registers: only through fiber().
+    case S::fiber_run: case S::fiber_attach_run: case S::fiber_switch: case S::fiber_attach_switch: case S::fiber_return:
+        return kernel_error(nosys);
     case S::audio3d_initialize: return audio3d_.initialize(int64_t(c.rdi));
     case S::audio3d_terminate: return audio3d_.terminate();
     case S::audio3d_default_parameters: return audio3d_.default_parameters(c.rdi);
@@ -4511,6 +4583,19 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
         const Error e = dynamic_->place(c.rdi, c.rsi, page, protection, (c.rcx & 0x10) != 0, mapped);
         return e ? kernel_error(e) : int64_t(mapped);
     }
+    default: return kernel_error(nosys);
+    }
+}
+int64_t PS4Libkernel::fiber(PS4KernelService service, const PS4KernelCall& c, uint64_t thread, PS4FiberRegisters& registers,
+                            uint64_t exit, bool& switched) {
+    using S = PS4KernelService;
+    switched = false;
+    switch (service) {
+    case S::fiber_run: return fibers_.run(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);
+    case S::fiber_attach_run: return fibers_.run(thread, c.rdi, c.rsi, c.rdx, c.rcx, c.r8, registers, exit, switched);
+    case S::fiber_switch: return fibers_.switch_to(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);
+    case S::fiber_attach_switch: return fibers_.switch_to(thread, c.rdi, c.rsi, c.rdx, c.rcx, c.r8, registers, exit, switched);
+    case S::fiber_return: return fibers_.return_to_thread(thread, c.rdi, c.rsi, registers, switched);
     default: return kernel_error(nosys);
     }
 }

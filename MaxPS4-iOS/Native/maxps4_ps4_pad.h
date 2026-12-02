@@ -104,6 +104,14 @@ public:
         const uint8_t wire[20]{};
         return output && memory_.write(output, wire, sizeof(wire)) ? 0 : error(1);
     }
+    // scePadGetInfo(info*): 152 bytes as shadPS4 fills them, the first
+    // controller (handle 1) with its light bar off.
+    int64_t info(uint64_t output) {
+        if (!output) return error(1);
+        uint32_t wire[38]{};
+        wire[0] = 1; wire[2] = 1; wire[3] = 0x101;
+        return memory_.write(output, wire, sizeof(wire)) ? 0 : error(1);
+    }
     // Player 1 (user 1): the single-player path, unchanged.
     int32_t update(uint32_t buttons, const std::array<uint8_t, 4>& axes,
                    uint8_t l2, uint8_t r2, bool connected) {
