@@ -337,6 +337,8 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         if (pipelineSources_.insert(stages[0].hash).second) ++vertexSourcesSeen;
         if (fragment && pipelineSources_.insert(stages[1].hash).second) ++pipelineSourcesSeen;
         if (programPairs_.insert({d.vs, fragment ? d.ps : 0}).second) ++programPairsSeen;
+        if (vertexPrograms_.insert(d.vs).second) ++vertexProgramsSeen;
+        if (fragment && pixelPrograms_.insert(d.ps).second) ++pixelProgramsSeen;
         // Both stages' libraries (the vertex one alone without a pixel program),
         // in whichever order they arrive: the pipeline is made with the last.
         struct Libraries { std::mutex mutex; id<MTLLibrary> got[2]; NSError* error = nil; unsigned left = 0; };
@@ -416,9 +418,13 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 if (have) { waiter(have, nil); continue; }
                 if (!start) continue; // the compile in flight calls it
                 async->startCompile([=] {
+                    const auto asked = AsyncPipelines::Clock::now();
                     [device newLibraryWithSource:text options:options completionHandler:^(id<MTLLibrary> library, NSError* error) {
                         std::vector<std::function<void(id<MTLLibrary>, NSError*)>> waiters;
                         { std::lock_guard<std::mutex> lock(async->mutex);
+                          const auto took = AsyncPipelines::Clock::now() - asked;
+                          async->libraryMetal.add(took);
+                          if (took < std::chrono::milliseconds(100)) ++async->librariesCached;
                           if (library) async->libraries[libraryKey] = library;
                           // Its size build is no longer asked for (see above): its memory goes.
                           if (library && std::get<2>(libraryKey))
@@ -522,8 +528,8 @@ void PM4MetalRenderer::listCostly(std::uint64_t address) {
 std::string PM4MetalRenderer::pipelineStatus() const {
     std::lock_guard<std::mutex> lock(async_->mutex);
     // Which programs still run their size build, and what the queue is doing.
-    char queue[384];
-    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file (sources MSL : %u de sommets, %u de pixels, pour %u paires de programmes) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), vertexSourcesSeen.load(), pipelineSourcesSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
+    char queue[512];
+    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file, appel Metal moy. %.2f s, max %.1f s, %u en moins de 0,1 s (cache d'iOS) (sources MSL : %u de sommets pour %u programmes, %u de pixels pour %u programmes, %u paires) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), async_->libraryMetal.mean(), async_->libraryMetal.maximum, async_->librariesCached, vertexSourcesSeen.load(), vertexProgramsSeen.load(), pipelineSourcesSeen.load(), pixelProgramsSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
     const auto now = AsyncPipelines::Clock::now();
     const double oldestQueued = async_->pipelineQueue.empty() ? 0 :
@@ -643,6 +649,7 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
         if (!state) failure = error;
     };
     compiling = 1;
+    const auto compileStarted = std::chrono::steady_clock::now();
     if (asyncPipelines) {
         static dispatch_queue_t urgent = dispatch_queue_create("maxps4.metal.kernel",
             dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
@@ -651,6 +658,9 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
         dispatch_semaphore_wait(built, DISPATCH_TIME_FOREVER);
     } else build();
     compiling = 0;
+    const double compileMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - compileStarted).count();
+    kernelCompileMs += compileMs;
+    kernelCompileMaxMs = std::max(kernelCompileMaxMs, compileMs);
     if (!library) { fail(std::string("MSL: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
     if (!state) { fail(std::string("compute pipeline: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
     ++kernelsBuilt;
