@@ -709,6 +709,27 @@ int main() {
         assert(call(S::png_delete, 0x10e00) == 0 && call(S::png_decode, 0, param, info) == signed32(0x80690004U));
         assert(resolve_libkernel("WC216DD3El4", "libScePngDec", "libScePngDec", 1) == S::png_decode);
     }
+    // libSceAudioIn without a microphone: silence, one block per block duration.
+    {
+        auto open = [&](uint32_t samples, uint32_t rate, uint32_t format) { return kernel.invoke(S::audioin_open, {1, 0, 0, samples, rate, format}); };
+        assert(open(0, 48000, 0) == signed32(0x80260102U) && open(256, 44100, 0) == signed32(0x80260103U) && open(256, 48000, 1) == signed32(0x80260106U));
+        const auto handle = open(256, 16000, 2); // 16 ms of stereo per block
+        assert(handle == 0x30000000);
+        std::vector<uint8_t> noise(1024, 0x5a);
+        assert(memory.write(0x11000, noise.data(), noise.size()));
+        const auto started = std::chrono::steady_clock::now();
+        for (int block = 0; block < 4; ++block) assert(call(S::audioin_input, uint64_t(handle), 0x11000) == 256);
+        const auto took = std::chrono::steady_clock::now() - started;
+        assert(took >= std::chrono::milliseconds(60) && took < std::chrono::milliseconds(1000)); // ~64 ms, not at once
+        std::vector<uint8_t> got(1024, 1);
+        assert(memory.read(0x11000, got.data(), got.size()) && got == std::vector<uint8_t>(1024, 0));
+        assert(call(S::audioin_silent, uint64_t(handle)) == 1 && call(S::audioin_input, uint64_t(handle), 0) == signed32(0x80260105U));
+        for (int port = 1; port < 7; ++port) assert(open(128, 48000, 0) == 0x30000000 + port);
+        assert(open(128, 48000, 0) == signed32(0x80260107U)); // seven ports
+        assert(call(S::audioin_close, uint64_t(handle)) == 0 && call(S::audioin_close, uint64_t(handle)) == signed32(0x80260109U));
+        assert(call(S::audioin_input, 0x12345678) == signed32(0x80260101U));
+        assert(resolve_libkernel("LozEOU8+anM", "libSceAudioIn", "libSceAudioIn", 1) == S::audioin_input);
+    }
     // No save is ever backed up: CheckBackupData and RestoreBackupData find none.
     {
         uint8_t check[24]{};

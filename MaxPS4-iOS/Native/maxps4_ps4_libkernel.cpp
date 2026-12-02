@@ -1036,6 +1036,13 @@ constexpr Binding bindings[] = {
     {"scePngDecDelete", "QbD+eENEwo8", PS4KernelService::png_delete, "libScePngDec"},
     {"scePngDecParseHeader", "U6h4e5JRPaQ", PS4KernelService::png_parse_header, "libScePngDec"},
     {"scePngDecDecode", "WC216DD3El4", PS4KernelService::png_decode, "libScePngDec"},
+    // libSceAudioIn: no microphone; a game's capture thread gets silence at the device's pace.
+    {"sceAudioInInit", "SxQprgjttKE", PS4KernelService::succeed, "libSceAudioIn"},
+    {"sceAudioInOpen", "5NE8Sjc7VC8", PS4KernelService::audioin_open, "libSceAudioIn"},
+    {"sceAudioInHqOpen", "nya-R5gDYhM", PS4KernelService::audioin_open, "libSceAudioIn"},
+    {"sceAudioInInput", "LozEOU8+anM", PS4KernelService::audioin_input, "libSceAudioIn"},
+    {"sceAudioInClose", "Jh6WbHhnI68", PS4KernelService::audioin_close, "libSceAudioIn"},
+    {"sceAudioInGetSilentState", "BohEAQ7DlUE", PS4KernelService::audioin_silent, "libSceAudioIn"},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -1308,6 +1315,10 @@ void PS4Libkernel::reset() {
     // Threads still waiting at a barrier go on (the game is stopping).
     barrier_epoch_.fetch_add(1);
     { std::lock_guard<std::mutex> guard(barriers_lock_); barriers_.clear(); }
+    {
+        std::lock_guard<std::mutex> guard(audio_in_lock_);
+        audio_in_ports_ = {};
+    }
     {
         std::lock_guard<std::mutex> guard(zlib_lock_);
         zlib_ready_ = false;
@@ -3399,6 +3410,45 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             if (!memory_.write(image + y * pitch, pixels.data() + y * pitch, size_t(info.width) * 4)) return invalid_addr;
         if (info_at && !put_info()) return invalid_addr;
         return info.width > 32767 || info.height > 32767 ? 0 : int64_t(info.width << 16 | info.height);
+    }
+    // libSceAudioIn. Open(user, type, index, u32 samples, u32 rate, u32 format):
+    // 1 to 2048 samples, 16 or 48 kHz, S16 mono (0) or stereo (2); the handle
+    // is 0x30000000 | type << 16 | port, as shadPS4 makes it.
+    case S::audioin_open: {
+        const uint32_t type = uint32_t(c.rsi), samples = uint32_t(c.rcx), rate = uint32_t(c.r8), format = uint32_t(c.r9);
+        if (!samples || samples > 2048) return int32_t(0x80260102U);  // invalid size
+        if (format != 0 && format != 2) return int32_t(0x80260106U);  // invalid parameter
+        if (rate != 16000 && rate != 48000) return int32_t(0x80260103U); // invalid rate
+        std::lock_guard<std::mutex> guard(audio_in_lock_);
+        for (size_t port = 0; port < audio_in_ports_.size(); ++port) {
+            AudioInPort& p = audio_in_ports_[port];
+            if (p.open) continue;
+            p = AudioInPort{true, samples, format == 2 ? 2u : 1u, rate, {}};
+            return int64_t(0x30000000U | (type & 0xff) << 16 | uint32_t(port));
+        }
+        return int32_t(0x80260107U); // port full
+    }
+    // Input(handle, s16* buffer), Close(handle), GetSilentState(handle).
+    case S::audioin_input: case S::audioin_close: case S::audioin_silent: {
+        const uint32_t handle = uint32_t(c.rdi), port = handle & 0xff;
+        if ((handle & 0x7f000000U) != 0x30000000U || port >= audio_in_ports_.size()) return int32_t(0x80260101U); // invalid handle
+        std::unique_lock<std::mutex> guard(audio_in_lock_);
+        AudioInPort& p = audio_in_ports_[port];
+        if (!p.open) return int32_t(0x80260109U); // not opened
+        if (service == S::audioin_close) { p.open = false; return 0; }
+        if (service == S::audioin_silent) return 1; // DEVICE_NONE
+        if (!c.rsi) return int32_t(0x80260105U); // invalid pointer
+        // The next block is ready one block's duration after the last one.
+        const auto block = std::chrono::microseconds(uint64_t(p.samples) * 1000000 / p.rate);
+        const auto now = std::chrono::steady_clock::now();
+        if (p.next + block < now) p.next = now; // first block, or the game fell behind
+        p.next += block;
+        const auto ready = p.next;
+        const uint32_t samples = p.samples, bytes = p.samples * p.channels * 2;
+        guard.unlock();
+        std::this_thread::sleep_until(ready);
+        const std::vector<uint8_t> silence(bytes, 0);
+        return memory_.write(c.rsi, silence.data(), silence.size()) ? int64_t(samples) : int32_t(0x80260105U);
     }
     // GetResult(u64 requestId, u32* dstLength, s32* status).
     case S::zlib_result: {

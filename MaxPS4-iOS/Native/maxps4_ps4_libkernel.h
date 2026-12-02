@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <cstdio>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -185,7 +186,9 @@ enum class PS4KernelService : uint32_t {
     // sceSaveDataCheckBackupData / RestoreBackupData({userId, titleId*, dirName*, ...}*): no backup is ever made.
     save_no_backup,
     // libScePngDec: QueryMemorySize, Create, Delete, ParseHeader, Decode (8-bit RGBA/BGRA).
-    png_query, png_create, png_delete, png_parse_header, png_decode
+    png_query, png_create, png_delete, png_parse_header, png_decode,
+    // libSceAudioIn without a microphone: Open/HqOpen, Input (silence, paced), Close, GetSilentState.
+    audioin_open, audioin_input, audioin_close, audioin_silent
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -343,6 +346,11 @@ private:
     uint64_t zlib_next_ = 1, zlib_epoch_ = 0; // Initialize, Finalize and reset() move the epoch on
     std::deque<uint64_t> zlib_finished_;
     std::map<uint64_t, ZlibResult> zlib_results_;
+    // libSceAudioIn: ports of no device. Input hands silence one block at a time, at the
+    // block's pace (samples / rate), as a microphone would.
+    struct AudioInPort { bool open = false; uint32_t samples = 0, channels = 1, rate = 48000; std::chrono::steady_clock::time_point next{}; };
+    std::mutex audio_in_lock_;
+    std::array<AudioInPort, 7> audio_in_ports_{};
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.
