@@ -1630,15 +1630,13 @@ GCN_FN bool gcn_native_read(texture2d<float> image, GCNRes8 t, int x, int y, thr
 // colour target can be wider than the T# reading it (1344 for 1332: tile
 // alignment): clamped addressing then stops at the T#'s last texel, wrapping
 // would need the T#'s own edge. False: gcn_sample filters itself.
-GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
-                              thread float4& value) {
+GCN_FN bool gcn_native_uv(texture2d<float> image, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, thread float2& uv) {
     const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
     const uint iw = image.get_width(), ih = image.get_height();
     if (!usable || iw < w || ih < h) return false;
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     if (iw == w && ih == h) {
-        const float2 uv = un ? float2(u / float(w), v / float(h)) : float2(u, v);
-        value = gcn_native_order(t, image.sample(q, uv, level(0.0f)));
+        uv = un ? float2(u / float(w), v / float(h)) : float2(u, v);
         return true;
     }
     // Larger than the T#: each axis clamped (stops at the T#'s last texel) or
@@ -1650,7 +1648,16 @@ GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GC
     float2 texel = un ? float2(u, v) : float2(u, v) * size;
     if (cx == 2u) texel.x = clamp(texel.x, 0.5f, size.x - 0.5f); else texel.x -= floor(texel.x / size.x) * size.x;
     if (cy == 2u) texel.y = clamp(texel.y, 0.5f, size.y - 0.5f); else texel.y -= floor(texel.y / size.y) * size.y;
-    value = gcn_native_order(t, image.sample(q, texel / float2(float(iw), float(ih)), level(0.0f)));
+    uv = texel / float2(float(iw), float(ih));
+    return true;
+}
+// One sample instruction at the coordinates gcn_native_uv gives (each sample
+// site inlines this: a sample per way of reaching the texture was one more).
+GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
+                              thread float4& value) {
+    float2 uv;
+    if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+    value = gcn_native_order(t, image.sample(q, uv, level(0.0f)));
     return true;
 }
 #endif
@@ -1711,19 +1718,33 @@ GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, fl
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
                 k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
-    if ((t.d[3] >> 28) != 10u) return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);
-    const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
-    if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
-    const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
-    const bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
-    const float fw = float(width), fd = float(depth);
-    const float x = clamp(un ? u : u * fw, 0.5f, fw - 0.5f), y = un ? v / float(height) : v;
-    float z = (un ? w : w * fd) - (linear ? 0.5f : 0.0f);
-    const float k0 = floor(z), blend = linear ? z - k0 : 0.0f;
-    const float s0 = clamp(k0, 0.0f, fd - 1.0f), s1 = clamp(k0 + 1.0f, 0.0f, fd - 1.0f);
-    const float4 a = image.sample(q, float2((s0 * fw + x) / (fw * fd), y), level(0.0f));
-    const float4 b = image.sample(q, float2((s1 * fw + x) / (fw * fd), y), level(0.0f));
-    value = gcn_native_order(t, a + (b - a) * blend);
+    // One sample instruction for a 2D image, a second for a 3D one's next
+    // slice: inlined at each sample site, the 2D and 3D paths had four.
+    const bool volume = (t.d[3] >> 28) == 10u;
+    float2 uv = float2(0.0f), next = float2(0.0f);
+    float blend = 0.0f;
+    if (!volume) {
+        if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+    } else {
+        const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
+        if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
+        const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+        const bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
+        const float fw = float(width), fd = float(depth);
+        const float x = clamp(un ? u : u * fw, 0.5f, fw - 0.5f), y = un ? v / float(height) : v;
+        float z = (un ? w : w * fd) - (linear ? 0.5f : 0.0f);
+        const float k0 = floor(z);
+        blend = linear ? z - k0 : 0.0f;
+        const float s0 = clamp(k0, 0.0f, fd - 1.0f), s1 = clamp(k0 + 1.0f, 0.0f, fd - 1.0f);
+        uv = float2((s0 * fw + x) / (fw * fd), y);
+        next = float2((s1 * fw + x) / (fw * fd), y);
+    }
+    float4 a = image.sample(q, uv, level(0.0f));
+    if (volume) {
+        const float4 b = image.sample(q, next, level(0.0f));
+        a = a + (b - a) * blend;
+    }
+    value = gcn_native_order(t, a);
     return true;
 #else
     return false;
