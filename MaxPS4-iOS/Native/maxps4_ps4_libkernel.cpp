@@ -545,6 +545,7 @@ constexpr Binding bindings[] = {
     {"sceNgs2RackGetVoiceHandle", "MwmHz8pAdAo", PS4KernelService::ngs2_voice_handle, "libSceNgs2"},
     {"sceNgs2SystemQueryBufferSize", "pgFAiLR5qT4", PS4KernelService::ngs2_system_query, "libSceNgs2"},
     {"sceNgs2RackQueryBufferSize", "0eFLVCfWVds", PS4KernelService::ngs2_rack_query, "libSceNgs2"},
+    {"sceNgs2SystemResetOption", "AQkj7C0f3PY", PS4KernelService::ngs2_reset_option, "libSceNgs2"},
     {"sceNgs2SystemRender", "i0VnXM-C9fc", PS4KernelService::ngs2_render, "libSceNgs2"},
     {"sceNgs2VoiceGetState", "-TOuuAQ-buE", PS4KernelService::ngs2_info, "libSceNgs2"},
     {"sceNgs2SystemGetInfo", "vU7TQ62pItw", PS4KernelService::ngs2_info, "libSceNgs2"},
@@ -643,6 +644,14 @@ constexpr Binding bindings[] = {
     {"sceAjmBatchJobRunBufferRa", "ElslOCpOIns", PS4KernelService::ajm_job_run, "libSceAjm"},
     {"sceAjmBatchStartBuffer", "fFFkk0xfGWs", PS4KernelService::ajm_batch_start, "libSceAjm"},
     {"sceAjmBatchWait", "-qLsfDAywIY", PS4KernelService::ajm_batch_wait, "libSceAjm"},
+    {"sceAjmBatchJobRunSplitBufferRa", "7jdAXK+2fMo", PS4KernelService::ajm_job_split, "libSceAjm"},
+    {"sceAjmBatchJobInlineBuffer", "stlghnic3Jc", PS4KernelService::ajm_job_inline, "libSceAjm"},
+    {"sceAjmInstanceCodecType", "diXjQNiMu-s", PS4KernelService::ajm_codec_type, "libSceAjm"},
+    // Batches run at once: nothing to cancel; AJM sees all of guest memory.
+    {"sceAjmBatchCancel", "NVDXiUesSbA", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmBatchErrorDump", "WfAiBW8Wcek", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmMemoryRegister", "bkRHEYG6lEM", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmMemoryUnregister", "pIpGiaYkHkM", PS4KernelService::succeed, "libSceAjm"},
     {"sceSaveDataSetupSaveDataMemory2", "oQySEUfgXRA", PS4KernelService::save_memory_setup2, "libSceSaveData"},
     {"sceSaveDataGetSaveDataMemory2", "QwOO7vegnV8", PS4KernelService::save_memory_get2, "libSceSaveData"},
     {"sceSaveDataSetSaveDataMemory2", "cduy9v4YmT4", PS4KernelService::save_memory_set2, "libSceSaveData"},
@@ -1249,6 +1258,7 @@ constexpr Binding bindings[] = {
     {"sceHttpGetMemoryPoolStats", "16sMmVuOvgU", PS4KernelService::pool_stats, "libSceHttp"},
     {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
     {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
+    {"sceNetGetMemoryPoolStats", "rMyh97BU5pY", PS4KernelService::pool_stats, "libSceNet"},
     {"sceHttpDeleteTemplate", "4I8vEpuEhZ8", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteConnection", "P6A3ytpsiYc", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteRequest", "qe7oZ+v4PWA", PS4KernelService::succeed, "libSceHttp"},
@@ -3431,6 +3441,16 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             return int64_t(ajm_.job_control(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0]));
         return int64_t(ajm_.job_run(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
     }
+    // RunSplitBufferRa(batch, instance, flags, AjmBuffer* inputs, count, AjmBuffer*
+    // outputs, then on the stack: count, sideband, sideband size, return address).
+    case S::ajm_job_split: {
+        uint64_t stack[3] = {};
+        if (!c.rsp || !memory_.read(c.rsp + 8, stack, sizeof stack)) return 0;
+        return int64_t(ajm_.job_run_split(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
+    }
+    case S::ajm_job_inline: return int64_t(ajm_.job_inline(c.rdi, c.rsi, c.rdx, c.rcx));
+    // InstanceCodecType(instance): the codec in an instance id's bits 14-18.
+    case S::ajm_codec_type: return int64_t((c.rdi >> 14) & 0x1f);
     case S::ajm_batch_start: return ajm_.batch_start(c.rsi, c.rdx, c.r9);
     // libSceAudio3d (maxps4_ps4_audio3d.h).
     case S::audio3d_initialize: return audio3d_.initialize(int64_t(c.rdi));
@@ -4098,6 +4118,15 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     // SystemQueryBufferSize(option, ContextBufferInfo*), RackQueryBufferSize(rack
     // id, option, ContextBufferInfo*): a 64 KiB host buffer (hostBufferSize at +8).
+    // SystemResetOption(OrbisNgs2SystemOption*): the defaults (shadPS4): 64
+    // bytes, no name or flags, 512 grain samples at most, 256, 48 kHz.
+    case S::ngs2_reset_option: {
+        if (!c.rdi) return int32_t(0x804A0080);
+        uint8_t option[64]{};
+        put_le(option, 0, sizeof option, 8);
+        put_le(option, 28, 512, 4); put_le(option, 32, 256, 4); put_le(option, 36, 48000, 4);
+        return memory_.write(c.rdi, option, sizeof option) ? 0 : int32_t(0x804A0080);
+    }
     case S::ngs2_system_query: case S::ngs2_rack_query: {
         const uint64_t info = service == S::ngs2_system_query ? c.rsi : c.rdx;
         if (!info) return int32_t(0x804A0230);

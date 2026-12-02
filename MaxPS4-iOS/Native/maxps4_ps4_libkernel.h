@@ -214,7 +214,8 @@ enum class PS4KernelService : uint32_t {
     audio3d_object_attributes, audio3d_bed_write, audio3d_bed_write2, audio3d_advance, audio3d_push, audio3d_flush,
     audio3d_queue_level, audio3d_attributes_supported, audio3d_out_open, audio3d_out_output, audio3d_out_outputs,
     audio3d_out_close,
-    main_soc_id, app_info, title_workaround, direct_type, pool_block_stats, debug_text, pad_class_information
+    main_soc_id, app_info, title_workaround, direct_type, pool_block_stats, debug_text, pad_class_information,
+    ngs2_reset_option, ajm_job_split, ajm_job_inline, ajm_codec_type
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

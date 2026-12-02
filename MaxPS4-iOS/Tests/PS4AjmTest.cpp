@@ -266,5 +266,27 @@ int main() {
     assert(memory.read(side, &s, sizeof s));
     assert(s.result == (PS4Ajm::result_codec_error | PS4Ajm::result_fatal) && s.internal != 0 && s.written == 0);
     assert(ajm.note().find(" · AT9 : ") != std::string::npos);
-    std::puts("PASS AJM AT9: superframes, partial input and room, gapless range and RIFF header, planar/S32/float, codec error");
+
+    // One batch: an inline buffer holding the configuration, a control job
+    // reading it from the batch, a run over split buffers (input in two parts,
+    // output in two); RESET in a run's flags is dropped, as the console's helpers do.
+    assert(memory.write(at9_in, at9.data(), at9.size()));
+    assert(memory.write(side_in, at9_config, 8));
+    const uint32_t split = create(2u << 3);
+    const uint64_t inline_end = ajm.job_inline(jobs, side_in, 8, ids + 8);
+    uint64_t copy = 0;
+    assert(inline_end == jobs + 16 && memory.read(ids + 8, &copy, 8) && copy == jobs + 8);
+    const uint64_t control_end = ajm.job_control(inline_end, split, initialize, copy, 8, side, 64);
+    const uint64_t second = 0x16000, inputs = 0x15400, outputs = 0x15440;
+    const uint64_t parts[8] = {at9_in, 100, at9_in + 100, at9.size() - 100, at9_out, 1000, second, 0x2000};
+    assert(memory.write(inputs, parts, 32) && memory.write(outputs, parts + 4, 32));
+    const uint64_t split_end = ajm.job_run_split(control_end, split, stream | multiple | reset, inputs, 2, outputs, 2, side, 64);
+    assert(split_end == control_end + 32 + 4 * 16);
+    assert(ajm.batch_start(jobs, split_end - jobs, ids + 4) == 0);
+    assert(memory.read(side, &m, sizeof m));
+    assert(m.result == PS4Ajm::result_partial_input && m.frames == 8 && m.consumed == 384 && m.written == 4096 && m.total == 1024);
+    std::vector<int16_t> joined(2048);
+    assert(memory.read(at9_out, joined.data(), 1000) && memory.read(second, reinterpret_cast<uint8_t*>(joined.data()) + 1000, 3096));
+    assert(joined == reference);
+    std::puts("PASS AJM AT9: superframes, partial input and room, gapless range and RIFF header, planar/S32/float, codec error, inline and split buffers");
 }

@@ -288,6 +288,11 @@ int main() {
         uint64_t size = 0;
         assert(call(S::ngs2_system_query, 0, 0x11520) == 0 && memory.read(0x11528, &size, 8) && size == 0x10000);
         assert(call(S::ngs2_rack_query, 0x1000, 0, 0x11520) == 0);
+        uint8_t option[64];
+        assert(call(S::ngs2_reset_option, 0x11c00) == 0 && memory.read(0x11c00, option, sizeof option));
+        assert(option[0] == 64 && get_le(option + 28, 4) == 512 && get_le(option + 32, 4) == 256 && get_le(option + 36, 4) == 48000);
+        assert(call(S::ngs2_reset_option, 0) == int32_t(0x804A0080));
+        assert(call(S::ajm_codec_type, (1u << 14) | 5) == 1 && call(S::ajm_codec_type, 7) == 0);
         uint8_t noise[64];
         std::memset(noise, 0xa5, sizeof(noise));
         assert(memory.write(0x11600, noise, sizeof(noise)));

@@ -4,11 +4,13 @@
 // LibAtrac9 (MIT, maxps4_atrac9.h). Call of Duty: Modern Warfare Remastered
 // plays its menu music and much of its sound through MP3.
 //
-// The batch helpers (sceAjmBatchJobRunBufferRa / ControlBufferRa) are HLE
-// too, so the batch the game builds is in MaxPS4's own compact layout and is
-// only read back here: sceAjmBatchStartBuffer runs it at once and
-// sceAjmBatchWait has nothing to wait for. A record is no larger than the
-// console's own job (the game sizes its batch buffer for those).
+// The batch helpers (sceAjmBatchJobRunBufferRa, RunSplitBufferRa,
+// ControlBufferRa, InlineBuffer) are HLE too, so the batch the game builds is
+// in MaxPS4's own compact layout and is only read back here:
+// sceAjmBatchStartBuffer runs it at once and sceAjmBatchWait has nothing to
+// wait for. A record is no larger than the console's own job (the game sizes
+// its batch buffer for those). As the console's helpers do, a run job keeps
+// only its run and sideband flags (no RESET, INITIALIZE or RESAMPLE).
 //
 // Job flags (u64): version 0-2, codec 3-10, run flags 11-12 (GET_CODEC_INFO,
 // MULTIPLE_FRAMES), control flags 13-15 (RESET, INITIALIZE, RESAMPLE),
@@ -97,7 +99,7 @@ public:
     uint64_t job_run(uint64_t position, uint32_t instance, uint64_t flags, uint64_t input, uint64_t input_size,
                      uint64_t output, uint64_t output_size, uint64_t sideband, uint64_t sideband_size) {
         RunRecord r{};
-        r.magic_kind = magic | kind_run; r.instance = instance; r.flags = flags;
+        r.magic_kind = magic | kind_run; r.instance = instance; r.flags = flags & run_flags_mask;
         r.input = input; r.output = output; r.sideband = sideband;
         r.input_size = uint32_t(std::min<uint64_t>(input_size, UINT32_MAX));
         r.output_size = uint32_t(std::min<uint64_t>(output_size, UINT32_MAX));
@@ -113,6 +115,37 @@ public:
         r.sideband_out_size = uint32_t(std::min<uint64_t>(sideband_out_size, UINT32_MAX));
         return position && memory_.write(position, &r, sizeof r) ? position + sizeof r : 0;
     }
+    // RunSplitBufferRa: the input and output in several buffers, AjmBuffer
+    // arrays (address, size) the record keeps: a 32-byte head, 16 bytes a
+    // buffer, as the console's job (8 bytes of job, flags and 16 a buffer,
+    // sideband and return address).
+    uint64_t job_run_split(uint64_t position, uint32_t instance, uint64_t flags, uint64_t inputs, uint64_t input_count,
+                           uint64_t outputs, uint64_t output_count, uint64_t sideband, uint64_t sideband_size) {
+        if (!position || input_count > 64 || output_count > 64) return 0;
+        SplitRecord r{};
+        r.magic_kind = magic | kind_split; r.instance = instance; r.flags = flags & run_flags_mask;
+        r.sideband = sideband; r.sideband_size = uint32_t(std::min<uint64_t>(sideband_size, UINT32_MAX));
+        r.inputs = uint16_t(input_count); r.outputs = uint16_t(output_count);
+        std::vector<uint8_t> buffers((input_count + output_count) * 16);
+        if (input_count && !memory_.read(inputs, buffers.data(), input_count * 16)) return 0;
+        if (output_count && !memory_.read(outputs, buffers.data() + input_count * 16, output_count * 16)) return 0;
+        if (!memory_.write(position, &r, sizeof r)) return 0;
+        if (!buffers.empty() && !memory_.write(position + sizeof r, buffers.data(), buffers.size())) return 0;
+        return position + sizeof r + buffers.size();
+    }
+    // InlineBuffer(position, data, size, const void** copy): the data copied
+    // into the batch (sideband input for a later job), 8-byte aligned.
+    uint64_t job_inline(uint64_t position, uint64_t data, uint64_t size, uint64_t copy_out) {
+        if (!position || size > (1u << 16)) return 0;
+        const uint32_t aligned = uint32_t((size + 7) & ~uint64_t(7));
+        const uint32_t head[2] = {magic | kind_inline, aligned};
+        std::vector<uint8_t> bytes(aligned, 0);
+        if (size && !memory_.read(data, bytes.data(), size_t(size))) return 0;
+        if (!memory_.write(position, head, sizeof head) || (aligned && !memory_.write(position + 8, bytes.data(), aligned))) return 0;
+        const uint64_t copy = position + 8;
+        if (copy_out) memory_.write(copy_out, &copy, 8);
+        return position + 8 + aligned;
+    }
     // BatchStartBuffer(context, batch, size, priority, AjmBatchError*, u32* id).
     int64_t batch_start(uint64_t batch, uint64_t size, uint64_t batch_id_out) {
         if (!batch || size > (1u << 20)) return error_invalid_parameter;
@@ -125,10 +158,20 @@ public:
             if ((head & ~0xffu) != magic) break; // not one of ours: the end
             if ((head & 0xff) == kind_run && at + sizeof(RunRecord) <= bytes.size()) {
                 RunRecord r; std::memcpy(&r, bytes.data() + at, sizeof r);
-                run(r); at += sizeof r; ++jobs_;
+                run(run_job(r)); at += sizeof r; ++jobs_;
             } else if ((head & 0xff) == kind_control && at + sizeof(ControlRecord) <= bytes.size()) {
                 ControlRecord r; std::memcpy(&r, bytes.data() + at, sizeof r);
                 control(r); at += sizeof r; ++jobs_;
+            } else if ((head & 0xff) == kind_split && at + sizeof(SplitRecord) <= bytes.size()) {
+                SplitRecord r; std::memcpy(&r, bytes.data() + at, sizeof r);
+                const size_t buffers = (size_t(r.inputs) + r.outputs) * 16;
+                if (bytes.size() - at - sizeof r < buffers) break;
+                run(split_job(r, bytes.data() + at + sizeof r)); at += sizeof r + buffers; ++jobs_;
+            } else if ((head & 0xff) == kind_inline && at + 8 <= bytes.size()) {
+                uint32_t length = 0;
+                std::memcpy(&length, bytes.data() + at + 4, 4);
+                if (bytes.size() - at - 8 < length) break;
+                at += 8 + length;
             } else break;
         }
         const uint32_t id = ++batches_;
@@ -157,7 +200,10 @@ public:
     }
 
 private:
-    static constexpr uint32_t magic = 0x414a4d00u, kind_run = 1, kind_control = 2;
+    static constexpr uint32_t magic = 0x414a4d00u, kind_run = 1, kind_control = 2, kind_split = 3, kind_inline = 4;
+    // A run job's flags as the console's helpers keep them: sideband (45-47),
+    // run (11-12), codec and revision (0-10).
+    static constexpr uint64_t run_flags_mask = 0x0000e00000001fffull;
     struct RunRecord {
         uint32_t magic_kind, instance; uint64_t flags, input, output, sideband;
         uint32_t input_size, output_size, sideband_size, pad;
@@ -166,7 +212,68 @@ private:
         uint32_t magic_kind, instance; uint64_t flags, sideband_in, sideband_out;
         uint32_t sideband_in_size, sideband_out_size;
     };
-    static_assert(sizeof(RunRecord) == 56 && sizeof(ControlRecord) == 40);
+    struct SplitRecord {
+        uint32_t magic_kind, instance; uint64_t flags, sideband;
+        uint32_t sideband_size; uint16_t inputs, outputs;
+    };
+    static_assert(sizeof(RunRecord) == 56 && sizeof(ControlRecord) == 40 && sizeof(SplitRecord) == 32);
+    // A run job as decoding sees it: the input read (from one buffer or
+    // several), the output buffers to fill in order.
+    struct Job {
+        uint32_t instance = 0, sideband_size = 0, input_size = 0, output_size = 0;
+        uint64_t flags = 0, sideband = 0;
+        bool readable = true;
+        std::vector<uint8_t> input;
+        std::vector<std::pair<uint64_t, size_t>> outputs;
+    };
+    static constexpr size_t input_limit = 16u << 20, output_limit = 64u << 20;
+    Job run_job(const RunRecord& r) {
+        Job job;
+        job.instance = r.instance; job.flags = r.flags; job.sideband = r.sideband; job.sideband_size = r.sideband_size;
+        job.input_size = r.input_size; job.output_size = r.output_size;
+        job.input.resize(std::min<size_t>(r.input_size, input_limit));
+        job.readable = job.input.empty() || memory_.read(r.input, job.input.data(), job.input.size());
+        job.outputs.push_back({r.output, std::min<size_t>(r.output_size, output_limit)});
+        return job;
+    }
+    Job split_job(const SplitRecord& r, const uint8_t* buffers) {
+        Job job;
+        job.instance = r.instance; job.flags = r.flags; job.sideband = r.sideband; job.sideband_size = r.sideband_size;
+        size_t output_total = 0;
+        for (size_t i = 0; i < size_t(r.inputs) + r.outputs; ++i) {
+            uint64_t address = 0, size = 0;
+            std::memcpy(&address, buffers + 16 * i, 8);
+            std::memcpy(&size, buffers + 16 * i + 8, 8);
+            if (i < r.inputs) {
+                const size_t take = size_t(std::min<uint64_t>(size, input_limit - job.input.size()));
+                const size_t at = job.input.size();
+                job.input.resize(at + take);
+                if (take && !memory_.read(address, job.input.data() + at, take)) job.readable = false;
+            } else {
+                const size_t take = size_t(std::min<uint64_t>(size, output_limit - output_total));
+                job.outputs.push_back({address, take});
+                output_total += take;
+            }
+        }
+        job.input_size = uint32_t(job.input.size()); job.output_size = uint32_t(output_total);
+        return job;
+    }
+    static size_t output_room(const Job& job) {
+        size_t room = 0;
+        for (const auto& o : job.outputs) room += o.second;
+        return room;
+    }
+    // The PCM across the job's output buffers, in order.
+    bool scatter(const Job& job, const std::vector<uint8_t>& output) {
+        size_t at = 0;
+        for (const auto& o : job.outputs) {
+            if (at == output.size()) break;
+            const size_t n = std::min(o.second, output.size() - at);
+            if (!memory_.write(o.first, output.data() + at, n)) return false;
+            at += n;
+        }
+        return true;
+    }
     // AjmSidebandGaplessDecode: total samples (0: no end), samples to skip at
     // the start, samples skipped.
     struct Gapless { uint32_t total = 0; uint16_t skip = 0, skipped = 0; };
@@ -323,7 +430,7 @@ private:
         describe(in, s);
         write_sideband(r.sideband_out, r.sideband_out_size, r.flags, s);
     }
-    void run(const RunRecord& r) {
+    void run(const Job& r) {
         Sideband s;
         ++runs_;
         auto found = instances_.find(r.instance);
@@ -331,9 +438,9 @@ private:
         Instance& in = *found->second;
         if (in.codec == 1) { run_at9(r, in); return; }
         const bool multiple = r.flags >> 12 & 1;
-        const size_t input_size = std::min<size_t>(r.input_size, 16u << 20), output_size = std::min<size_t>(r.output_size, 64u << 20);
-        std::vector<uint8_t> input(input_size);
-        if (input_size && !memory_.read(r.input, input.data(), input_size)) {
+        const std::vector<uint8_t>& input = r.input;
+        const size_t input_size = input.size(), output_size = output_room(r);
+        if (!r.readable) {
             s.result = result_invalid_data; write_sideband(r.sideband, r.sideband_size, r.flags, s); return;
         }
         const size_t sample_bytes = in.format == 0 ? 2 : 4;
@@ -372,7 +479,7 @@ private:
             ++s.frames;
             if (!multiple) break;
         }
-        if (!output.empty() && !memory_.write(r.output, output.data(), output.size())) s.result |= result_invalid_data;
+        if (!output.empty() && !scatter(r, output)) s.result |= result_invalid_data;
         // A frame decoded is not a partial input: only "no frame at all" is.
         if (s.frames) s.result &= ~result_partial_input;
         s.consumed = int32_t(consumed); s.written = int32_t(output.size()); s.total = in.total;
@@ -412,14 +519,13 @@ private:
             p += length;
         }
     }
-    void run_at9(const RunRecord& r, Instance& in) {
+    void run_at9(const Job& r, Instance& in) {
         Sideband s;
         ++runs_; ++at9_runs_;
-        if (r.flags >> 13 & 1) reset(in); // RESET
         const bool multiple = r.flags >> 12 & 1;
-        const size_t input_size = std::min<size_t>(r.input_size, 16u << 20), output_size = std::min<size_t>(r.output_size, 64u << 20);
-        std::vector<uint8_t> input(input_size);
-        if (input_size && !memory_.read(r.input, input.data(), input_size)) {
+        const std::vector<uint8_t>& input = r.input;
+        const size_t input_size = input.size(), output_size = output_room(r);
+        if (!r.readable) {
             s.result = result_invalid_data; describe(in, s); write_sideband(r.sideband, r.sideband_size, r.flags, s); return;
         }
         const size_t sample_bytes = in.format == 0 ? 2 : 4;
@@ -481,7 +587,7 @@ private:
             }
             if (!multiple) break;
         }
-        if (!output.empty() && !memory_.write(r.output, output.data(), output.size())) s.result |= result_invalid_data;
+        if (!output.empty() && !scatter(r, output)) s.result |= result_invalid_data;
         s.consumed = int32_t(consumed); s.written = int32_t(output.size());
         describe(in, s);
         write_sideband(r.sideband, r.sideband_size, r.flags, s);
