@@ -1,11 +1,16 @@
 // libSceAjm MP3 runs (maxps4_ps4_ajm.h): an output buffer sized for one
 // frame of the stream as it is (mono here) decodes that frame, and runs
-// report the room they lacked.
+// report the room they lacked. AT9 runs: whole superframes, partial input
+// and room, the gapless range (set by a control job or a RIFF header),
+// planar and S32/float output, corrupt frames.
 #include "../Native/maxps4_ps4_ajm.h"
+#include "../Native/maxps4_atrac9.h"
 #include "GuestELFFixture.h"
 
 #include <cassert>
+#include <cmath>
 #include <cstdio>
+#include <vector>
 
 using namespace maxps4;
 
@@ -61,10 +66,52 @@ static const uint8_t mono_mp3[] = {
     0xba,0xc6,0x0d,0x63,0xc2,0x60,0x68,0x17,0xc6,0xe6,0xe9,0xb5,0x32,0x0f,0x08,0x2d,0xcc,0x9e,0x09,0x40,0x4a,0x3e,0x3d,0x6b,
     0xa7,0xba,0xdd,0x72,0xbf,0xd7,0x63,0x13,0xfd,0x7b,0x08,0x68,0xff,0xfe,0xdf,0xf4,0x7f,0xb3,0x4a,0x2d,0x67,0xd3,0x00,0x00,};
 
+// One ATRAC9 frame (stereo, 24 kHz, 128 samples), made by a fuzzer, not
+// music: configuration FE 44 05 F0, 48-byte frames, 4 to a 192-byte superframe.
+static const uint8_t at9_config[8] = {0xfe, 0x44, 0x05, 0xf0, 0, 0, 0, 0};
+static const uint8_t at9_frame[44] = {
+    0x00,0x09,0x04,0x00,0x06,0x00,0x00,0x00,0x00,0x00,0x3b,0x00,0x00,0x1f,0x00,0x00,0x3b,0x00,0xd4,0xd4,0x17,0x60,
+    0x38,0x55,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x2a,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00};
+
+// Two superframes: the frame, the same bytes three times marked "not first in
+// its superframe", then 16 bytes of padding.
+static std::vector<uint8_t> at9_stream() {
+    std::vector<uint8_t> stream;
+    for (size_t super = 1; super <= 2; ++super) {
+        for (int f = 0; f < 4; ++f) {
+            const size_t at = stream.size();
+            stream.insert(stream.end(), at9_frame, at9_frame + sizeof at9_frame);
+            if (f) stream[at] |= 0x80;
+        }
+        stream.resize(super * 192, 0);
+    }
+    return stream;
+}
+
+// The stream's 8 frames decoded with LibAtrac9 directly: S16, interleaved.
+static std::vector<int16_t> at9_reference(const std::vector<uint8_t>& stream) {
+    namespace at = maxps4::atrac9;
+    auto handle = std::make_unique<at::Atrac9Handle>();
+    uint8_t config[4] = {at9_config[0], at9_config[1], at9_config[2], at9_config[3]};
+    assert(at::InitDecoder(handle.get(), config, 16) == at::ERR_SUCCESS);
+    std::vector<int16_t> pcm;
+    for (size_t super = 0; super < stream.size(); super += 192) {
+        size_t at = super;
+        for (int f = 0; f < 4; ++f) {
+            int16_t frame[256];
+            int used = 0;
+            assert(at::Decode(handle.get(), stream.data() + at, int(stream.size() - at), reinterpret_cast<unsigned char*>(frame), &used) == at::ERR_SUCCESS);
+            at += size_t(used);
+            pcm.insert(pcm.end(), frame, frame + 256);
+        }
+    }
+    return pcm;
+}
+
 int main() {
     GuestELF image;
     auto elf = guest_test::elf(40, 2, true);
-    guest_test::put(elf, 8192, 160, 8);
+    guest_test::put(elf, 0x8000, 160, 8);
     assert(image.load(elf.data(), elf.size(), 6) == 0);
     PS4GuestMemory memory(image);
     PS4Ajm ajm(memory);
@@ -90,4 +137,134 @@ int main() {
     const std::string note = ajm.note();
     assert(note.find("2 lancements, 1 sans trame (1 place insuffisante") == 0);
     std::puts("PASS AJM MP3: mono frame into a one-frame buffer, room reported, run outcomes");
+
+    // AT9.
+    const uint64_t at9_in = 0x12000, at9_out = 0x13000, side = 0x15000, side_in = 0x15100, jobs = 0x15200;
+    const std::vector<uint8_t> at9 = at9_stream();
+    const std::vector<int16_t> reference = at9_reference(at9);
+    bool sound = false;
+    for (int16_t v : reference) sound |= v != 0;
+    assert(at9.size() == 384 && reference.size() == 8 * 256 && sound);
+    assert(memory.write(at9_in, at9.data(), at9.size()));
+    assert(ajm.instance_create(2, 0, ids) == PS4Ajm::error_invalid_parameter); // AAC: not decoded
+    const uint64_t multiple = 1ull << 12, info = 1ull << 11, reset = 1ull << 13, initialize = 1ull << 14,
+        gapless = 1ull << 45, format = 1ull << 46;
+    auto create = [&](uint64_t flags) {
+        uint32_t id = 0;
+        assert(ajm.instance_create(1, flags, ids) == 0);
+        assert(memory.read(ids, &id, 4));
+        return id;
+    };
+    auto run = [&](uint32_t id, uint64_t flags, uint64_t input, size_t input_size, size_t output_size) {
+        const uint64_t e = ajm.job_run(jobs, id, flags, input, input_size, at9_out, output_size, side, 64);
+        assert(ajm.batch_start(jobs, e - jobs, ids + 4) == 0);
+    };
+    auto control = [&](uint32_t id, uint64_t flags, const void* params, size_t params_size) {
+        if (params_size) assert(memory.write(side_in, params, params_size));
+        const uint64_t e = ajm.job_control(jobs, id, flags, side_in, params_size, side, 64);
+        assert(ajm.batch_start(jobs, e - jobs, ids + 4) == 0);
+    };
+    auto decoded = [&](size_t values) {
+        std::vector<int16_t> pcm(values);
+        assert(memory.read(at9_out, pcm.data(), values * 2));
+        return pcm;
+    };
+    auto slice = [&](size_t first, size_t values) {
+        return std::vector<int16_t>(reference.begin() + ptrdiff_t(first), reference.begin() + ptrdiff_t(first + values));
+    };
+    const uint32_t a = create(2u << 3); // stereo, S16
+    run(a, stream, at9_in, 192, 4096);
+    assert(memory.read(side, &s, sizeof s));
+    assert(s.result == PS4Ajm::result_not_initialized && s.consumed == 0 && s.written == 0);
+    // INITIALIZE: the configuration; format and codec info come back.
+    control(a, initialize | format | info, at9_config, 8);
+    struct { int32_t result, internal; uint32_t format[6], info[4]; } c{};
+    assert(memory.read(side, &c, sizeof c));
+    assert(c.result == 0 && c.format[0] == 2 && c.format[1] == 3 && c.format[2] == 24000 && c.format[3] == 0 && c.format[4] == 72000);
+    assert(c.info[0] == 192 && c.info[1] == 4 && c.info[2] == 192 && c.info[3] == 128);
+    // Multiple frames: both superframes, their padding skipped, then the input runs out.
+    struct { int32_t result, internal, consumed, written; uint64_t total; uint32_t frames, reserved; } m{};
+    run(a, stream | multiple, at9_in, at9.size(), 8192);
+    assert(memory.read(side, &m, sizeof m));
+    assert(m.result == PS4Ajm::result_partial_input && m.frames == 8 && m.consumed == 384 && m.written == 4096 && m.total == 1024);
+    assert(decoded(reference.size()) == reference);
+    // Less than the superframe's bytes, then less room than a frame: nothing done.
+    control(a, reset, nullptr, 0);
+    run(a, stream, at9_in, 100, 8192);
+    assert(memory.read(side, &s, sizeof s));
+    assert(s.result == PS4Ajm::result_partial_input && s.consumed == 0 && s.written == 0);
+    run(a, stream, at9_in, 192, 511);
+    assert(memory.read(side, &s, sizeof s));
+    assert(s.result == PS4Ajm::result_not_enough_room && s.consumed == 0 && s.written == 0);
+    // A gapless range of 200 samples: frame 0 whole, 72 of frame 1, the rest
+    // of the superframe decoded and dropped.
+    const uint32_t range[2] = {200, 0};
+    control(a, gapless, range, 8);
+    assert(memory.read(side, &s, 8) && s.result == 0);
+    run(a, stream, at9_in, 192, 8192);
+    assert(memory.read(side, &s, sizeof s));
+    assert(s.result == 0 && s.consumed == 44 && s.written == 512 && s.total == 128);
+    assert(decoded(256) == slice(0, 256));
+    struct { int32_t result, internal, consumed, written; uint64_t total; uint32_t total_left; uint16_t skip, skipped; } g{};
+    run(a, stream | gapless, at9_in + 44, 148, 8192);
+    assert(memory.read(side, &g, sizeof g));
+    assert(g.result == 0 && g.consumed == 148 && g.written == 288 && g.total == 200);
+    assert(g.total_left == 0 && g.skip == 0 && g.skipped == 56);
+    assert(decoded(144) == slice(256, 144));
+    // A total below what was decoded is refused.
+    const uint32_t shorter[2] = {100, 0};
+    control(a, gapless, shorter, 8);
+    assert(memory.read(side, &s, 8) && s.result == PS4Ajm::result_invalid_parameter);
+
+    // A RIFF header (instance codec flag 0): its fmt chunk initializes, its
+    // fact chunk's 300 samples and 64-sample delay are the gapless range.
+    std::vector<uint8_t> riff = {'R','I','F','F', 0,0,0,0, 'W','A','V','E', 'f','m','t',' ', 52,0,0,0};
+    std::vector<uint8_t> fmt(52, 0);
+    const uint8_t guid[16] = {0xd2,0x42,0xe1,0x47,0xba,0x36,0x8d,0x4d,0x88,0xfc,0x61,0x65,0x4f,0x8c,0x83,0x6c};
+    fmt[0] = 0xfe; fmt[1] = 0xff; fmt[2] = 2;
+    std::memcpy(&fmt[24], guid, 16);
+    std::memcpy(&fmt[44], at9_config, 4);
+    riff.insert(riff.end(), fmt.begin(), fmt.end());
+    const uint8_t fact[20] = {'f','a','c','t', 12,0,0,0, 0x2c,0x01,0,0, 64,0,0,0, 64,0,0,0};
+    riff.insert(riff.end(), fact, fact + sizeof fact);
+    const uint8_t data_chunk[8] = {'d','a','t','a', 0x80,0x01,0,0};
+    riff.insert(riff.end(), data_chunk, data_chunk + sizeof data_chunk);
+    riff.insert(riff.end(), at9.begin(), at9.end());
+    assert(memory.write(at9_in, riff.data(), riff.size()));
+    const uint32_t b = create((2u << 3) | (1ull << 32));
+    run(b, stream | multiple, at9_in, riff.size(), 8192);
+    assert(memory.read(side, &m, sizeof m));
+    assert(m.result == PS4Ajm::result_partial_input && m.consumed == int32_t(riff.size()) && m.written == 1200 && m.total == 300 && m.frames == 8);
+    assert(decoded(600) == slice(128, 600));
+    assert(memory.write(at9_in, at9.data(), at9.size()));
+
+    // Planar output (codec flag 8), then S32 and float.
+    const uint32_t planar = create((2u << 3) | (1ull << 40));
+    control(planar, initialize, at9_config, 8);
+    run(planar, stream, at9_in, 192, 8192);
+    const std::vector<int16_t> channels = decoded(256);
+    for (size_t i = 0; i < 128; ++i) assert(channels[i] == reference[2 * i] && channels[128 + i] == reference[2 * i + 1]);
+    for (uint32_t sample_format = 1; sample_format <= 2; ++sample_format) {
+        const uint32_t wide = create((2u << 3) | (sample_format << 7));
+        control(wide, initialize, at9_config, 8);
+        run(wide, stream, at9_in, 192, 8192);
+        assert(memory.read(side, &s, sizeof s) && s.result == 0 && s.written == 1024);
+        std::vector<uint8_t> raw(1024);
+        assert(memory.read(at9_out, raw.data(), raw.size()));
+        for (size_t i = 0; i < 256; ++i) {
+            double value;
+            if (sample_format == 1) { int32_t v; std::memcpy(&v, &raw[i * 4], 4); value = v / 65536.0; }
+            else { float v; std::memcpy(&v, &raw[i * 4], 4); value = double(v) * 32768.0; }
+            assert(std::fabs(value - reference[i]) <= 1.0);
+        }
+    }
+    // A corrupt frame (all zero bytes): a fatal codec error, LibAtrac9's status kept.
+    const std::vector<uint8_t> zeros(192, 0);
+    assert(memory.write(at9_in, zeros.data(), zeros.size()));
+    control(a, reset, nullptr, 0);
+    run(a, stream, at9_in, 192, 8192);
+    assert(memory.read(side, &s, sizeof s));
+    assert(s.result == (PS4Ajm::result_codec_error | PS4Ajm::result_fatal) && s.internal != 0 && s.written == 0);
+    assert(ajm.note().find(" · AT9 : ") != std::string::npos);
+    std::puts("PASS AJM AT9: superframes, partial input and room, gapless range and RIFF header, planar/S32/float, codec error");
 }

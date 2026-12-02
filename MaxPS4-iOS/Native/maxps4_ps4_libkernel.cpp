@@ -2,6 +2,8 @@
 #define MINIMP3_IMPLEMENTATION
 #define MINIMP3_NO_SIMD
 #include "minimp3.h"
+// and its ATRAC9 decoder (LibAtrac9, maxps4_atrac9.h).
+#include "maxps4_atrac9.h"
 #include "maxps4_ps4_libkernel.h"
 #include "maxps4_fex_runtime.h"
 #include "maxps4_ps4_kernel_path.h"
@@ -28,6 +30,57 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <vector>
+
+namespace maxps4 {
+namespace {
+// PCM out of LibAtrac9's double samples (16-bit scale): S16 as LibAtrac9
+// rounds them, S32 at full scale, float in [-1, 1).
+class At9Decoder final : public PS4At9Decoder {
+public:
+    atrac9::Atrac9Handle handle{};
+    uint32_t decode(const uint8_t* in, size_t size, uint32_t format, bool planar, uint8_t* out, size_t& used) override {
+        atrac9::BitReaderCxt reader;
+        atrac9::InitBitReaderCxt(&reader, in, int(std::min<size_t>(size, 1u << 28)));
+        const atrac9::At9Status status = atrac9::DecodeFrame(&handle.Frame, &reader);
+        if (status != atrac9::ERR_SUCCESS) return uint32_t(status);
+        used = size_t(reader.Position / 8);
+        const size_t samples = size_t(handle.Config.FrameSamples), count = size_t(handle.Config.ChannelCount);
+        for (size_t c = 0; c < count; ++c) {
+            const double* pcm = handle.Frame.Channels[c]->Pcm;
+            for (size_t i = 0; i < samples; ++i) {
+                const size_t index = planar ? c * samples + i : i * count + c;
+                const double x = pcm[i] == pcm[i] ? pcm[i] : 0.0;
+                if (format == 0) {
+                    const int16_t v = int16_t(atrac9::Round(std::clamp(x, -32768.0, 32767.0)));
+                    std::memcpy(out + index * 2, &v, 2);
+                } else if (format == 1) {
+                    const int32_t v = int32_t(std::llround(std::clamp(x * 65536.0, -2147483648.0, 2147483647.0)));
+                    std::memcpy(out + index * 4, &v, 4);
+                } else {
+                    const float v = float(x / 32768.0);
+                    std::memcpy(out + index * 4, &v, 4);
+                }
+            }
+        }
+        return 0;
+    }
+};
+} // namespace
+
+std::unique_ptr<PS4At9Decoder> PS4At9Decoder::create(const uint8_t config[4]) {
+    auto decoder = std::make_unique<At9Decoder>();
+    uint8_t bytes[4];
+    std::memcpy(bytes, config, 4);
+    if (atrac9::InitDecoder(&decoder->handle, bytes, 16) != atrac9::ERR_SUCCESS) return nullptr;
+    const atrac9::ConfigData& c = decoder->handle.Config;
+    decoder->channels = uint32_t(c.ChannelCount);
+    decoder->rate = uint32_t(c.SampleRate);
+    decoder->frame_samples = uint32_t(c.FrameSamples);
+    decoder->frames_in_superframe = uint32_t(c.FramesPerSuperframe);
+    decoder->superframe_bytes = uint32_t(c.SuperframeBytes);
+    return decoder;
+}
+} // namespace maxps4
 
 namespace maxps4::ps4 {
 Error host_error(int e) {
@@ -3275,7 +3328,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::save_progress: case S::save_memory_setup: case S::save_memory_get: case S::save_memory_set:
     case S::save_memory_setup2: case S::save_memory_get2: case S::save_memory_set2:
         return save_service(service, c);
-    // libSceAjm (MP3, maxps4_ps4_ajm.h). The Ra job helpers take their last
+    // libSceAjm (MP3 and AT9, maxps4_ps4_ajm.h). The Ra job helpers take their last
     // arguments on the stack (7th at RSP+8) and return the batch's new end.
     case S::ajm_initialize: return ajm_.initialize(c.rsi);
     case S::ajm_finalize: ajm_.reset(); return 0;
