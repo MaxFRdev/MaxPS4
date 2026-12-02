@@ -991,6 +991,8 @@ constexpr Binding bindings[] = {
     {"sceKernelMemoryPoolDecommit", "LXo1tpFqJGs", PS4KernelService::pool_decommit},
     {"sceKernelMemoryPoolExpand", "qCSfqDILlns", PS4KernelService::pool_expand},
     {"sceKernelMemoryPoolBatch", "YN878uKRBbE", PS4KernelService::pool_batch},
+    {"kqueue", "nh2IFMgKTv8", PS4KernelService::posix_kqueue, "libkernel", true},
+    {"kevent", "RW-GEfpnsqg", PS4KernelService::posix_kevent, "libkernel", true},
     // No network: every socket call fails as if the protocol were unsupported.
     {"accept", "3e+4Iv7IJ8U", PS4KernelService::net_unavailable, "libkernel", true},
     {"bind", "KuOmgKoqCdY", PS4KernelService::net_unavailable, "libkernel", true},
@@ -3803,6 +3805,53 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::user_event_add: case S::user_event_add_edge:
         return kernel_error(threads_.user_event_add(c.rdi, signed32(c.rsi), service == S::user_event_add_edge));
     case S::user_event_delete: return kernel_error(threads_.user_event_delete(c.rdi, signed32(c.rsi)));
+    // kqueue(): the queue's handle is the descriptor.
+    case S::posix_kqueue: {
+        uint64_t handle = 0;
+        const Error e = threads_.equeue_open(handle);
+        return e ? kernel_error(e) : int64_t(handle);
+    }
+    // kevent(kq, changelist, nchanges, eventlist, nevents, timeout): each
+    // change (32 bytes: u64 ident, s16 filter, u16 flags, u32 fflags, s64
+    // data, u64 udata) first, as shadPS4 applies them: EVFILT_USER (-11)
+    // added (EV_ADD 1, EV_CLEAR 0x20 edge), deleted (EV_DELETE 2) or
+    // triggered (NOTE_TRIGGER 0x1000000, udata kept); EVFILT_TIMER (-7) added
+    // every `data` ms or deleted; other filters left alone. Then up to
+    // nevents events, waiting until timeout (null: no limit). The count.
+    case S::posix_kevent: {
+        const int64_t changes = int64_t(c.rdx), wanted = int64_t(c.r8);
+        if (changes < 0 || wanted < 0 || (changes && !c.rsi)) return kernel_error(inval);
+        for (int64_t k = 0; k < changes; ++k) {
+            uint8_t e[32];
+            if (c.rsi > UINT64_MAX - uint64_t(k) * 32 - 31 || !memory_.read(c.rsi + uint64_t(k) * 32, e, sizeof e))
+                return kernel_error(fault);
+            const uint64_t ident = get_le(e, 8), data = get_le(e + 16, 8), udata = get_le(e + 24, 8);
+            const int16_t filter = int16_t(get_le(e + 8, 2));
+            const uint32_t flags = uint32_t(get_le(e + 10, 2)), fflags = uint32_t(get_le(e + 12, 4));
+            Error result = ok;
+            if (filter == -11) {
+                if (flags & 1) result = threads_.user_event_add(c.rdi, int32_t(ident), (flags & 0x20) != 0);
+                if (result == ok && (flags & 2)) result = threads_.user_event_delete(c.rdi, int32_t(ident));
+                if (result == ok && (fflags & 0x1000000)) result = threads_.user_event_trigger(c.rdi, int32_t(ident), udata);
+            } else if (filter == -7) {
+                if (flags & 1) result = threads_.timer_event_add(c.rdi, int32_t(ident), std::max<uint64_t>(data, 1) * 1000000, udata, false);
+                if (result == ok && (flags & 2)) result = threads_.timer_event_delete(c.rdi, int32_t(ident), false);
+            }
+            if (result != ok) return kernel_error(result);
+        }
+        if (!wanted) return 0;
+        int64_t micros = -1;
+        if (c.r9) {
+            uint8_t spec[16];
+            if (!memory_.read(c.r9, spec, sizeof spec)) return kernel_error(fault);
+            const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+            if (seconds < 0 || nanos < 0 || nanos >= 1000000000) return kernel_error(inval);
+            micros = std::min<int64_t>(seconds, 86400 * 365) * 1000000 + nanos / 1000;
+        }
+        int32_t returned = 0;
+        const Error e = threads_.kevent_wait(c.rdi, c.rcx, int32_t(std::min<int64_t>(wanted, INT32_MAX)), micros, returned);
+        return e ? kernel_error(e) : returned;
+    }
     // AddTimerEvent(queue, id, usec, udata); AddHRTimerEvent(queue, id, const timespec*, udata).
     case S::timer_event_add: return kernel_error(threads_.timer_event_add(c.rdi, signed32(c.rsi), uint64_t(uint32_t(c.rdx)) * 1000, c.rcx, false));
     case S::hrtimer_event_add: {

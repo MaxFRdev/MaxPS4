@@ -760,29 +760,43 @@ Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
     uint8_t wire_timeout[4]{};
     if (timeout && !memory_.read(timeout, wire_timeout, 4)) return fault;
     const uint64_t micros = get_le(wire_timeout, 4);
-    auto ready = [&] {
-        return interrupted_ || queue->token != handle ||
-            std::any_of(queue->events.begin(), queue->events.end(),
-                [](const Event& e) { return e.used && e.triggered; });
-    };
     // Timers are triggered when due: the wait sleeps until the earliest, or
     // the caller's timeout, whichever comes first.
     const auto deadline = timeout ? std::chrono::steady_clock::now() + std::chrono::microseconds(micros)
                                   : std::chrono::steady_clock::time_point::max();
-    for (auto due = fire_timers(*queue); !ready() && std::chrono::steady_clock::now() < deadline; due = fire_timers(*queue)) {
-        const auto wake = std::min(deadline, due);
-        if (wake == std::chrono::steady_clock::time_point::max()) changed_.wait(lock);
-        else changed_.wait_until(lock, wake);
-        if (queue->token != handle) break;
-    }
+    wait_events(lock, *queue, handle, deadline);
     if (!write_output(output, 0, 4)) return fault;
     if (interrupted_) return intr;
     if (queue->token != handle) return badf;
+    size_t returned = 0;
+    const Error collected = collect_events(*queue, events, count, returned);
+    if (collected != ok) return collected;
+    if (!returned) return timedout;
+    if (!write_output(output, returned, 4)) return fault;
+    consume_events(*queue, returned);
+    return ok;
+}
+void PS4Threads::wait_events(std::unique_lock<std::mutex>& lock, Equeue& queue, uint64_t handle,
+                             std::chrono::steady_clock::time_point deadline) {
+    auto ready = [&] {
+        return interrupted_ || queue.token != handle ||
+            std::any_of(queue.events.begin(), queue.events.end(),
+                [](const Event& e) { return e.used && e.triggered; });
+    };
+    for (auto due = fire_timers(queue); !ready() && std::chrono::steady_clock::now() < deadline; due = fire_timers(queue)) {
+        const auto wake = std::min(deadline, due);
+        if (wake == std::chrono::steady_clock::time_point::max()) changed_.wait(lock);
+        else changed_.wait_until(lock, wake);
+        if (queue.token != handle) break;
+    }
+}
+Error PS4Threads::collect_events(Equeue& queue, uint64_t events, int32_t count, size_t& returned) {
+    const size_t capacity = size_t(count) * event_size;
     // Validate again after the wait: another guest may have unmapped outputs.
     if (!memory_.permitted(events, capacity, 2) || memory_.permitted(events, capacity, 1)) return fault;
     std::array<uint8_t, event_limit * event_size> wire{};
-    size_t returned = 0;
-    for (const auto& event : queue->events) if (event.used && event.triggered && returned < size_t(count)) {
+    returned = 0;
+    for (const auto& event : queue.events) if (event.used && event.triggered && returned < size_t(count)) {
         const size_t offset = returned++ * event_size;
         put_le(wire.data(), offset, event.id, 8);
         put_le(wire.data(), offset + 8, uint16_t(event.filter), 2);
@@ -790,13 +804,43 @@ Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
         put_le(wire.data(), offset + 16, event.data, 8);
         put_le(wire.data(), offset + 24, event.user_data, 8); // Opaque udata, never dereferenced.
     }
-    if (!returned) return timedout;
-    if (!memory_.write(events, wire.data(), returned * event_size) || !write_output(output, returned, 4)) return fault;
+    if (returned && !memory_.write(events, wire.data(), returned * event_size)) return fault;
+    return ok;
+}
+void PS4Threads::consume_events(Equeue& queue, size_t returned) {
     size_t consumed = 0;
-    for (auto& event : queue->events) if (event.used && event.triggered && consumed < returned) {
+    for (auto& event : queue.events) if (event.used && event.triggered && consumed < returned) {
         ++consumed;
         if (event.edge) event.triggered = false;
     }
+}
+Error PS4Threads::equeue_open(uint64_t& handle) {
+    std::lock_guard<std::mutex> lock(guard_);
+    if (next_mutex_ == UINT64_MAX) return again;
+    for (auto& queue : equeues_) if (!queue.token) {
+        queue = {}; queue.token = handle = next_mutex_++;
+        return ok;
+    }
+    return nomem;
+}
+Error PS4Threads::kevent_wait(uint64_t handle, uint64_t events, int32_t count, int64_t micros, int32_t& returned) {
+    std::unique_lock<std::mutex> lock(guard_);
+    returned = 0;
+    auto* queue = find_equeue(handle);
+    if (!queue) return badf;
+    if (count < 1) return ok;
+    count = std::min<int32_t>(count, int32_t(event_limit));
+    if (!events) return fault;
+    const auto deadline = micros < 0 ? std::chrono::steady_clock::time_point::max()
+                                     : std::chrono::steady_clock::now() + std::chrono::microseconds(micros);
+    wait_events(lock, *queue, handle, deadline);
+    if (interrupted_) return intr;
+    if (queue->token != handle) return badf;
+    size_t taken = 0;
+    const Error collected = collect_events(*queue, events, count, taken);
+    if (collected != ok) return collected;
+    consume_events(*queue, taken);
+    returned = int32_t(taken);
     return ok;
 }
 void PS4Threads::interrupt() {

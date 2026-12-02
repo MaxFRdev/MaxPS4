@@ -226,6 +226,58 @@ int main() {
         assert(threads.equeue_wait(timed, events, 4, count, timeout) == timedout);
         assert(threads.equeue_delete(timed) == ok);
     }
+    // POSIX kqueue/kevent over the same queues (PS4Libkernel): changes, then the wait.
+    {
+        PS4Libkernel kernel(memory);
+        using S = PS4KernelService;
+        const uint64_t changes = slot + 0x800, out = slot + 0x900, spec = slot + 0xa00;
+        auto change = [&](unsigned k, uint64_t ident, int16_t filter, uint16_t flags, uint32_t fflags, uint64_t data, uint64_t udata) {
+            write(changes + 32 * k, ident, 8); write(changes + 32 * k + 8, uint16_t(filter), 2); write(changes + 32 * k + 10, flags, 2);
+            write(changes + 32 * k + 12, fflags, 4); write(changes + 32 * k + 16, data, 8); write(changes + 32 * k + 24, udata, 8);
+        };
+        auto kevent = [&](uint64_t kq, uint64_t nchanges, uint64_t nevents, int64_t micros) {
+            if (micros >= 0) { write(spec, uint64_t(micros / 1000000), 8); write(spec + 8, uint64_t(micros % 1000000) * 1000, 8); }
+            return kernel.invoke(S::posix_kevent, {kq, changes, nchanges, out, nevents, micros >= 0 ? spec : 0});
+        };
+        const int64_t kq = kernel.invoke(S::posix_kqueue, {}, 1, true);
+        assert(kq > 0);
+        // Edge user event 5 added and triggered in one call, returned once.
+        change(0, 5, -11, 0x21, 0, 0, 0); change(1, 5, -11, 0, 0x1000000, 0, 0x77);
+        assert(kevent(uint64_t(kq), 2, 4, 0) == 1);
+        assert(read(out) == 5 && int16_t(read(out + 8, 2)) == -11 && read(out + 24) == 0x77);
+        assert(kevent(uint64_t(kq), 0, 4, 0) == 0);
+        // Level user event 6: returned while triggered; deleted, then unknown.
+        change(0, 6, -11, 1, 0x1000000, 0, 0x66);
+        assert(kevent(uint64_t(kq), 1, 4, 0) == 1 && kevent(uint64_t(kq), 0, 4, 0) == 1 && read(out) == 6);
+        change(0, 6, -11, 2, 0, 0, 0);
+        assert(kevent(uint64_t(kq), 1, 0, 0) == 0);
+        change(0, 6, -11, 0, 0x1000000, 0, 0);
+        assert(kevent(uint64_t(kq), 1, 0, 0) == kernel_error(noent));
+        // A wait that times out returns 0; another thread's trigger ends an unlimited one.
+        auto started = std::chrono::steady_clock::now();
+        assert(kevent(uint64_t(kq), 0, 4, 20000) == 0 && std::chrono::steady_clock::now() - started >= 15ms);
+        std::thread trigger([&] {
+            std::this_thread::sleep_for(30ms);
+            uint8_t wire[32]{};
+            put_le(wire, 0, 5, 8); put_le(wire, 8, uint16_t(int16_t(-11)), 2); put_le(wire, 12, 0x1000000, 4); put_le(wire, 24, 0x55, 8);
+            assert(memory.write(slot + 0xb00, wire, sizeof wire));
+            assert(kernel.invoke(S::posix_kevent, {uint64_t(kq), slot + 0xb00, 1, 0, 0, 0}) == 0);
+        });
+        assert(kevent(uint64_t(kq), 0, 4, -1) == 1 && read(out) == 5 && read(out + 24) == 0x55);
+        trigger.join();
+        // A 10 ms timer, then deleted.
+        change(0, 9, -7, 1, 0, 10, 0x99);
+        assert(kevent(uint64_t(kq), 1, 4, 500000) == 1 && read(out) == 9 && int16_t(read(out + 8, 2)) == -7 && read(out + 24) == 0x99);
+        change(0, 9, -7, 2, 0, 0, 0);
+        assert(kevent(uint64_t(kq), 1, 0, 0) == 0);
+        // Bad descriptor, bad timespec, POSIX convention.
+        assert(kevent(uint64_t(kq) + 1000, 0, 4, 0) == kernel_error(badf));
+        write(spec, 0, 8); write(spec + 8, 2000000000, 8);
+        assert(kernel.invoke(S::posix_kevent, {uint64_t(kq), changes, 0, out, 4, spec}) == kernel_error(inval));
+        assert(resolve_libkernel("nh2IFMgKTv8", "libScePosix", "libScePosix", 1) == S::posix_kqueue);
+        assert(resolve_libkernel("RW-GEfpnsqg", "libkernel", "libkernel", 1) == S::posix_kevent && general_only(S::posix_kevent));
+    }
+    std::puts("PASS POSIX kqueue/kevent: user events (edge, level, trigger, delete), timers, timeout, wakeup, errors");
     std::puts("PASS Orbis event queues: user/edge events, wire ABI, polling, timeout, wakeup, interruption, deletion and bounds");
     std::puts("PASS kernel semaphores and event flags: counts, poll, wakeup, timeout, cancel, delete, modes, single waiter");
 }

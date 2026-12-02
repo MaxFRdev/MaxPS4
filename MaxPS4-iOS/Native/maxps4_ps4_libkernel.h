@@ -230,7 +230,10 @@ enum class PS4KernelService : uint32_t {
     // sceImeDialog: Init(param*, extended*), GetStatus, GetResult(result*), Term, Abort/ForceClose.
     ime_dialog_init, ime_dialog_status, ime_dialog_result, ime_dialog_term, ime_dialog_abort,
     // sceKernelMemoryPoolBatch(entries, count, s32* processed, flags).
-    pool_batch
+    pool_batch,
+    // POSIX kqueue() and kevent(kq, changes, nchanges, events, nevents, timespec*)
+    // over the Orbis event queues: user events and periodic timers.
+    posix_kqueue, posix_kevent
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -256,7 +259,12 @@ constexpr bool general_only(PS4KernelService service) {
            service == PS4KernelService::cond_wait || service == PS4KernelService::cond_timedwait ||
            service == PS4KernelService::equeue_wait || service == PS4KernelService::video_attribute ||
            service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait ||
-           service == PS4KernelService::zlib_wait || service == PS4KernelService::cond_reltimedwait;
+           service == PS4KernelService::zlib_wait || service == PS4KernelService::cond_reltimedwait ||
+           service == PS4KernelService::posix_kevent ||
+           // Fiber switches load guest addresses into the registers (identity mapping).
+           service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
+           service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
+           service == PS4KernelService::fiber_return;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends

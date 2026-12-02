@@ -90,6 +90,11 @@ public:
     // Waits share the interruption mechanism of guest synchronization.
     static constexpr size_t equeue_limit = 32, event_limit = 64, event_size = 32;
     ps4::Error equeue_create(uint64_t output, uint64_t name);
+    // POSIX kqueue(): a queue whose handle is the caller's descriptor.
+    ps4::Error equeue_open(uint64_t& handle);
+    // kevent's wait: up to `count` events at `events`, `micros` at most (-1:
+    // no limit); `returned` 0 when none came in time (not an error there).
+    ps4::Error kevent_wait(uint64_t handle, uint64_t events, int32_t count, int64_t micros, int32_t& returned);
     ps4::Error equeue_delete(uint64_t handle);
     ps4::Error user_event_add(uint64_t handle, int32_t id, bool edge);
     ps4::Error user_event_delete(uint64_t handle, int32_t id);
@@ -182,6 +187,14 @@ private:
     struct Equeue { uint64_t token = 0; std::array<Event, event_limit> events{}; };
     // Triggers the timers of `queue` that are due; the earliest still to come.
     std::chrono::steady_clock::time_point fire_timers(Equeue& queue);
+    // With guard_ held: sleeps until an event of `queue` is triggered (timers
+    // fired when due), the queue goes, an interruption, or `deadline`.
+    void wait_events(std::unique_lock<std::mutex>& lock, Equeue& queue, uint64_t handle,
+                     std::chrono::steady_clock::time_point deadline);
+    // Writes up to `count` triggered events at `events`; consume_events then
+    // clears the edge-triggered ones among the first `returned`.
+    ps4::Error collect_events(Equeue& queue, uint64_t events, int32_t count, size_t& returned);
+    void consume_events(Equeue& queue, size_t returned);
     std::array<Equeue, equeue_limit> equeues_{};
     Equeue* find_equeue(uint64_t handle);
     struct Sema { uint64_t token = 0, generation = 0; int32_t count = 0, max = 0; uint32_t waiters = 0; };
