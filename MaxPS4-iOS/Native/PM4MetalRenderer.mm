@@ -319,6 +319,8 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         async->openArchive(device);
         NSString* text = [NSString stringWithUTF8String:source.c_str()];
         const std::size_t sourceHash = std::hash<std::string>{}(source), sourceLength = source.size();
+        if (pipelineSources_.insert(sourceHash).second) ++pipelineSourcesSeen;
+        if (programPairs_.insert({d.vs, fragment ? d.ps : 0}).second) ++programPairsSeen;
         auto build = [=](MTLCompileOptions* options, bool fast) {
             // Default builds come after every size build: no claim on the order.
             const AsyncPipelines::Wanted order = fast ? nullptr : wanted;
@@ -475,8 +477,8 @@ void PM4MetalRenderer::listCostly(std::uint64_t address) {
 std::string PM4MetalRenderer::pipelineStatus() const {
     std::lock_guard<std::mutex> lock(async_->mutex);
     // Which programs still run their size build, and what the queue is doing.
-    char queue[256];
-    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), async_->pipelinesRunning, async_->pipelineQueue.size());
+    char queue[384];
+    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file (%u sources MSL pour %u paires de programmes) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), pipelineSourcesSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
     const auto now = AsyncPipelines::Clock::now();
     const double oldestQueued = async_->pipelineQueue.empty() ? 0 :
@@ -527,10 +529,11 @@ MTLCompileOptions* PM4MetalRenderer::compileOptions() {
     return options;
 }
 
-id<MTLLibrary> PM4MetalRenderer::library(const std::string& source) {
+id<MTLLibrary> PM4MetalRenderer::library(const std::string& source, MTLCompileOptions* options) {
     NSError* failure = nil;
     compiling = 1;
-    id<MTLLibrary> library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()] options:compileOptions() error:&failure];
+    id<MTLLibrary> library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:source.c_str()]
+                                                   options:options ? options : compileOptions() error:&failure];
     compiling = 0;
     if (!library) fail(std::string("MSL: ") + failure.localizedDescription.UTF8String);
     return library;
@@ -538,6 +541,14 @@ id<MTLLibrary> PM4MetalRenderer::library(const std::string& source) {
 
 id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     const auto key = std::make_pair(c.program, c.rsrc2);
+    if (asyncPipelines) {
+        // Its default build, done in the background, replaces the size build.
+        id<MTLComputePipelineState> upgraded = nil;
+        { std::lock_guard<std::mutex> lock(async_->mutex);
+          const auto ready = async_->kernelsReady.find(key);
+          if (ready != async_->kernelsReady.end()) { upgraded = ready->second; async_->kernelsReady.erase(ready); } }
+        if (upgraded) { kernels_[key] = upgraded; ++kernelsUpgraded; }
+    }
     const auto found = kernels_.find(key);
     if (found != kernels_.end()) return found->second;
     // Refused once, refused again: not translated at every dispatch (CoD's
@@ -558,7 +569,18 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     const unsigned ldsBytes = ((c.rsrc2 >> 15) & 0x1ff) * 512;
     if (cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength)
         { fail("compute LDS of " + std::to_string(ldsBytes) + " bytes, over Metal's threadgroup memory"); return nil; }
-    id<MTLLibrary> library = this->library(gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true), outline)));
+    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true), outline));
+    // A dispatch waits for its kernel: the game's submission stops meanwhile
+    // (CoD's mission: 5.9 s stuck on a kernel's compile behind the pipelines',
+    // then closed by iOS). In game (asyncPipelines), it is built for size, which
+    // the iPhone compiles many times faster than default optimisation (see
+    // pipeline()), and its default build follows in the background.
+    MTLCompileOptions* sizeBuild = nil;
+    if (asyncPipelines) {
+        sizeBuild = compileOptions();
+        if (@available(macOS 13.0, iOS 16.0, *)) sizeBuild.optimizationLevel = MTLLibraryOptimizationLevelSize;
+    }
+    id<MTLLibrary> library = this->library(source, sizeBuild);
     if (!library) return nil;
     NSError* failure = nil;
     id<MTLComputePipelineState> state = [device_ newComputePipelineStateWithFunction:[library newFunctionWithName:@"gcn_compute"]
@@ -569,7 +591,45 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     if (kernelsBuilt <= 4) listProgram("CS", c.program, c.user, c.userCount, true);
     kernels_[key] = state;
     remember.done = true;
+    if (sizeBuild) upgradeKernel(key, source);
     return state;
+}
+
+void PM4MetalRenderer::upgradeKernel(std::pair<std::uint64_t, std::uint32_t> key, const std::string& source) {
+    std::shared_ptr<AsyncPipelines> async = async_;
+    id<MTLDevice> device = device_;
+    NSString* text = [NSString stringWithUTF8String:source.c_str()];
+    MTLCompileOptions* options = compileOptions();
+    { std::lock_guard<std::mutex> lock(async->mutex);
+      // A default build, as the pipelines': one at a time once no size build is
+      // left (AsyncPipelines::next), which it lets run again when it ends.
+      async->later.push_back([async, device, text, options, key] {
+          // The blocks capture plain locals only (see pipeline()).
+          std::shared_ptr<AsyncPipelines> pool = async;
+          id<MTLDevice> gpu = device;
+          NSString* program = text;
+          MTLCompileOptions* settings = options;
+          const auto which = key;
+          pool->startCompile([pool, gpu, program, settings, which] {
+              std::shared_ptr<AsyncPipelines> owner = pool;
+              id<MTLDevice> metal = gpu;
+              const auto kernelKey = which;
+              [metal newLibraryWithSource:program options:settings completionHandler:^(id<MTLLibrary> library, NSError*) {
+                  owner->compileDone();
+                  auto end = [owner, kernelKey](id<MTLComputePipelineState> state) {
+                      { std::lock_guard<std::mutex> lock(owner->mutex);
+                        if (state) owner->kernelsReady[kernelKey] = state;
+                        owner->running = false; }
+                      owner->next();
+                  };
+                  id<MTLFunction> function = library ? [library newFunctionWithName:@"gcn_compute"] : nil;
+                  if (!function) { end(nil); return; }
+                  [metal newComputePipelineStateWithFunction:function
+                                           completionHandler:^(id<MTLComputePipelineState> state, NSError*) { end(state); }];
+              }];
+          });
+      }); }
+    async->next();
 }
 
 // Gnmx's buffer fill (cs_set_uint): out[i] = table[i & mask] below a count (1).

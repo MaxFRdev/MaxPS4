@@ -63,6 +63,11 @@ public:
     unsigned depthOnlyUntranslated = 0; // of their programs, those MaxPS4 cannot translate (drawn without)
     std::uint64_t mslBytes = 0, mslPrunedBytes = 0; // pipelines' MSL before and after gcnPruneMetal
     unsigned kernelsBuilt = 0, ldsKernelsBuilt = 0, targetsSynced = 0, dispatchesWithoutEffect = 0;
+    unsigned kernelsUpgraded = 0; // size-built kernels replaced by their default build (asyncPipelines)
+    // Distinct pipeline sources and program pairs (VS, PS or none) behind them
+    // (asyncPipelines): many more sources than pairs say draw state, not
+    // programs, makes the libraries Metal compiles.
+    std::atomic<unsigned> pipelineSourcesSeen{0}, programPairsSeen{0};
     unsigned dispatchesEncoded = 0;
     // Compute traffic with guest memory, cumulated: copied in while encoding,
     // written back after the GPU.
@@ -302,6 +307,8 @@ private:
     std::function<std::int32_t(std::uint64_t, const void*, std::size_t, std::uint64_t*)> writeGuest_;
     id<MTLArgumentEncoder> nativeArguments_ = nil;
     std::map<PipelineKey, id<MTLRenderPipelineState>> pipelines_;
+    std::set<std::size_t> pipelineSources_;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> programPairs_;
     // Pixel programs that may discard (GCNTranslation::mayKill), by address:
     // a depth-only draw whose program cannot runs no pixel program, so its
     // pipeline leaves the program out and is shared by every such draw.
@@ -346,6 +353,8 @@ private:
         std::map<PipelineKey, Pending> pending;
         std::set<PipelineKey> refused;
         std::map<PipelineKey, id<MTLRenderPipelineState>> ready; // nil: refused
+        // Kernels whose default build finished, taken by the next dispatch (kernel()).
+        std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernelsReady;
         // Default builds wait here until no size build is left, then run one at a time.
         std::deque<std::function<void()>> later;
         unsigned sizing = 0, defaultsSkipped = 0; // default builds left out: depth-only pipelines whose size build worked
@@ -502,7 +511,10 @@ private:
     // 0: not a fill; 1: Gnmx's table fill; 2: a fill with one value from a constant buffer.
     int fillProgram(std::uint64_t address);
     bool fillDispatch(const PM4Dispatch& dispatch, id<MTLCommandBuffer> commands);
-    id<MTLLibrary> library(const std::string& source);
+    id<MTLLibrary> library(const std::string& source, MTLCompileOptions* options = nil);
+    // asyncPipelines: a kernel built for size now, its default build queued after
+    // the pipelines' (AsyncPipelines::later) to replace it.
+    void upgradeKernel(std::pair<std::uint64_t, std::uint32_t> key, const std::string& source);
     std::map<std::uint64_t, Target> targets_;
     std::vector<std::uint64_t> listed_;
     id<MTLBuffer> visibility_ = nil;

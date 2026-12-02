@@ -184,7 +184,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
         let missing = missingImports(engine)
         let compatibility = missing.called.isEmpty ? "" : "Fonctions PS4 manquantes appelées : \(missing.called.count) sur \(missing.total) absentes · "
             + missing.called.prefix(5).joined(separator: " · ") + "\n"
-        let text = compatibility + inputDelays(engine) + padPlayers(engine) + "Depuis le démarrage du JIT : \(seconds) s · dernier ticket VideoOut \(lastTicket) · images affichées \(displayed) · flips sans image \(blankFlips) · sautées \(maxps4_fex_engine_videoout_dropped(engine)) · VBlank envoyés \(sent)\n" + rates(engine, now: now) + audioStatus(engine) + "\n" + String(cString: activity) + profile(engine) + mainThreadSample(engine)
+        let text = compatibility + inputDelays(engine) + padPlayers(engine) + "Depuis le démarrage du JIT : \(seconds) s · dernier ticket VideoOut \(lastTicket) · images affichées \(displayed) · flips sans image \(blankFlips) · sautées \(maxps4_fex_engine_videoout_dropped(engine)) · VBlank envoyés \(sent)\n" + rates(engine, now: now) + audioStatus(engine) + "\n" + memoryStatus() + String(cString: activity) + profile(engine) + mainThreadSample(engine)
         lastBeat = text
         if let liveReport {
             MaxPS4Reports.write(text + "\n\n" + movedMappings(engine) + "\n\nDerniers appels PS4 en échec :\n" + failedCalls(engine)
@@ -299,6 +299,22 @@ final class MaxPS4GameSource: @unchecked Sendable {
         let metal = (submitMs - last.submitMs) / (span * 10)
         return String(format: "Cadence : jeu %.1f images/s · affichées %.1f/s · rendu Metal %.0f %% · fenêtre %.1f s (+%llu demandées, +%d affichées)\n",
                       game, shown, metal, span, requestedDelta, displayedDelta)
+    }
+    // The app's memory as iOS counts it against its limit: a closure without a
+    // crash trace is often iOS taking the memory back (jetsam) near that limit.
+    private func memoryStatus() -> String {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        let available = MaxPS4Entitlements.availableMemory() / 1_048_576
+        guard result == KERN_SUCCESS else { return "Mémoire de l'app : encore \(available) Mio avant la limite d'iOS\n" }
+        let footprint = UInt64(info.phys_footprint) / 1_048_576
+        let peak = UInt64(max(info.ledger_phys_footprint_peak, 0)) / 1_048_576
+        return "Mémoire de l'app : \(footprint) Mio (au plus \(peak) Mio) · encore \(available) Mio avant la limite d'iOS\n"
     }
     private func audioStatus(_ engine: OpaquePointer) -> String {
         if let audioFailure { return "Audio : sortie iOS indisponible (\(audioFailure))" }
