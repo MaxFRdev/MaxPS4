@@ -1253,6 +1253,23 @@ constexpr Binding bindings[] = {
     {"sceNetGetsockopt", "xphrZusl78E", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetListen", "kOj1HiAGE54", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetRecvmsg", "wvuUDv0jrMI", PS4KernelService::net_unavailable, "libSceNet"},
+    // Offline: datagrams, peer and socket queries, ioctl, DNS and the resolver
+    // refused as the other socket calls are (the missing-import stub answered
+    // 0, a success). The random words, process time and sleep work.
+    {"sceNetRecvfrom", "304ooNZxWDY", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetSendto", "gvD1greCu0A", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetpeername", "TCkRD0DWNLg", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetSockInfo", "hLuXdjHnhiI", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetIoctl", "ghqRRVQxqKo", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartNtoa", "Nd91WaWmG2w", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartAton", "Apb4YDxKsRI", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartNtoaMultipleRecordsEx", "sT4nBQKUPqM", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverAbort", "AzqoBha7js4", PS4KernelService::succeed, "libSceNet"},
+    {"sceNetGetDnsInfo", "nCL0NyZsd5A", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetSetDnsInfo", "B-M6KjO8-+w", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetRandom", "G3O2j9f5z00", PS4KernelService::net_random, "libSceNet"},
+    {"sceNetGetSystemTime", "p2vxsE2U3RQ", PS4KernelService::net_system_time, "libSceNet"},
+    {"sceNetUsleep", "bjrzRLFali0", PS4KernelService::net_usleep, "libSceNet"},
     {"sceNetSendmsg", "2eKbgcboJso", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetSetsockopt", "2mKX2Spso7I", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetShutdown", "TSM6whtekok", PS4KernelService::net_unavailable, "libSceNet"},
@@ -3272,6 +3289,22 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         }
         return kernel_error(threads_.sema_wait(handle, 1, 0, false));
     }
+    // sceNetGetRandom(u32*): a random word. ORBIS_NET_EINVAL without one.
+    case S::net_random: {
+        if (!c.rdi) return signed32(0x80410116U);
+        std::random_device device;
+        return write(c.rdi, uint32_t(device()), 4) ? 0 : signed32(0x80410116U);
+    }
+    // sceNetGetSystemTime(u64*): the process time in microseconds (void).
+    case S::net_system_time: {
+        const uint64_t now = monotonic_us();
+        if (c.rdi) (void)write(c.rdi, now >= started_us_ ? now - started_us_ : 0, 8);
+        return 0;
+    }
+    // sceNetUsleep(s32 microseconds): as sceKernelUsleep; negative: EINVAL.
+    case S::net_usleep:
+        if (signed32(c.rdi) < 0) return signed32(0x80410116U);
+        return kernel_error(threads_.sleep(uint32_t(c.rdi)));
     // sceKernelUuidCreate(SceKernelUuid*): a random version 4 UUID.
     case S::uuid_create: {
         if (!c.rdi) return kernel_error(inval);

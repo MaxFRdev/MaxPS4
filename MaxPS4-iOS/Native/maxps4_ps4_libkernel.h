@@ -245,7 +245,9 @@ enum class PS4KernelService : uint32_t {
     // No PlayStation Camera, Move or VR headset: camera calls refused (not
     // connected), sceMoveOpen's handle, sceHmdOpen refused (disconnected),
     // sceHmdGetDeviceInformation(info*) not detected.
-    camera_not_connected, move_open, hmd_disconnected, hmd_device_info
+    camera_not_connected, move_open, hmd_disconnected, hmd_device_info,
+    // sceNetGetRandom(u32*), sceNetGetSystemTime(u64*), sceNetUsleep(s32).
+    net_random, net_system_time, net_usleep
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

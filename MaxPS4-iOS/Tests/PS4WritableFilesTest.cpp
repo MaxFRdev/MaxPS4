@@ -838,6 +838,22 @@ int main() {
         assert(call(S::entitlement_key, 1, 0x10f00, 0x10f40) == signed32(0x80D90007U) && call(S::entitlement_key, 1, 0, 0x10f40) == signed32(0x80D90002U));
         assert(resolve_libkernel("J9rlRuQ8H5s", "libScePosix", "libScePosix", 1) == S::mutexattr_settype);
     }
+    // libSceNet offline: datagrams refused, random words, process time, sleep.
+    {
+        for (const char* nid : {"304ooNZxWDY", "gvD1greCu0A", "ghqRRVQxqKo", "Nd91WaWmG2w", "nCL0NyZsd5A"})
+            assert(resolve_libkernel(nid, "libSceNet", "libSceNet", 1) == S::net_unavailable);
+        assert(resolve_libkernel("G3O2j9f5z00", "libSceNet", "libSceNet", 1) == S::net_random);
+        bool differs = false;
+        uint32_t first = 0;
+        for (int k = 0; k < 8; ++k) {
+            assert(call(S::net_random, 0x10f00) == 0);
+            const uint32_t word = uint32_t(value32(0x10f00));
+            if (!k) first = word; else differs = differs || word != first;
+        }
+        assert(differs && call(S::net_random, 0) == signed32(0x80410116U));
+        assert(memory.write(0x10f00, "0123456789abcdef", 16) && call(S::net_system_time, 0x10f00) == 0 && value32(0x10f04) < 0x100);
+        assert(call(S::net_usleep, uint64_t(uint32_t(-5))) == signed32(0x80410116U) && call(S::net_usleep, 100) == 0);
+    }
     // No camera, Move controller or VR headset.
     {
         assert(resolve_libkernel("p6n3Npi3YY4", "libSceCamera", "libSceCamera", 1) == S::succeed);
