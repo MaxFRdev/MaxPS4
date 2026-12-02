@@ -202,6 +202,9 @@ public:
     // CPU time of encode() for the draws it rendered, and of its parts: resource
     // scans (the GCN interpreter), guest copies, new Metal buffers.
     double encodeMs = 0, scanMs = 0, copyMs = 0, allocateMs = 0;
+    // Its pipeline lookups (translations of new programs included) and the
+    // native textures' binding (their lookups, decodes and argument buffer).
+    double pipelineMs = 0, nativeMs = 0;
     unsigned encodedDraws = 0;
     // Draws left out because a program of theirs could not be translated
     // (the run goes on); the latest reason.

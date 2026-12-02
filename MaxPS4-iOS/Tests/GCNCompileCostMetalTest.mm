@@ -72,6 +72,15 @@ int main() {
             return source;
         };
         auto nativeOnly = [](std::string source) { return gcnNativeOnlyMetal(std::move(source)); }; // as the renderer's
+        // Timing only, never drawn: what the texture choice costs at each sample
+        // site. `known`: the slot read from the table at run time, without
+        // comparing the T# to the eight; `fixed`: slot 0, the choice folded away.
+        auto slotChoice = [](std::string source, const char* body) {
+            const std::string head = "GCN_FN int gcn_native_match(GCNMemory M, GCNRes8 t) {";
+            const auto at = source.find(head);
+            if (at != std::string::npos) source.insert(at + head.size(), body);
+            return source;
+        };
         // Each stage in a library of its own, as the game's renderer builds them:
         // the vertex library is compiled once for all its pixel programs, so a
         // pair costs its pixel library and the pipeline (`fragmentOnly` cases
@@ -102,6 +111,9 @@ int main() {
             {"PS 1800 native only, outlined, pruned", gcnPruneMetal(noinlineNative(nativeOnly(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 native, all outlined, pruned", gcnPruneMetal(noinlineNative(noinlineSampler(program(vs, ps1800, true)))), true, true, true},
             {"PS 1800 sampler noinline, size", gcnPruneMetal(noinlineSampler(program(vs, ps1800))), true, true, true},
+            {"PS 1800 native only, slot known", gcnPruneMetal(slotChoice(nativeOnly(program(vs, ps1800, true)),
+                "\n    if (M.native) return int(M.native->enabled >> 29);")), true, true, true},
+            {"PS 1800 native only, slot fixed", gcnPruneMetal(slotChoice(nativeOnly(program(vs, ps1800, true)), "\n    return 0;")), true, true, true},
             {"split: fetch VS library, size", splitVertex, false, true},
             {"split: PS 1800 library, size", splitFragment(ps1800), true, true, false, true},
             // A trial: its flat parameters may differ from PS 1800's, which the vertex library declares.

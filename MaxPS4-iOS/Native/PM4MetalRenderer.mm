@@ -1693,7 +1693,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         }
     }
     deferred_ = false;
-    id<MTLRenderPipelineState> state = pipeline(d, format, depthFormat);
+    id<MTLRenderPipelineState> state = nil;
+    { Stopwatch watch{pipelineMs}; state = pipeline(d, format, depthFormat); }
     if (!state && deferred_) { ++drawsDeferred; return true; } // its pipeline is still being built
     if (!state && untranslated_) { ++untranslatedDraws; return true; }
     if (!state) return false;
@@ -1957,6 +1958,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (siteBytes) [encoder setFragmentBytes:siteTable_.data() length:siteTable_.size() * sizeof(std::uint32_t) atIndex:4];
     else if (siteBuffer) [encoder setFragmentBuffer:siteBuffer offset:0 atIndex:4];
     if (native_) {
+        Stopwatch nativeWatch{nativeMs};
         // GCNNativeTexture at buffer(3), always bound: `enabled` 0 means none.
         if (!nativeArguments_) {
             auto argument = [](MTLDataType type, NSUInteger index) {
