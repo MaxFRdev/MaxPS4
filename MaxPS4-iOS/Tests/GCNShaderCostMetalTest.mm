@@ -153,8 +153,8 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         const std::string clampOnly = replaced(prelude, "GCN_FN int gcn_wrap(int x, int size, uint mode, GCN_THREAD bool& border) {",
             "GCN_FN int gcn_wrap(int x, int size, uint mode, GCN_THREAD bool& border) { return x < 0 ? 0 : (x >= size ? size - 1 : x);");
         const std::string oneTap = replaced(prelude, "uint taps = linear ? 4u : 1u;", "uint taps = 1u;");
-        const std::string noLookup = replaced(prelude, "resolved = gcn_locate(M, base, footprint, offset);",
-            "offset = M.ranges[5]; resolved = true;");
+        const std::string noLookup = replaced(prelude, "gcn_locate(M, base, footprint, offset)",
+            "((offset = M.ranges[5]), true)");
         // The runtime before per-axis wrapping (same results, measured in the same run).
         // The translator's text keeps its own line ending: match each line alone.
         const std::string slotArray = replaced(replaced(prelude, "return (k == 0u ? M.p : k == 1u ? M.s.x[0] : k == 2u ? M.s.x[1] : k == 3u ? M.s.x[2] :", "return k == 0u ? M.p + o : M.s.x[min(k, GCN_SLOTS) - 1u] + o;"),
