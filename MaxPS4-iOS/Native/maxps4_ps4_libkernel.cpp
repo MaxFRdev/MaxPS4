@@ -538,6 +538,8 @@ constexpr Binding bindings[] = {
     {"sceSaveDataInitialize", "ZkZhskCPXFw", PS4KernelService::save_init, "libSceSaveData"},
     {"sceSaveDataInitialize2", "l1NmDeDpNGU", PS4KernelService::save_init, "libSceSaveData"},
     {"sceSaveDataGetEventResult", "j8xKtiFj0SY", PS4KernelService::save_event, "libSceSaveData"},
+    {"sceSaveDataCheckBackupData", "RQOqDbk3bSU", PS4KernelService::save_no_backup, "libSceSaveData"},
+    {"sceSaveDataRestoreBackupData", "lU9YRFsgwSU", PS4KernelService::save_no_backup, "libSceSaveData"},
     {"sceSaveDataRegisterEventCallback", "hsKd5c21sQc", PS4KernelService::succeed, "libSceSaveData"},
     {"sceSaveDataGetProgress", "ANmSWUiyyGQ", PS4KernelService::save_progress, "libSceSaveData"},
     {"sceSaveDataClearProgress", "Wz-4JZfeO9g", PS4KernelService::succeed, "libSceSaveData"},
@@ -1449,6 +1451,12 @@ int64_t PS4Libkernel::save_service(PS4KernelService service, const PS4KernelCall
     case S::save_mount1: return save_mount(c.rdi, c.rsi, true);
     case S::save_umount2: return save_umount(c.rsi); // Umount2(mode, mountPoint*).
     case S::save_event: return save_error(save_not_found); // No event pending.
+    // Check/RestoreBackupData: saves are never backed up here, so there is none to find.
+    case S::save_no_backup: {
+        uint8_t wire[24];
+        if (!c.rdi || !memory_.read(c.rdi, wire, sizeof(wire)) || !get_le(wire + 16, 8)) return save_error(save_parameter);
+        return save_error(save_not_found);
+    }
     case S::save_progress: return c.rdi && put(c.rdi, 0x3f800000, 4) ? 0 : save_error(save_parameter); // 1.0f.
     // GetMountInfo(mountPoint*, {u64 blocks, u64 freeBlocks}*): 32 KiB blocks, plenty free.
     case S::save_mount_info: {
@@ -2999,7 +3007,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::trophy_unlock: return !c.rcx || write(c.rcx, uint32_t(-1), 4) ? 0 : signed32(0x80551604U);
     case S::save_init: return 0;
     case S::save_mount1: case S::save_umount2: case S::save_search: case S::save_set_param: case S::save_get_param:
-    case S::save_save_icon: case S::save_load_icon: case S::save_delete: case S::save_mount_info: case S::save_event:
+    case S::save_save_icon: case S::save_load_icon: case S::save_delete: case S::save_mount_info: case S::save_event: case S::save_no_backup:
     case S::save_progress: case S::save_memory_setup: case S::save_memory_get: case S::save_memory_set:
     case S::save_memory_setup2: case S::save_memory_get2: case S::save_memory_set2:
         return save_service(service, c);

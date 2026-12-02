@@ -181,7 +181,9 @@ enum class PS4KernelService : uint32_t {
     preadv, pwritev, optional_zero, affinity_np, sigset_empty, sigset_add, sigset_del, sigset_member,
     sig_mask, sig_action, sig_altstack, kernel_error_code, kernel_timezone, open_psid, allowed_sdk,
     // libSceZlib: Initialize, Finalize, Inflate (done in the calling thread), WaitForDone, GetResult.
-    zlib_init, zlib_finalize, zlib_inflate, zlib_wait, zlib_result
+    zlib_init, zlib_finalize, zlib_inflate, zlib_wait, zlib_result,
+    // sceSaveDataCheckBackupData / RestoreBackupData({userId, titleId*, dirName*, ...}*): no backup is ever made.
+    save_no_backup
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

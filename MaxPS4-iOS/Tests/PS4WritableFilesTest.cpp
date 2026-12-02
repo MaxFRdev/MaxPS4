@@ -652,6 +652,16 @@ int main() {
         assert(resolve_libkernel("TLar1HULv1Q", "libSceZlib", "libSceZlib", 1) == S::zlib_inflate);
         assert(general_only(S::zlib_wait));
     }
+    // No save is ever backed up: CheckBackupData and RestoreBackupData find none.
+    {
+        uint8_t check[24]{};
+        assert(memory.write(0x10f00, check, sizeof(check)));
+        assert(call(S::save_no_backup, 0x10f00) == signed32(0x809f0000U)); // no directory name
+        put_le(check, 16, 0x10f40, 8);
+        assert(memory.write(0x10f00, check, sizeof(check)) && memory.write(0x10f40, "SAVE0001", 9));
+        assert(call(S::save_no_backup, 0x10f00) == signed32(0x809f0008U) && call(S::save_no_backup, 0) == signed32(0x809f0000U));
+        assert(resolve_libkernel("RQOqDbk3bSU", "libSceSaveData", "libSceSaveData", 1) == S::save_no_backup);
+    }
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);
