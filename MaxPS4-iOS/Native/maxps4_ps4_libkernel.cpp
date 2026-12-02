@@ -990,6 +990,7 @@ constexpr Binding bindings[] = {
     {"sceKernelMemoryPoolCommit", "Vzl66WmfLvk", PS4KernelService::pool_commit},
     {"sceKernelMemoryPoolDecommit", "LXo1tpFqJGs", PS4KernelService::pool_decommit},
     {"sceKernelMemoryPoolExpand", "qCSfqDILlns", PS4KernelService::pool_expand},
+    {"sceKernelMemoryPoolBatch", "YN878uKRBbE", PS4KernelService::pool_batch},
     // No network: every socket call fails as if the protocol were unsupported.
     {"accept", "3e+4Iv7IJ8U", PS4KernelService::net_unavailable, "libkernel", true},
     {"bind", "KuOmgKoqCdY", PS4KernelService::net_unavailable, "libkernel", true},
@@ -4222,6 +4223,31 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
                 std::lock_guard<std::mutex> guard(lock_);
                 batch_log_.push_back(line);
                 if (batch_log_.size() > 12) batch_log_.erase(batch_log_.begin());
+            }
+            if (result) break;
+        }
+        if (c.rdx && !write(c.rdx, uint32_t(done), 4)) return kernel_error(fault);
+        return result;
+    }
+    // sceKernelMemoryPoolBatch(entries, count, s32* processed, flags): entry
+    // (32 bytes): u32 opcode, u32 flags, void* address, u64 length, u8
+    // protection, u8 type. Commit 1, decommit 2, protect 3, type protect 4;
+    // move (5) and others refused. Stops at the first error.
+    case S::pool_batch: {
+        const int32_t count = signed32(c.rsi);
+        if (!c.rdi || count < 0) return kernel_error(inval);
+        int64_t result = 0;
+        int32_t done = 0;
+        for (; done < count; ++done) {
+            if (c.rdi > UINT64_MAX - uint64_t(done) * 32 - 31) { result = kernel_error(fault); break; }
+            uint8_t e[32];
+            if (!memory_.read(c.rdi + uint64_t(done) * 32, e, sizeof(e))) { result = kernel_error(fault); break; }
+            const uint64_t flags = get_le(e + 4, 4), start = get_le(e + 8, 8), length = get_le(e + 16, 8);
+            switch (get_le(e, 4)) {
+            case 1: result = memory_service(S::pool_commit, {start, length, e[25], e[24], flags}); break;
+            case 2: result = memory_service(S::pool_decommit, {start, length, flags}); break;
+            case 3: case 4: result = memory_service(S::mtype_protect, {start, length, e[25], e[24]}); break;
+            default: result = kernel_error(inval); break;
             }
             if (result) break;
         }

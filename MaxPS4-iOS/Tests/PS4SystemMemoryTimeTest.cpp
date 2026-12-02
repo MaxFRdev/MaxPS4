@@ -227,6 +227,24 @@ int main() {
     assert(invoke(S::pool_commit, {pool, 0x10000, 0, 0x33, 0}) == 0 && memory.permitted(pool, 0x10000, 6));
     assert(invoke(S::pool_decommit, {pool, 0x10000, 0}) == 0 && !memory.permitted(pool, 1, 4));
     assert(invoke(S::pool_commit, {pool, 0x8000, 0, 3, 0}) == kernel_error(inval));
+    // MemoryPoolBatch: commit two blocks, protect one read-only, decommit the
+    // other, then stop at a move (5) with the count carried out.
+    {
+        uint8_t entries[5 * 32] = {};
+        auto entry = [&](unsigned k, uint32_t opcode, uint64_t address, uint64_t length, uint8_t protection) {
+            put_le(entries + 32 * k, 0, opcode, 4); put_le(entries + 32 * k, 8, address, 8); put_le(entries + 32 * k, 16, length, 8);
+            entries[32 * k + 24] = protection;
+        };
+        entry(0, 1, pool, 0x10000, 0x33); entry(1, 1, pool + 0x10000, 0x10000, 0x33); entry(2, 3, pool, 0x10000, 1);
+        entry(3, 2, pool + 0x10000, 0x10000, 0); entry(4, 5, pool, 0x10000, 0);
+        const uint64_t batch = info + 0x100;
+        assert(memory.write(batch, entries, sizeof entries));
+        assert(invoke(S::pool_batch, {batch, 5, prot_out, 0}) == kernel_error(inval) && memory.read(prot_out, word, 4) && get_le(word, 4) == 4);
+        assert(memory.permitted(pool, 0x10000, 4) && !memory.permitted(pool, 1, 2) && !memory.permitted(pool + 0x10000, 1, 4));
+        assert(invoke(S::pool_batch, {0, 1, prot_out, 0}) == kernel_error(inval));
+        assert(invoke(S::pool_batch, {batch + 3 * 32, 1, 0, 0}) == 0); // decommit again: nothing left
+        assert(invoke(S::pool_decommit, {pool, 0x10000, 0}) == 0);
+    }
     assert(invoke(S::pool_reserve, {0, 0x100000, 0, 0, where}) == kernel_error(inval));
     assert(invoke(S::flexible_available, {where}) == 0 && memory.read(where, word, 8));
     assert(get_le(word, 8) == 448ULL << 20);

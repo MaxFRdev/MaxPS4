@@ -228,7 +228,9 @@ enum class PS4KernelService : uint32_t {
     // sceVideoOutGetBufferLabelAddress(handle, uintptr_t*).
     video_label_address,
     // sceImeDialog: Init(param*, extended*), GetStatus, GetResult(result*), Term, Abort/ForceClose.
-    ime_dialog_init, ime_dialog_status, ime_dialog_result, ime_dialog_term, ime_dialog_abort
+    ime_dialog_init, ime_dialog_status, ime_dialog_result, ime_dialog_term, ime_dialog_abort,
+    // sceKernelMemoryPoolBatch(entries, count, s32* processed, flags).
+    pool_batch
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
