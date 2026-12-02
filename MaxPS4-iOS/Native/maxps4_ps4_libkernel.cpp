@@ -1449,10 +1449,13 @@ constexpr Binding bindings[] = {
     {"scePlayGoDialogGetResult", "wx9TDplJKB4", PS4KernelService::msg_result, "libScePlayGoDialog"},
     {"scePlayGoDialogTerminate", "okgIGdr5Iz0", PS4KernelService::msg_term, "libScePlayGoDialog"},
     // No on-screen keyboard: the IME dialog does not open.
-    {"sceImeDialogInit", "NUeBrN7hzf0", PS4KernelService::net_unavailable, "libSceImeDialog"},
-    {"sceImeDialogGetResult", "x01jxu+vxlc", PS4KernelService::net_unavailable, "libSceImeDialog"},
-    {"sceImeDialogGetStatus", "IADmD4tScBY", PS4KernelService::succeed, "libSceImeDialog"},
-    {"sceImeDialogTerm", "gyTyVn+bXMw", PS4KernelService::succeed, "libSceImeDialog"},
+    // The on-screen keyboard dialog, accepted at once as the other dialogs are.
+    {"sceImeDialogInit", "NUeBrN7hzf0", PS4KernelService::ime_dialog_init, "libSceImeDialog"},
+    {"sceImeDialogGetResult", "x01jxu+vxlc", PS4KernelService::ime_dialog_result, "libSceImeDialog"},
+    {"sceImeDialogGetStatus", "IADmD4tScBY", PS4KernelService::ime_dialog_status, "libSceImeDialog"},
+    {"sceImeDialogTerm", "gyTyVn+bXMw", PS4KernelService::ime_dialog_term, "libSceImeDialog"},
+    {"sceImeDialogAbort", "oBmw4xrmfKs", PS4KernelService::ime_dialog_abort, "libSceImeDialog"},
+    {"sceImeDialogForceClose", "bX4H+sxPI-o", PS4KernelService::ime_dialog_abort, "libSceImeDialog"},
     // GPU debugging, validation and resource registration: off and empty.
     {"sceGnmDebugHardwareStatus", "qpGITzPE+Zc", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmDisableMipStatsReport", "HHo1BAljZO8", PS4KernelService::succeed, "libSceGnmDriver"},
@@ -1599,7 +1602,7 @@ void PS4Libkernel::reset() {
     errno_table_ = errno_table_size_ = process_param_ = heap_trace_ = video_labels_ = 0;
     console_.clear();
     compute_.fill({});
-    save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
+    save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = ime_dialog_status_ = ime_dialog_end_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
     direct_.clear();
     {
         std::lock_guard<std::mutex> epoll_guard(epoll_lock_);
@@ -3670,6 +3673,42 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return c.rdi && write(c.rdi + 4, 0, 4) && write(c.rdi + 8, 1, 4) ? 0 : signed32(0x80B80004U);
     case S::msg_close: if (msg_dialog_status_) msg_dialog_status_ = 3; return 0;
     case S::msg_term: msg_dialog_status_ = 0; return 0;
+    // sceImeDialogInit(OrbisImeDialogParam*, extended*): finished at once, OK,
+    // with the text the game put in its input buffer (u16 at +40, its length
+    // limit at +36). An empty one gets the placeholder (+64), or "Player": a
+    // name left empty may only bring the keyboard back.
+    case S::ime_dialog_init: {
+        if (ime_dialog_status_) return signed32(0x80BC0001U);
+        if (!c.rdi) return signed32(0x80BC0031U);
+        uint8_t param[96];
+        if (!memory_.read(c.rdi, param, sizeof param)) return signed32(0x80BC0031U);
+        const uint64_t buffer = get_le(param + 40, 8), placeholder = get_le(param + 64, 8);
+        const uint32_t limit = uint32_t(get_le(param + 36, 4));
+        uint16_t first = 0;
+        if (buffer && limit && memory_.read(buffer, &first, 2) && !first) {
+            std::vector<uint16_t> text;
+            for (uint16_t ch = 0; placeholder && text.size() < limit && memory_.read(placeholder + 2 * text.size(), &ch, 2) && ch;)
+                text.push_back(ch);
+            if (text.empty()) for (const char* p = "Player"; *p && text.size() < limit; ++p) text.push_back(uint16_t(*p));
+            text.push_back(0);
+            if (!memory_.write(buffer, text.data(), 2 * text.size())) return signed32(0x80BC0031U);
+        }
+        ime_dialog_status_ = 2; ime_dialog_end_ = 0;
+        return 0;
+    }
+    case S::ime_dialog_status: return ime_dialog_status_;
+    // OrbisImeDialogResult: endstatus@0, 12 reserved bytes.
+    case S::ime_dialog_result:
+        if (!ime_dialog_status_) return signed32(0x80BC0107U);
+        return c.rdi && write(c.rdi, ime_dialog_end_, 4) ? 0 : signed32(0x80BC0031U);
+    case S::ime_dialog_term:
+        if (!ime_dialog_status_) return signed32(0x80BC0107U);
+        ime_dialog_status_ = ime_dialog_end_ = 0;
+        return 0;
+    case S::ime_dialog_abort:
+        if (!ime_dialog_status_) return signed32(0x80BC0105U);
+        ime_dialog_status_ = 2; ime_dialog_end_ = 2;
+        return 0;
     case S::error_init: error_dialog_status_ = 1; return 0;
     case S::error_open: error_dialog_status_ = 3; return 0;
     case S::error_status: return error_dialog_status_;

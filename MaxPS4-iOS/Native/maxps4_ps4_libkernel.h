@@ -226,7 +226,9 @@ enum class PS4KernelService : uint32_t {
     // scePadGetInfo(info*); sceNgs2SystemGetUserData(system, uintptr_t*).
     pad_info, ngs2_user_data,
     // sceVideoOutGetBufferLabelAddress(handle, uintptr_t*).
-    video_label_address
+    video_label_address,
+    // sceImeDialog: Init(param*, extended*), GetStatus, GetResult(result*), Term, Abort/ForceClose.
+    ime_dialog_init, ime_dialog_status, ime_dialog_result, ime_dialog_term, ime_dialog_abort
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -413,6 +415,8 @@ private:
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.
+    // sceImeDialog: 0 none, 1 running, 2 finished; its end status (0 OK, 2 aborted).
+    uint32_t ime_dialog_status_ = 0, ime_dialog_end_ = 0;
     uint64_t sandbox_word_ = 0; // Guest address of the sandbox word (mapped on first use).
     // `v1`: sceSaveDataMount's layout (dirName pointer at 16, mode at 40)
     // instead of sceSaveDataMount2's (8 and 24).

@@ -827,6 +827,33 @@ int main() {
         assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
         assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
     }
+    // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
+    {
+        assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);
+        assert(resolve_libkernel("bX4H+sxPI-o", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_abort);
+        const uint64_t param = 0x10e00, text = 0x10d00, hint = 0x10c00, result = 0x10ca0;
+        auto open = [&](uint32_t limit, uint64_t placeholder, const std::u16string& initial) {
+            uint8_t wire[96] = {};
+            put_le(wire, 36, limit, 4); put_le(wire, 40, text, 8); put_le(wire, 64, placeholder, 8);
+            assert(memory.write(param, wire, sizeof wire));
+            std::u16string with = initial; with.push_back(0);
+            assert(memory.write(text, with.data(), 2 * with.size()));
+            return call(S::ime_dialog_init, param, 0);
+        };
+        auto typed = [&]() { char16_t out[32] = {}; assert(memory.read(text, out, sizeof out)); return std::u16string(out); };
+        assert(call(S::ime_dialog_result, result) == signed32(0x80BC0107U) && call(S::ime_dialog_term) == signed32(0x80BC0107U));
+        assert(call(S::ime_dialog_init, 0) == signed32(0x80BC0031U));
+        const std::u16string name = u"Name";
+        assert(memory.write(hint, name.c_str(), 2 * (name.size() + 1)));
+        assert(open(16, hint, u"") == 0 && typed() == u"Name" && call(S::ime_dialog_status) == 2);
+        assert(open(16, hint, u"") == signed32(0x80BC0001U)); // busy
+        assert(memory.write(result, "0123456789abcdef", 16) && call(S::ime_dialog_result, result) == 0 && value32(result) == 0);
+        assert(call(S::ime_dialog_term) == 0 && call(S::ime_dialog_status) == 0);
+        assert(open(16, hint, u"Bob") == 0 && typed() == u"Bob" && call(S::ime_dialog_term) == 0);
+        assert(open(3, 0, u"") == 0 && typed() == u"Pla");
+        assert(call(S::ime_dialog_abort) == 0 && call(S::ime_dialog_result, result) == 0 && value32(result) == 2 && call(S::ime_dialog_term) == 0);
+        assert(call(S::ime_dialog_abort) == signed32(0x80BC0105U));
+    }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
         assert(resolve_libkernel(nid, "libSceHttp", "libSceHttp", 1) == S::net_unavailable);
