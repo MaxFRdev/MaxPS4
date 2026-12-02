@@ -188,7 +188,10 @@ enum class PS4KernelService : uint32_t {
     // libScePngDec: QueryMemorySize, Create, Delete, ParseHeader, Decode (8-bit RGBA/BGRA).
     png_query, png_create, png_delete, png_parse_header, png_decode,
     // libSceAudioIn without a microphone: Open/HqOpen, Input (silence, paced), Close, GetSilentState.
-    audioin_open, audioin_input, audioin_close, audioin_silent
+    audioin_open, audioin_input, audioin_close, audioin_silent,
+    // sceRtcFormatRFC3339/RFC2822(char*, const tick* (null: now), int zoneMinutes) and their
+    // LocalTime forms (char*, const tick*); Get/SetDosTime.
+    rtc_format_3339, rtc_format_3339_local, rtc_format_2822, rtc_format_2822_local, rtc_get_dos, rtc_set_dos
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

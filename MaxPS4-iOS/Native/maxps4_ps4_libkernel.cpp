@@ -633,6 +633,14 @@ constexpr Binding bindings[] = {
     {"sceRtcSetTime_t", "bDEVVP4bTjQ", PS4KernelService::rtc_set_time_t, "libSceRtc"},
     {"sceRtcGetWin32FileTime", "jfRO0uTjtzA", PS4KernelService::rtc_get_filetime, "libSceRtc"},
     {"sceRtcSetWin32FileTime", "n5JiAJXsbcs", PS4KernelService::rtc_set_filetime, "libSceRtc"},
+    {"sceRtcFormatRFC3339", "WJ3rqFwymew", PS4KernelService::rtc_format_3339, "libSceRtc"},
+    {"sceRtcFormatRFC3339Precise", "lja0nNPWojg", PS4KernelService::rtc_format_3339, "libSceRtc"},
+    {"sceRtcFormatRFC3339LocalTime", "DwuHIlLGW8I", PS4KernelService::rtc_format_3339_local, "libSceRtc"},
+    {"sceRtcFormatRFC3339PreciseLocalTime", "tOZ6fwwHZOA", PS4KernelService::rtc_format_3339_local, "libSceRtc"},
+    {"sceRtcFormatRFC2822", "eiuobaF-hK4", PS4KernelService::rtc_format_2822, "libSceRtc"},
+    {"sceRtcFormatRFC2822LocalTime", "AxHBk3eat04", PS4KernelService::rtc_format_2822_local, "libSceRtc"},
+    {"sceRtcGetDosTime", "E7AR4o7Ny7E", PS4KernelService::rtc_get_dos, "libSceRtc"},
+    {"sceRtcSetDosTime", "aYPCd1cChyg", PS4KernelService::rtc_set_dos, "libSceRtc"},
     {"sceRtcGetCurrentRawNetworkTick", "HWxHOdbM-Pg", PS4KernelService::rtc_current_tick, "libSceRtc"},
     {"sceRtcGetCurrentAdNetworkTick", "LN3Zcb72Q0c", PS4KernelService::rtc_current_tick, "libSceRtc"},
     {"sceRtcGetCurrentDebugNetworkTick", "Ot1DE3gif84", PS4KernelService::rtc_current_tick, "libSceRtc"},
@@ -2130,6 +2138,65 @@ int64_t PS4Libkernel::rtc(PS4KernelService service, const PS4KernelCall& c) {
         uint8_t out[8]; put_le(out, 0, uint64_t(tick - epoch1601) * 10, 8);
         return memory_.write(c.rsi, out, 8) ? 0 : bad_pointer;
     }
+    // RFC 3339 "2000-01-01T00:00:00.00Z" (two decimals, zone "+hh:mm") and RFC 2822
+    // "Sat, 01 Jan 2000 00:00:00 +0000", at the tick plus the zone's minutes.
+    case S::rtc_format_3339: case S::rtc_format_3339_local: case S::rtc_format_2822: case S::rtc_format_2822_local: {
+        if (!c.rdi) return bad_pointer;
+        uint64_t tick = now_tick();
+        if (c.rsi && !get_tick(c.rsi, tick)) return bad_pointer;
+        const bool local = service == S::rtc_format_3339_local || service == S::rtc_format_2822_local;
+        const int64_t zone = local ? local_offset_us() / 60000000 : int64_t(signed32(c.rdx));
+        const int64_t micros = int64_t(tick) - int64_t(unix_epoch_tick) + zone * 60000000;
+        int64_t days = micros / 86400000000LL, rest = micros % 86400000000LL;
+        if (rest < 0) { rest += 86400000000LL; --days; }
+        int64_t year; unsigned month, day;
+        civil_from_days(days, year, month, day);
+        if (year < 1 || year > 9999) return invalid;
+        const unsigned seconds = unsigned(rest / 1000000), centis = unsigned(rest % 1000000 / 10000);
+        const int64_t magnitude = zone < 0 ? -zone : zone;
+        const char sign = zone < 0 ? '-' : '+';
+        char text[48];
+        if (service == S::rtc_format_3339 || service == S::rtc_format_3339_local) {
+            int n = std::snprintf(text, sizeof(text), "%04d-%02u-%02uT%02u:%02u:%02u.%02u", int(year), month, day,
+                                  seconds / 3600, seconds / 60 % 60, seconds % 60, centis);
+            if (zone) std::snprintf(text + n, sizeof(text) - size_t(n), "%c%02d:%02d", sign, int(magnitude / 60), int(magnitude % 60));
+            else std::snprintf(text + n, sizeof(text) - size_t(n), "Z");
+        } else {
+            static constexpr const char* week[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static constexpr const char* months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            const int64_t weekday = ((days + 4) % 7 + 7) % 7; // 1970-01-01 was a Thursday
+            std::snprintf(text, sizeof(text), "%s, %02u %s %04d %02u:%02u:%02u %c%02d%02d", week[weekday], day, months[month - 1],
+                          int(year), seconds / 3600, seconds / 60 % 60, seconds % 60, sign, int(magnitude / 60), int(magnitude % 60));
+        }
+        return memory_.write(c.rdi, text, std::strlen(text) + 1) ? 0 : bad_pointer;
+    }
+    // GetDosTime(const dateTime*, u32* dos): seconds / 2, minutes, hours, day, month, year - 1980.
+    case S::rtc_get_dos: {
+        uint8_t wire[16];
+        if (!c.rdi || !c.rsi || !memory_.read(c.rdi, wire, sizeof(wire))) return bad_pointer;
+        const unsigned year = unsigned(get_le(wire, 2)), month = unsigned(get_le(wire + 2, 2)), day = unsigned(get_le(wire + 4, 2));
+        const unsigned hour = unsigned(get_le(wire + 6, 2)), minute = unsigned(get_le(wire + 8, 2)), second = unsigned(get_le(wire + 10, 2));
+        if (!year || year > 9999) return invalid_year;
+        if (!month || month > 12) return invalid_year + 1;
+        if (!day || day > days_in_month(year, month)) return invalid_year + 2;
+        if (hour > 23) return invalid_year + 3;
+        if (minute > 59) return invalid_year + 4;
+        if (second > 59) return invalid_year + 5;
+        if (get_le(wire + 12, 4) > 999999) return invalid_year + 6;
+        const uint32_t dos = (second / 2 & 0x1f) | (minute & 0x3f) << 5 | (hour & 0x1f) << 11 | (day & 0x1f) << 16 |
+                             (month & 0x0f) << 21 | ((year - 1980) & 0x7f) << 25;
+        uint8_t out[4]; put_le(out, 0, dos, 4);
+        return memory_.write(c.rsi, out, 4) ? 0 : bad_pointer;
+    }
+    // SetDosTime(dateTime*, u32 dos).
+    case S::rtc_set_dos: {
+        if (!c.rdi) return bad_pointer;
+        const uint32_t dos = uint32_t(c.rsi);
+        uint8_t wire[16]{};
+        put_le(wire, 0, 1980 + (dos >> 25), 2); put_le(wire, 2, dos >> 21 & 0x0f, 2); put_le(wire, 4, dos >> 16 & 0x1f, 2);
+        put_le(wire, 6, dos >> 11 & 0x1f, 2); put_le(wire, 8, dos >> 5 & 0x3f, 2); put_le(wire, 10, (dos & 0x1f) * 2, 2);
+        return memory_.write(c.rdi, wire, sizeof(wire)) ? 0 : bad_pointer;
+    }
     default: return kernel_error(nosys);
     }
 }
@@ -2994,7 +3061,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::rtc_add_days: case S::rtc_add_weeks: case S::rtc_add_months: case S::rtc_add_years:
     case S::rtc_compare: case S::rtc_check_valid: case S::rtc_day_of_week: case S::rtc_days_in_month:
     case S::rtc_leap_year: case S::rtc_local_to_utc: case S::rtc_set_time_t: case S::rtc_get_filetime:
-    case S::rtc_set_filetime:
+    case S::rtc_set_filetime: case S::rtc_format_3339: case S::rtc_format_3339_local: case S::rtc_format_2822:
+    case S::rtc_format_2822_local: case S::rtc_get_dos: case S::rtc_set_dos:
         return rtc(service, c);
     // GetGameInfo(context, handle, details*, data*), GetGroupInfo and
     // GetTrophyInfo(context, handle, id, details*, data*): each structure

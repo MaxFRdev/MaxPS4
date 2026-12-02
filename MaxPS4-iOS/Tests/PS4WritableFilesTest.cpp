@@ -573,6 +573,24 @@ int main() {
         uint8_t a[16], b[16]; assert(memory.read(0x11a00, a, 16) && memory.read(0x11a60, b, 16) && !std::memcmp(a, b, 16));
         assert(resolve_libkernel("HWxHOdbM-Pg", "libSceRtc", "libSceRtc", 1) == S::rtc_current_tick);
         assert(resolve_libkernel("CL6y9q-XbuQ", "libSceRtc", "libSceRtc", 1) == S::rtc_add_months);
+        // RFC 3339 and RFC 2822 text; DOS time both ways. 2024-01-31 07:00:00.123456 UTC.
+        set_tick(0x11a40, jan31 + 123456);
+        char text[48]{};
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, 0) == 0 && memory.read(0x11b00, text, 24) && !std::strcmp(text, "2024-01-31T07:00:00.12Z"));
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, uint64_t(-330)) == 0 && memory.read(0x11b00, text, 29) && !std::strcmp(text, "2024-01-31T01:30:00.12-05:30"));
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 120) == 0 && memory.read(0x11b00, text, 32) && !std::strcmp(text, "Wed, 31 Jan 2024 09:00:00 +0200"));
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 0) == 0 && memory.read(0x11b00, text, 32) && !std::strcmp(text, "Wed, 31 Jan 2024 07:00:00 +0000"));
+        assert(call(S::rtc_format_3339, 0, 0x11a40, 0) == signed32(0x80b50001U) && call(S::rtc_format_3339_local, 0x11b00, 0) == 0);
+        uint8_t dos_date[16]{};
+        put_le(dos_date, 0, 2024, 2); put_le(dos_date, 2, 1, 2); put_le(dos_date, 4, 31, 2); put_le(dos_date, 6, 7, 2); put_le(dos_date, 8, 30, 2); put_le(dos_date, 10, 59, 2);
+        assert(memory.write(0x11b40, dos_date, 16) && call(S::rtc_get_dos, 0x11b40, 0x11b60) == 0);
+        const uint32_t dos = uint32_t(value32(0x11b60));
+        assert(dos == (29u | 30u << 5 | 7u << 11 | 31u << 16 | 1u << 21 | 44u << 25));
+        assert(call(S::rtc_set_dos, 0x11b80, dos) == 0);
+        uint8_t back_dos[16];
+        assert(memory.read(0x11b80, back_dos, 16) && get_le(back_dos, 2) == 2024 && get_le(back_dos + 4, 2) == 31 && get_le(back_dos + 10, 2) == 58);
+        put_le(dos_date, 2, 13, 2);
+        assert(memory.write(0x11b40, dos_date, 16) && call(S::rtc_get_dos, 0x11b40, 0x11b60) == signed32(0x80b50009U));
     }
     // Timed locks take a deadline (CLOCK_REALTIME timespec) or a relative time in microseconds.
     {
