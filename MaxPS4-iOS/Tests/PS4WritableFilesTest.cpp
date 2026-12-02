@@ -827,6 +827,17 @@ int main() {
         assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
         assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
     }
+    // Save data memory sync and backup, PlayGo's to-do list, another title's
+    // save (not found), entitlement keys (none), the mutex kind.
+    {
+        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
+        assert(resolve_libkernel("WAzWTZm1H+I", "libSceSaveData", "libSceSaveData", 1) == S::save_transfer_mount);
+        assert(call(S::save_transfer_mount, 0x10f00, 0x10f40) == signed32(0x809F0008U) && call(S::save_transfer_mount, 0, 0x10f40) == signed32(0x809F0000U));
+        assert(resolve_libkernel("XTWR0UXvcgs", "libSceAppContent", "libSceAppContent", 1) == S::entitlement_key);
+        assert(call(S::entitlement_key, 1, 0x10f00, 0x10f40) == signed32(0x80D90007U) && call(S::entitlement_key, 1, 0, 0x10f40) == signed32(0x80D90002U));
+        assert(resolve_libkernel("J9rlRuQ8H5s", "libScePosix", "libScePosix", 1) == S::mutexattr_settype);
+    }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {
         assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);

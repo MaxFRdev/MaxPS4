@@ -284,6 +284,8 @@ constexpr Binding bindings[] = {
     {"pthread_mutexattr_destroy", "HF7lK46xzjY", PS4KernelService::mutexattr_destroy},
     {"pthread_mutexattr_settype", "mDmgMOGVUqg", PS4KernelService::mutexattr_settype},
     {"pthread_mutexattr_gettype", "GZFlI7RhuQo", PS4KernelService::mutexattr_gettype},
+    // FreeBSD's kind: the same values as the type.
+    {"pthread_mutexattr_setkind_np", "J9rlRuQ8H5s", PS4KernelService::mutexattr_settype},
     {"pthread_mutexattr_setprotocol", "5txKfcMUAok", PS4KernelService::mutexattr_accept},
     {"pthread_cond_init", "0TyVk4MSLt0", PS4KernelService::cond_init},
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
@@ -1302,6 +1304,14 @@ constexpr Binding bindings[] = {
     {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
     {"sceVideoOutGetBufferLabelAddress", "OcQybQejHEY", PS4KernelService::video_label_address, "libSceVideoOut"},
+    // Save data memory is written through and saves need no backup; another
+    // title's save is not there; add-ons have no entitlement keys; PlayGo has
+    // the whole game installed.
+    {"sceSaveDataSyncSaveDataMemory", "wiT9jeC7xPw", PS4KernelService::succeed, "libSceSaveData"},
+    {"sceSaveDataBackup", "z1JA8-iJt3k", PS4KernelService::succeed, "libSceSaveData"},
+    {"sceSaveDataTransferringMount", "WAzWTZm1H+I", PS4KernelService::save_transfer_mount, "libSceSaveData"},
+    {"sceAppContentGetEntitlementKey", "XTWR0UXvcgs", PS4KernelService::entitlement_key, "libSceAppContent"},
+    {"scePlayGoSetToDoList", "gUPGiOQ1tmQ", PS4KernelService::succeed, "libScePlayGo"},
     // Progress bars of dialogs that finish at once (msg_open, save_dialog_open).
     {"sceMsgDialogProgressBarInc", "Gc5k1qcK4fs", PS4KernelService::succeed, "libSceMsgDialog"},
     {"sceMsgDialogProgressBarSetMsg", "6H-71OdrpXM", PS4KernelService::succeed, "libSceMsgDialog"},
@@ -3518,6 +3528,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         }
     case S::np_state: return c.rsi && write(c.rsi, 1, 4) ? 0 : signed32(0x80550003U); // 1: signed out.
     case S::np_signed_out: return signed32(0x80550006U);
+    case S::save_transfer_mount: return c.rdi && c.rsi ? signed32(0x809F0008U) : signed32(0x809F0000U);
+    case S::entitlement_key: return c.rsi && c.rdx ? signed32(0x80D90007U) : signed32(0x80D90002U);
     case S::np_create_request: return next_np_request_++;
     // sceAppContentInitialize(initParam, bootParam*): bootParam.attr 0 (normal boot).
     case S::app_init: return !c.rsi || write(c.rsi, 0, 4) ? 0 : signed32(0x80D90002U);

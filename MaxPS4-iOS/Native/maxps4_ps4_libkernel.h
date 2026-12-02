@@ -233,7 +233,10 @@ enum class PS4KernelService : uint32_t {
     pool_batch,
     // POSIX kqueue() and kevent(kq, changes, nchanges, events, nevents, timespec*)
     // over the Orbis event queues: user events and periodic timers.
-    posix_kqueue, posix_kevent
+    posix_kqueue, posix_kevent,
+    // sceSaveDataTransferringMount (no other title's save: not found);
+    // sceAppContentGetEntitlementKey(label, entitlementLabel*, key*) (no keys).
+    save_transfer_mount, entitlement_key
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
