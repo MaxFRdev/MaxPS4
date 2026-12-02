@@ -241,7 +241,11 @@ enum class PS4KernelService : uint32_t {
     // vertex_sgpr, instance_sgpr, flags): the last two on the stack.
     gnm_draw_indirect_multi, gnm_draw_index_indirect_multi,
     // sceVideoOutSubmitChangeBufferAttribute(handle, group, attribute*).
-    video_change_attribute
+    video_change_attribute,
+    // No PlayStation Camera, Move or VR headset: camera calls refused (not
+    // connected), sceMoveOpen's handle, sceHmdOpen refused (disconnected),
+    // sceHmdGetDeviceInformation(info*) not detected.
+    camera_not_connected, move_open, hmd_disconnected, hmd_device_info
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

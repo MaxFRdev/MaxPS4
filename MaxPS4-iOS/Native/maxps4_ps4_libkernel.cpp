@@ -1307,6 +1307,37 @@ constexpr Binding bindings[] = {
     {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
     {"sceVideoOutGetBufferLabelAddress", "OcQybQejHEY", PS4KernelService::video_label_address, "libSceVideoOut"},
     {"sceVideoOutSubmitChangeBufferAttribute", "IOdgHlCGU-k", PS4KernelService::video_change_attribute, "libSceVideoOut"},
+    // No PlayStation Camera: none attached, the rest refused as not connected
+    // (the missing-import stub answered 0, a success).
+    {"sceCameraIsAttached", "p6n3Npi3YY4", PS4KernelService::succeed, "libSceCamera"},
+    {"sceCameraOpen", "BHn83xrF92E", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraClose", "OMS9LlcrvBo", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraStart", "9EpRYMy7rHU", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraStop", "2G2C0nmd++M", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetFrameData", "mxgMmR+1Kr0", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetDeviceInfo", "WZpxnSAM-ds", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetConfig", "ZaqmGEtYuL0", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraSetConfig", "VQ+5kAqsE2Q", PS4KernelService::camera_not_connected, "libSceCamera"},
+    // No Move controller: a handle, as shadPS4 gives one, then nothing
+    // connected (ORBIS_MOVE_ERROR_NO_CONTROLLER_CONNECTED is 1).
+    {"sceMoveInit", "j1ITE-EoJmE", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveTerm", "tsZi60H4ypY", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveOpen", "HzC60MfjJxU", PS4KernelService::move_open, "libSceMove"},
+    {"sceMoveClose", "XX6wlxpHyeo", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveReadStateLatest", "ttU+JOhShl4", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveReadStateRecent", "f2bcpK6kJfg", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveGetDeviceInfo", "GWXTyxs4QbE", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveGetExtensionPortInfo", "y5h7f8H1Jnk", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveSetLightSphere", "T8KYHPs1JE8", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveResetLightSphere", "zuxWAg3HAac", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveSetVibration", "IFQwtT2CeY0", PS4KernelService::succeed, "libSceMove"},
+    // No VR headset.
+    {"sceHmdInitialize", "K4KnH0QkT2c", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdInitialize315", "s-J66ar9g50", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdTerminate", "z-RMILqP6tE", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdOpen", "d2g5Ij7EUzo", PS4KernelService::hmd_disconnected, "libSceHmd"},
+    {"sceHmdClose", "6biw1XHTSqQ", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdGetDeviceInformation", "thDt9upZlp8", PS4KernelService::hmd_device_info, "libSceHmd"},
     // Save data memory is written through and saves need no backup; another
     // title's save is not there; add-ons have no entitlement keys; PlayGo has
     // the whole game installed.
@@ -3539,6 +3570,16 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         }
     case S::np_state: return c.rsi && write(c.rsi, 1, 4) ? 0 : signed32(0x80550003U); // 1: signed out.
     case S::np_signed_out: return signed32(0x80550006U);
+    case S::camera_not_connected: return signed32(0x802E0010U);
+    case S::move_open: return 0x30b0100;
+    case S::hmd_disconnected: return signed32(0x81110004U);
+    // OrbisHmdDeviceInformation (32 bytes): status NOT_DETECTED (2), the rest 0.
+    case S::hmd_device_info: {
+        if (!c.rdi) return signed32(0x81110008U);
+        uint8_t info[32]{};
+        info[0] = 2;
+        return memory_.write(c.rdi, info, sizeof info) ? 0 : signed32(0x81110008U);
+    }
     case S::save_transfer_mount: return c.rdi && c.rsi ? signed32(0x809F0008U) : signed32(0x809F0000U);
     case S::entitlement_key: return c.rsi && c.rdx ? signed32(0x80D90007U) : signed32(0x80D90002U);
     case S::np_create_request: return next_np_request_++;

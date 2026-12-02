@@ -838,6 +838,18 @@ int main() {
         assert(call(S::entitlement_key, 1, 0x10f00, 0x10f40) == signed32(0x80D90007U) && call(S::entitlement_key, 1, 0, 0x10f40) == signed32(0x80D90002U));
         assert(resolve_libkernel("J9rlRuQ8H5s", "libScePosix", "libScePosix", 1) == S::mutexattr_settype);
     }
+    // No camera, Move controller or VR headset.
+    {
+        assert(resolve_libkernel("p6n3Npi3YY4", "libSceCamera", "libSceCamera", 1) == S::succeed);
+        assert(resolve_libkernel("BHn83xrF92E", "libSceCamera", "libSceCamera", 1) == S::camera_not_connected);
+        assert(call(S::camera_not_connected) == signed32(0x802E0010U));
+        assert(resolve_libkernel("HzC60MfjJxU", "libSceMove", "libSceMove", 1) == S::move_open && call(S::move_open) > 0);
+        assert(resolve_libkernel("ttU+JOhShl4", "libSceMove", "libSceMove", 1) == S::answer_true);
+        assert(resolve_libkernel("d2g5Ij7EUzo", "libSceHmd", "libSceHmd", 1) == S::hmd_disconnected && call(S::hmd_disconnected) == signed32(0x81110004U));
+        assert(resolve_libkernel("thDt9upZlp8", "libSceHmd", "libSceHmd", 1) == S::hmd_device_info);
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::hmd_device_info, 0x10f00) == 0);
+        assert(value32(0x10f00) == 2 && value32(0x10f04) == 0 && value32(0x10f1c) == 0 && call(S::hmd_device_info, 0) == signed32(0x81110008U));
+    }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {
         assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);
