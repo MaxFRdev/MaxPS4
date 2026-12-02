@@ -193,7 +193,10 @@ enum class PS4KernelService : uint32_t {
     // LocalTime forms (char*, const tick*); Get/SetDosTime.
     rtc_format_3339, rtc_format_3339_local, rtc_format_2822, rtc_format_2822_local, rtc_get_dos, rtc_set_dos,
     // sceAudioOutGetLastOutputTime(handle, u64* processTime), GetSystemState(state*).
-    audio_last_time, audio_system_state
+    audio_last_time, audio_system_state,
+    // libSceMouse / libSceKeyboard with no device: Open, Read (a disconnected mouse,
+    // no key down), Close.
+    mouse_open, mouse_read, mouse_close, keyboard_open, keyboard_read
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -335,6 +338,7 @@ private:
     int32_t system_language_ = 1;
     // AvPlayer and Ngs2 handles: opaque, distinct, never dereferenced by a game.
     std::atomic<uint64_t> media_handles_{0};
+    std::atomic<uint32_t> mice_open_{0}; // sceMouseOpen: bit per index (0, 1)
     // Barriers by the handle a pthread_barrier_t holds. A wait blocks its
     // thread in slices, so that reset() can release it when the game stops.
     struct Barrier { std::mutex lock; std::condition_variable woken; uint32_t count = 0, arrived = 0; uint64_t generation = 0; };

@@ -729,6 +729,15 @@ constexpr Binding bindings[] = {
     {"sceAudioOutGetPortState", "GrQ9s4IrNaQ", PS4KernelService::audio_port_state, "libSceAudioOut"},
     {"sceAudioOutGetLastOutputTime", "Ptlts326pds", PS4KernelService::audio_last_time, "libSceAudioOut"},
     {"sceAudioOutGetSystemState", "R5hemoKKID8", PS4KernelService::audio_system_state, "libSceAudioOut"},
+    // libSceMouse / libSceKeyboard: no mouse or keyboard is connected.
+    {"sceMouseInit", "Qs0wWulgl7U", PS4KernelService::succeed, "libSceMouse"},
+    {"sceMouseOpen", "RaqxZIf6DvE", PS4KernelService::mouse_open, "libSceMouse"},
+    {"sceMouseRead", "x8qnXqh-tiM", PS4KernelService::mouse_read, "libSceMouse"},
+    {"sceMouseClose", "cAnT0Rw-IwU", PS4KernelService::mouse_close, "libSceMouse"},
+    {"sceKeyboardInit", "wadT3QBCGY0", PS4KernelService::succeed, "libSceKeyboard"},
+    {"sceKeyboardOpen", "HJ+KnEHcaxI", PS4KernelService::keyboard_open, "libSceKeyboard"},
+    {"sceKeyboardReadState", "6HpE68bzX6M", PS4KernelService::keyboard_read, "libSceKeyboard"},
+    {"sceKeyboardClose", "0LWei+c7RNc", PS4KernelService::succeed, "libSceKeyboard"},
     {"sceAudioOutSetVolume", "b+uAV89IlxE", PS4KernelService::succeed, "libSceAudioOut"},
     {"msync", "tZY4+SZNFhA", PS4KernelService::succeed, "libkernel", true},
     {"sceKernelMlock", "3k6kx-zOOSQ", PS4KernelService::succeed},
@@ -1329,6 +1338,7 @@ void PS4Libkernel::reset() {
         std::lock_guard<std::mutex> guard(audio_in_lock_);
         audio_in_ports_ = {};
     }
+    mice_open_.store(0);
     {
         std::lock_guard<std::mutex> guard(zlib_lock_);
         zlib_ready_ = false;
@@ -2971,6 +2981,41 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         const uint64_t now = monotonic_us(), process = now >= started_us_ ? now - started_us_ : 0;
         const uint64_t at = !played ? 0 : age >= 0 ? (uint64_t(age) < process ? process - uint64_t(age) : 0) : process + uint64_t(-age);
         return write(c.rsi, at, 8) ? 0 : signed32(0x80260004U);
+    }
+    // sceMouseOpen(user, type 0, index 0 or 1, {u8 flags (1 merged), ...}*): the
+    // handle is the index, as shadPS4 gives it.
+    case S::mouse_open: {
+        const uint32_t index = uint32_t(c.rdx);
+        if (signed32(c.rdi) < 0 || signed32(c.rsi) != 0 || index > 1) return int32_t(0x80DF0001U); // invalid argument
+        uint8_t flags = 0;
+        if (c.rcx && !memory_.read(c.rcx, &flags, 1)) return int32_t(0x80DF0001U);
+        const uint32_t bit = 1u << index;
+        if ((flags & 1) && index != 0) return int32_t(0x80DF0004U); // merged: index 0 only
+        if (mice_open_.fetch_or(bit) & bit) return int32_t(0x80DF0004U); // already opened
+        return int64_t(index);
+    }
+    // sceMouseRead(handle, data*, count 1..64): one entry, no mouse connected
+    // ({u64 time, bool connected, u32 buttons, s32 x, y, wheel, tilt, u8[8]}).
+    case S::mouse_read: case S::mouse_close: {
+        const int32_t handle = signed32(c.rdi);
+        if (service == S::mouse_read && (!c.rsi || signed32(c.rdx) < 1 || signed32(c.rdx) > 64)) return int32_t(0x80DF0001U);
+        if (handle < 0 || handle > 1 || !(mice_open_.load() & (1u << handle))) return int32_t(0x80DF0003U); // invalid handle
+        if (service == S::mouse_close) { mice_open_.fetch_and(~(1u << handle)); return 0; }
+        uint8_t data[40]{};
+        const uint64_t now = monotonic_us();
+        put_le(data, 0, now >= started_us_ ? now - started_us_ : 0, 8);
+        return memory_.write(c.rsi, data, sizeof(data)) ? 1 : int32_t(0x80DF0001U);
+    }
+    // sceKeyboardOpen: handle 1; ReadState(1, {s64 time, u8[8], u32 1, u32 keys, locks,
+    // modifiers, u16 codes[32]}*): no key down.
+    case S::keyboard_open: return 1;
+    case S::keyboard_read: {
+        if (signed32(c.rdi) != 1) return int32_t(0x80DA0003U); // invalid handle
+        uint8_t data[96]{};
+        const uint64_t now = monotonic_us();
+        put_le(data, 0, now >= started_us_ ? now - started_us_ : 0, 8);
+        put_le(data, 16, 1, 4);
+        return c.rsi && memory_.write(c.rsi, data, sizeof(data)) ? 0 : int32_t(0x80DA0001U);
     }
     // GetSystemState({float loudness, u8[4], u64[3]}*): all zero, as shadPS4.
     case S::audio_system_state:

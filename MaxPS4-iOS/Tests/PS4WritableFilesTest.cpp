@@ -746,6 +746,25 @@ int main() {
         assert(call(S::audio_close, uint64_t(port)) == 0);
         assert(resolve_libkernel("Ptlts326pds", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_last_time);
     }
+    // No mouse or keyboard: a disconnected mouse, no key down.
+    {
+        assert(kernel.invoke(S::mouse_open, {1, 1, 0, 0}) == signed32(0x80DF0001U) && kernel.invoke(S::mouse_open, {1, 0, 2, 0}) == signed32(0x80DF0001U));
+        assert(kernel.invoke(S::mouse_open, {1, 0, 0, 0}) == 0 && kernel.invoke(S::mouse_open, {1, 0, 0, 0}) == signed32(0x80DF0004U));
+        uint8_t merged = 1;
+        assert(memory.write(0x10f80, &merged, 1) && kernel.invoke(S::mouse_open, {1, 0, 1, 0x10f80}) == signed32(0x80DF0004U));
+        std::vector<uint8_t> junk(96, 0x77);
+        assert(memory.write(0x10f00, junk.data(), junk.size()));
+        assert(call(S::mouse_read, 0, 0x10f00, 8) == 1);
+        uint8_t mouse[40];
+        assert(memory.read(0x10f00, mouse, 40) && mouse[8] == 0 && get_le(mouse + 12, 4) == 0 && get_le(mouse + 16, 4) == 0 && mouse[39] == 0);
+        assert(call(S::mouse_read, 0, 0x10f00, 65) == signed32(0x80DF0001U) && call(S::mouse_read, 1, 0x10f00, 1) == signed32(0x80DF0003U));
+        assert(call(S::mouse_close, 0) == 0 && call(S::mouse_read, 0, 0x10f00, 1) == signed32(0x80DF0003U));
+        assert(call(S::keyboard_open) == 1 && memory.write(0x10f00, junk.data(), junk.size()) && call(S::keyboard_read, 1, 0x10f00) == 0);
+        uint8_t keys[96];
+        assert(memory.read(0x10f00, keys, 96) && get_le(keys + 16, 4) == 1 && get_le(keys + 20, 4) == 0 && keys[95] == 0);
+        assert(call(S::keyboard_read, 2, 0x10f00) == signed32(0x80DA0003U));
+        assert(resolve_libkernel("x8qnXqh-tiM", "libSceMouse", "libSceMouse", 1) == S::mouse_read);
+    }
     // libSceAudioIn without a microphone: silence, one block per block duration.
     {
         auto open = [&](uint32_t samples, uint32_t rate, uint32_t format) { return kernel.invoke(S::audioin_open, {1, 0, 0, samples, rate, format}); };
