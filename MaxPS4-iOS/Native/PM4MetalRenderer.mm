@@ -402,7 +402,10 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 id<MTLLibrary> have = nil;
                 bool start = false;
                 { std::lock_guard<std::mutex> lock(async->mutex);
-                  const auto found = async->libraries.find(libraryKey);
+                  auto found = async->libraries.find(libraryKey);
+                  // A stage already built with default optimisation serves a size build too.
+                  if (found == async->libraries.end() && !fast)
+                      found = async->libraries.find(AsyncPipelines::LibraryKey{stages[which].hash, stages[which].length, true});
                   if (found != async->libraries.end()) { have = found->second; ++async->librariesShared; }
                   else {
                       auto& waiters = async->compiling[libraryKey];
@@ -417,6 +420,9 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                         std::vector<std::function<void(id<MTLLibrary>, NSError*)>> waiters;
                         { std::lock_guard<std::mutex> lock(async->mutex);
                           if (library) async->libraries[libraryKey] = library;
+                          // Its size build is no longer asked for (see above): its memory goes.
+                          if (library && std::get<2>(libraryKey))
+                              async->libraries.erase(AsyncPipelines::LibraryKey{std::get<0>(libraryKey), std::get<1>(libraryKey), false});
                           waiters.swap(async->compiling[libraryKey]);
                           async->compiling.erase(libraryKey); }
                         async->compileDone();
