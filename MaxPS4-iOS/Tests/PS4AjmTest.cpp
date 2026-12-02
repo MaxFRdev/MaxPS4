@@ -136,6 +136,22 @@ int main() {
     assert((s.result & PS4Ajm::result_not_enough_room) && s.written == 0 && s.consumed == 0);
     const std::string note = ajm.note();
     assert(note.find("2 lancements, 1 sans trame (1 place insuffisante") == 0);
+    // DecMp3ParseFrame: the stream's first header; then a Xing frame with LAME's delay and padding.
+    struct { uint64_t frame_size; uint32_t channels, samples, bitrate, rate, delay, frames, total, tag; } parsed{};
+    assert(ajm.parse_mp3_frame(input, sizeof mono_mp3, 1, sideband) == 0 && memory.read(sideband, &parsed, sizeof parsed));
+    assert(parsed.frame_size == 192 && parsed.channels == 1 && parsed.samples == 1152 && parsed.bitrate == 64000 && parsed.rate == 48000);
+    assert(parsed.tag == 0 && parsed.frames == 0 && parsed.total == 0);
+    std::vector<uint8_t> xing(192, 0);
+    std::memcpy(xing.data(), mono_mp3, 4);
+    std::memcpy(&xing[21], "Xing\0\0\0\x01\0\0\0\x64", 12); // 4 + 17 bytes of mono side information; 100 frames
+    std::memcpy(&xing[33], "LAME", 4);
+    xing[33 + 0x15] = 0x24; xing[33 + 0x16] = 0x03; xing[33 + 0x17] = 0xe8; // delay 576, padding 1000
+    assert(memory.write(output, xing.data(), xing.size()));
+    assert(ajm.parse_mp3_frame(output, 192, 1, sideband) == 0 && memory.read(sideband, &parsed, sizeof parsed));
+    assert(parsed.tag == 1 && parsed.frames == 100 && parsed.total == 100 * 1152 - 1576 && parsed.delay == 1152 + 576 + 529);
+    assert(ajm.parse_mp3_frame(output, 192, 0, sideband) == 0 && memory.read(sideband, &parsed, sizeof parsed) && parsed.tag == 0);
+    xing[1] = 0xfd; // layer II
+    assert(memory.write(output, xing.data(), 4) && ajm.parse_mp3_frame(output, 192, 1, sideband) == PS4Ajm::error_invalid_parameter);
     std::puts("PASS AJM MP3: mono frame into a one-frame buffer, room reported, run outcomes");
 
     // AT9.

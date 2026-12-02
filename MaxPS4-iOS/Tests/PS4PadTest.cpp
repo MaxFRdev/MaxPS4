@@ -54,6 +54,11 @@ int main() {
         assert(pad.class_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, info, sizeof info));
         for (uint8_t b : info) assert(b == 0); // a standard controller
         assert(pad.class_information(handle + 77, output + 0x100) == PS4Pad::error(3));
+        uint8_t ext[44];
+        std::memset(ext, 0xcc, sizeof ext); assert(memory.write(output + 0x100, ext, sizeof ext));
+        assert(pad.ext_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, ext, sizeof ext));
+        assert(ps4::get_le(ext + 4, 2) == 1920 && ext[12] == 1 && ext[28] == 0 && ext[43] == 0);
+        assert(pad.ext_information(handle + 77, output + 0x100) == PS4Pad::error(3));
     }
     assert(ps4::get_le(bytes+4,2) == 1920 && ps4::get_le(bytes+6,2) == 950);
     assert(bytes[11] == 1 && bytes[12] == 1);

@@ -523,6 +523,7 @@ int main() {
         assert(value32(0x11a00) == 0x20 && value32(0x11a08) == 0 && value32(0x11a1c) == 0 && value32(0x11a20) == 0xffffffffU);
         assert(value32(0x11a88) == 0 && value32(0x11aa0) == 0xffffffffU);
         assert(memory.write(0x11a00, details, sizeof(details)) && call(S::trophy_unlock_state, 1, 1, 0x11a00, 0x11a10) == 0);
+        assert(call(S::trophy_no_icon, 1, 1, 0, 0x11a10) == signed32(0x80551614U));
         assert(value32(0x11a00) == 0 && value32(0x11a0c) == 0 && value32(0x11a10) == 0);
     }
     // MutexReltimedlockNp locks, or times out while another owner holds it.

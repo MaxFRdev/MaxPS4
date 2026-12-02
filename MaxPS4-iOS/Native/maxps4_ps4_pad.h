@@ -85,6 +85,17 @@ public:
         wire[8] = wire[9] = 1; wire[11] = slot->connections; wire[12] = slot->connected ? 1 : 0;
         return output && memory_.write(output, wire, sizeof(wire)) ? 0 : error(1);
     }
+    // scePadGetExtControllerInformation(handle, info*): 44 bytes, the
+    // controller information then pad types, capability and class data, zero.
+    int64_t ext_information(int32_t handle, uint64_t output) {
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            if (!by_handle(handle)) return error(3);
+        }
+        const uint8_t zeros[44]{};
+        if (!output || !memory_.write(output, zeros, sizeof(zeros))) return error(1);
+        return information(handle, output);
+    }
     // scePadDeviceClassGetExtendedInformation(handle, info*): 20 bytes, device
     // class 0 (a standard controller, not a wheel, guitar, drum or stick).
     int64_t class_information(int32_t handle, uint64_t output) {

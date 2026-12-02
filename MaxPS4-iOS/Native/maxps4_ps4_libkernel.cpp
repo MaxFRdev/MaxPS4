@@ -647,6 +647,7 @@ constexpr Binding bindings[] = {
     {"sceAjmBatchJobRunSplitBufferRa", "7jdAXK+2fMo", PS4KernelService::ajm_job_split, "libSceAjm"},
     {"sceAjmBatchJobInlineBuffer", "stlghnic3Jc", PS4KernelService::ajm_job_inline, "libSceAjm"},
     {"sceAjmInstanceCodecType", "diXjQNiMu-s", PS4KernelService::ajm_codec_type, "libSceAjm"},
+    {"sceAjmDecMp3ParseFrame", "eDFeTyi+G3Y", PS4KernelService::ajm_mp3_parse, "libSceAjm"},
     // Batches run at once: nothing to cancel; AJM sees all of guest memory.
     {"sceAjmBatchCancel", "NVDXiUesSbA", PS4KernelService::succeed, "libSceAjm"},
     {"sceAjmBatchErrorDump", "WfAiBW8Wcek", PS4KernelService::succeed, "libSceAjm"},
@@ -729,6 +730,10 @@ constexpr Binding bindings[] = {
     {"sceNpTrophyGetGameInfo", "YYP3f2W09og", PS4KernelService::trophy_game_info, "libSceNpTrophy"},
     {"sceNpTrophyGetGroupInfo", "wTUwGfspKic", PS4KernelService::trophy_group_info, "libSceNpTrophy"},
     {"sceNpTrophyGetTrophyInfo", "qqUVGDgQBm0", PS4KernelService::trophy_group_info, "libSceNpTrophy"},
+    // No trophy icons (the trophy pack is not read): as a title without them.
+    {"sceNpTrophyGetGameIcon", "HLwz1fRIycA", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
+    {"sceNpTrophyGetGroupIcon", "w4uMPmErD4I", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
+    {"sceNpTrophyGetTrophyIcon", "eBL+l6HG9xk", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
     {"sceNpTrophyGetTrophyUnlockState", "LHuSmO3SLd8", PS4KernelService::trophy_unlock_state, "libSceNpTrophy"},
     {"sceNpTrophyDestroyContext", "E1Wrwd07Lr8", PS4KernelService::succeed, "libSceNpTrophy"},
     {"sceNpTrophyDestroyHandle", "GNcF4oidY0Y", PS4KernelService::succeed, "libSceNpTrophy"},
@@ -1006,6 +1011,8 @@ constexpr Binding bindings[] = {
     {"sceVideoOutModeSetAny_", "pjkDsgxli6c", PS4KernelService::succeed, "libSceVideoOut"},
     {"sceVideoOutSetWindowModeMargins", "MTxxrOCeSig", PS4KernelService::succeed, "libSceVideoOut"},
     {"scePadDeviceClassGetExtendedInformation", "AcslpN1jHR8", PS4KernelService::pad_class_information, "libScePad"},
+    {"scePadGetExtControllerInformation", "hGbf2QTBmqc", PS4KernelService::pad_ext_information, "libScePad"},
+    {"sceRemoteplayGetConnectionStatus", "g3PNjYKWqnQ", PS4KernelService::remoteplay_status, "libSceRemoteplay"},
     {"scePadSetLightBar", "RR4novUEENY", PS4KernelService::succeed, "libScePad"},
     {"scePadResetLightBar", "DscD1i9HX1w", PS4KernelService::succeed, "libScePad"},
     {"scePadSetVibration", "yFVnOdGxvZY", PS4KernelService::succeed, "libScePad"},
@@ -3183,6 +3190,9 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::pad_read_state: return pad_.read(signed32(c.rdi), c.rsi, 1, true);
     case S::pad_information: return pad_.information(signed32(c.rdi), c.rsi);
     case S::pad_class_information: return pad_.class_information(signed32(c.rdi), c.rsi);
+    case S::pad_ext_information: return pad_.ext_information(signed32(c.rdi), c.rsi);
+    // RemoteplayGetConnectionStatus(user, s32* status): no Remote Play session (0, disconnected).
+    case S::remoteplay_status: if (c.rsi) write(c.rsi, 0, 4); return 0;
     case S::audio_init: return audio_.initialize();
     case S::audio_open:
         return audio_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9));
@@ -3409,6 +3419,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         const bool game = service == S::trophy_game_info;
         return zero_sized(game ? c.rdx : c.rcx) && zero_sized(game ? c.rcx : c.r8) ? 0 : signed32(0x80551604U);
     }
+    // Get{Game,Group,Trophy}Icon(context, handle, [id,] buffer, u64* size): ICON_FILE_NOT_FOUND.
+    case S::trophy_no_icon: return signed32(0x80551614U);
     // GetTrophyUnlockState(context, handle, flag array* (128 bits), u32* count).
     case S::trophy_unlock_state: {
         const uint8_t none[16] = {};
@@ -3449,6 +3461,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return int64_t(ajm_.job_run_split(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
     }
     case S::ajm_job_inline: return int64_t(ajm_.job_inline(c.rdi, c.rsi, c.rdx, c.rcx));
+    case S::ajm_mp3_parse: return ajm_.parse_mp3_frame(c.rdi, uint32_t(c.rsi), signed32(c.rdx), c.rcx);
     // InstanceCodecType(instance): the codec in an instance id's bits 14-18.
     case S::ajm_codec_type: return int64_t((c.rdi >> 14) & 0x1f);
     case S::ajm_batch_start: return ajm_.batch_start(c.rsi, c.rdx, c.r9);

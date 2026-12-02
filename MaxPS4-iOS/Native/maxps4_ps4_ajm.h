@@ -178,6 +178,24 @@ public:
         if (batch_id_out) memory_.write(batch_id_out, &id, 4);
         return 0;
     }
+    // DecMp3ParseFrame(stream, size, parse_ofl, AjmDecMp3ParseFrame*): the
+    // layer III header at the stream's start (40 bytes out: u64 frame size,
+    // channels, samples per channel, bitrate, rate, encoder delay, frames,
+    // total samples, the tag found), and with parse_ofl the stream's tag, as
+    // shadPS4 reads it: Xing/Info with LAME's delay and padding, VBRI (with a
+    // following FGH), or Sony's FGH.
+    int64_t parse_mp3_frame(uint64_t stream, uint32_t size, int32_t parse_ofl, uint64_t out) {
+        if (!stream || !out || size < 4) return error_invalid_parameter;
+        std::vector<uint8_t> bytes(std::min<size_t>(size, 8192));
+        if (!memory_.read(stream, bytes.data(), bytes.size())) return error_invalid_parameter;
+        Mp3Frame f;
+        if (!parse_mp3(bytes.data(), bytes.size(), parse_ofl != 0, true, f)) return error_invalid_parameter;
+        uint8_t wire[40] = {};
+        std::memcpy(wire, &f.frame_size, 8);
+        const uint32_t fields[8] = {f.channels, f.samples, f.bitrate, f.rate, f.encoder_delay, f.frames, f.total, f.tag};
+        std::memcpy(wire + 8, fields, sizeof fields);
+        return memory_.write(out, wire, sizeof wire) ? 0 : error_invalid_parameter;
+    }
     // Decoded so far, for the report.
     uint64_t jobs() const { return jobs_; }
     uint64_t samples() const { return samples_; }
@@ -200,6 +218,95 @@ public:
     }
 
 private:
+    struct Mp3Frame {
+        uint64_t frame_size = 0;
+        uint32_t channels = 0, samples = 0, bitrate = 0, rate = 0, encoder_delay = 0, frames = 0, total = 0;
+        uint32_t tag = 0; // 0 none, 1 LAME, 2 VBRI, 3 FGH, 4 VBRI and FGH
+    };
+    static uint32_t big(const uint8_t* p, size_t n) {
+        uint32_t v = 0;
+        for (size_t i = 0; i < n; ++i) v = (v << 8) | p[i];
+        return v;
+    }
+    // An MPEG audio header at p[0, size); `layer3` refuses layers I and II.
+    static bool parse_mp3(const uint8_t* p, size_t size, bool tags, bool layer3, Mp3Frame& f) {
+        static constexpr uint32_t rates[4][4] = {{11025, 12000, 8000, 0}, {}, {22050, 24000, 16000, 0}, {44100, 48000, 32000, 0}};
+        static constexpr uint16_t kbps[4][16] = {
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 0, 0, 0, 0, 0, 0, 0}, {},
+            {0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0},
+            {0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0}};
+        if (size < 4) return false;
+        const uint32_t h = big(p, 4);
+        const uint32_t version = h >> 19 & 3, layer = h >> 17 & 3, crc = !(h >> 16 & 1);
+        if ((h >> 21) != 0x7ff || (layer3 && layer != 1)) return false;
+        f = {};
+        f.rate = rates[version][h >> 10 & 3];
+        f.bitrate = uint32_t(kbps[version][h >> 12 & 15]) * 1000;
+        if (!f.rate || !f.bitrate) return false;
+        const bool mono = (h >> 6 & 3) == 3, v1 = version == 3;
+        f.channels = mono ? 1 : 2;
+        f.samples = v1 ? 1152 : 576;
+        f.frame_size = (v1 ? 144ull : 72ull) * f.bitrate / f.rate + (h >> 9 & 1);
+        if (!tags) return true;
+        // The side information, then the granules' main data: a tag frame has none.
+        const size_t end = std::min<size_t>(size, size_t(f.frame_size));
+        if (end <= 4) return true;
+        const uint8_t* data = p + 4;
+        const size_t available = end - 4;
+        size_t bit = crc ? 16 : 0;
+        auto read = [&](unsigned n) {
+            uint32_t v = 0;
+            for (unsigned i = 0; i < n; ++i, ++bit)
+                v = (v << 1) | (bit / 8 < available ? (data[bit / 8] >> (7 - bit % 8)) & 1u : 0u);
+            return v;
+        };
+        bit += v1 ? (mono ? 18 : 20) : (mono ? 9 : 10);
+        uint32_t main_bits = 0;
+        for (unsigned granule = 0; granule < (v1 ? 2u : 1u); ++granule)
+            for (unsigned c = 0; c < f.channels; ++c) { main_bits += read(12); bit += v1 ? 47 : 51; }
+        bit += main_bits;
+        const size_t skip = (bit + 7) / 8;
+        const uint8_t* at = skip > available ? p + end : data + skip;
+        const uint8_t* last = p + end;
+        if (at + 8 <= last && (!std::memcmp(at, "Xing", 4) || !std::memcmp(at, "Info", 4))) {
+            const uint8_t flags = at[7];
+            const uint8_t* field = at + 8;
+            uint32_t frames = 0;
+            if (flags & 1) {
+                if (field + 4 > last) return true;
+                frames = big(field, 4); f.frames = frames; field += 4;
+            }
+            for (const auto& [mask, bytes] : {std::pair{2, 4}, std::pair{4, 100}, std::pair{8, 4}})
+                if (flags & mask) { field += bytes; if (field > last) return true; }
+            if (field + 0x18 <= last && !std::memcmp(field, "LAME", 4)) {
+                const uint32_t delay = uint32_t(field[0x15]) << 4 | field[0x16] >> 4;
+                const uint32_t padding = uint32_t(field[0x16] & 15) << 8 | field[0x17];
+                if ((flags & 1) && frames) f.total = frames * f.samples - (delay + padding);
+                f.encoder_delay = f.samples + delay + 529;
+                f.tag = 1;
+            }
+        } else if (at + 26 <= last && !std::memcmp(at, "VBRI", 4)) {
+            f.encoder_delay = big(at + 6, 2);
+            f.tag = 2;
+            Mp3Frame next;
+            if (f.frame_size <= size && parse_mp3(p + f.frame_size, size - size_t(f.frame_size), true, false, next) && next.tag == 3) {
+                f.encoder_delay += next.encoder_delay;
+                f.total = next.total;
+                f.tag = 4;
+            }
+        } else if (at + 10 <= last) {
+            // FGH: 0xb4, u16 delay, u32 total samples (big-endian), checked by a CRC-8.
+            while (at + 9 < last && *at != 0xb4) ++at;
+            if (at + 9 < last && *at == 0xb4) {
+                uint8_t check = 0xff;
+                for (int i = 0; i < 9; ++i)
+                    for (int j = 7; j >= 0; --j)
+                        check = uint8_t(((check >> 7) & 1) != ((at[i] >> j) & 1) ? check * 2 : (check * 2) ^ 0x45);
+                if (at[9] == check) { f.encoder_delay = big(at + 1, 2); f.total = big(at + 3, 4); f.tag = 3; }
+            }
+        }
+        return true;
+    }
     static constexpr uint32_t magic = 0x414a4d00u, kind_run = 1, kind_control = 2, kind_split = 3, kind_inline = 4;
     // A run job's flags as the console's helpers keep them: sideband (45-47),
     // run (11-12), codec and revision (0-10).
