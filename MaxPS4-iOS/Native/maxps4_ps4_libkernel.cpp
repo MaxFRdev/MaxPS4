@@ -1267,6 +1267,14 @@ constexpr Binding bindings[] = {
     {"sceHttpGetMemoryPoolStats", "16sMmVuOvgU", PS4KernelService::pool_stats, "libSceHttp"},
     {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
     {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
+    // Called once each at start by Call of Duty: Modern Warfare Remastered, left
+    // unresolved until now: the WebApi library's context (as sceHttpInit's) and
+    // callbacks registered with nothing ever to report while signed out.
+    {"sceNpWebApiInitialize", "G3AnLNdRBjE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceHttpsSetSslCallback", "htyBOoWeS58", PS4KernelService::succeed, "libSceHttp"},
+    {"sceNpRegisterStateCallback", "VfRSmPmj8Q8", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpRegisterPlusEventCallback", "GImICnh+boA", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpRegisterGamePresenceCallback", "uFJpaKNBAj4", PS4KernelService::succeed, "libSceNpManager"},
     {"sceNetGetMemoryPoolStats", "rMyh97BU5pY", PS4KernelService::pool_stats, "libSceNet"},
     {"sceNetEpollCreate", "SF47kB2MNTo", PS4KernelService::net_epoll_create, "libSceNet"},
     {"sceNetEpollControl", "ZVw46bsasAk", PS4KernelService::net_epoll_control, "libSceNet"},

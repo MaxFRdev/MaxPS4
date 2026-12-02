@@ -800,6 +800,11 @@ int main() {
         for (auto [nid, library] : {std::pair{"16sMmVuOvgU", "libSceHttp"}, {"-PoIzr3PEk0", "libSceSsl"}, {"3OnubUs02UM", "libSceNpWebApi"}})
             assert(resolve_libkernel(nid, library, library, 1) == S::pool_stats);
         assert(resolve_libkernel("T2UOKf00ZN0", "libSceNpParty", "libSceNpParty", 1) == S::np_party_members);
+        // Then its WebApi context and callbacks with nothing to report.
+        assert(resolve_libkernel("G3AnLNdRBjE", "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool && call(S::net_pool, 1, 0x10000) > 0);
+        assert(resolve_libkernel("htyBOoWeS58", "libSceHttp", "libSceHttp", 1) == S::succeed);
+        for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4"})
+            assert(resolve_libkernel(nid, "libSceNpManager", "libSceNpManager", 1) == S::succeed);
     }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
