@@ -33,10 +33,15 @@ public:
         if (initialized_) return error(0x0e);
         initialized_ = true; return 0;
     }
+    // Channels and bytes per sample of a port format (param & 0xff): S16 or
+    // float, mono, stereo or 8 channels.
+    static uint32_t channels(uint32_t format) { return format == 0 || format == 3 ? 1 : format == 1 || format == 4 ? 2 : 8; }
+    static uint32_t sample_bytes(uint32_t format) { return format == 3 || format == 4 || format == 5 || format == 7 ? 4 : 2; }
     // sceAudioOutOpen(user, type, index, length, frequency, param): the handle.
-    int64_t open(int32_t, int32_t type, int32_t index, uint32_t length, uint32_t frequency, uint32_t param) {
+    // libSceAudio3d opens its ports whether or not the game initialized AudioOut.
+    int64_t open(int32_t, int32_t type, int32_t index, uint32_t length, uint32_t frequency, uint32_t param, bool needs_init = true) {
         std::lock_guard<std::mutex> lock(lock_);
-        if (!initialized_) return error(0x0f);
+        if (needs_init && !initialized_) return error(0x0f);
         // Main, BGM, voice, personal, pad speaker and aux ports.
         if (type < 0 || (type > 4 && type != 127)) return error(0x0a);
         if (index != 0) return error(0x03);
@@ -62,6 +67,25 @@ public:
     }
     // sceAudioOutOutput(handle, samples): a null pointer only waits.
     int64_t output(int32_t handle, uint64_t samples) {
+        if (!samples) return play(handle, nullptr, 0);
+        uint32_t length = 0, format = 0;
+        {
+            std::lock_guard<std::mutex> lock(lock_);
+            Port* port = find(handle);
+            if (!port) return error(0x03);
+            length = port->length; format = port->format;
+        }
+        std::vector<uint8_t> wire(size_t(length) * channels(format) * sample_bytes(format));
+        if (!memory_.read(samples, wire.data(), wire.size())) return error(0x04);
+        return play(handle, wire.data(), wire.size());
+    }
+    // Output of a buffer already on the host, in the port's format (libSceAudio3d).
+    int64_t output_host(int32_t handle, const uint8_t* wire, size_t size) {
+        return play(handle, wire, size);
+    }
+private:
+    // Queues one buffer (`size` bytes; past them, silence) and waits for the previous one.
+    int64_t play(int32_t handle, const uint8_t* wire, size_t size) {
         uint32_t length = 0, format = 0;
         {
             std::lock_guard<std::mutex> lock(lock_);
@@ -70,15 +94,14 @@ public:
             length = port->length; format = port->format;
         }
         std::vector<float> stereo;
-        if (samples) {
-            const uint32_t channels = format == 0 || format == 3 ? 1 : format == 1 || format == 4 ? 2 : 8;
-            const bool floating = format == 3 || format == 4 || format == 5 || format == 7;
-            std::vector<uint8_t> wire(size_t(length) * channels * (floating ? 4 : 2));
-            if (!memory_.read(samples, wire.data(), wire.size())) return error(0x04);
+        if (wire) {
+            const uint32_t channels = PS4AudioOut::channels(format);
+            const bool floating = sample_bytes(format) == 4;
             stereo.resize(size_t(length) * 2);
             auto sample = [&](size_t i) {
-                if (!floating) return float(int16_t(ps4::get_le(wire.data() + 2 * i, 2))) / 32768.0f;
-                const uint32_t bits = uint32_t(ps4::get_le(wire.data() + 4 * i, 4));
+                if (!floating) return (2 * i + 2 <= size) ? float(int16_t(ps4::get_le(wire + 2 * i, 2))) / 32768.0f : 0.0f;
+                if (4 * i + 4 > size) return 0.0f;
+                const uint32_t bits = uint32_t(ps4::get_le(wire + 4 * i, 4));
                 float value; std::memcpy(&value, &bits, 4);
                 return value == value ? value : 0.0f; // NaN plays as silence.
             };
@@ -102,7 +125,7 @@ public:
             Port* port = find(handle);
             if (!port) return error(0x03); // Closed by another thread meanwhile.
             ++stats_.outputs;
-            if (samples) push(*port, stereo);
+            if (wire) push(*port, stereo);
             // The previous buffer ends at `due`; this one plays after it.
             previous = port->due;
             port->started = std::max(previous, now);
@@ -114,6 +137,7 @@ public:
             (void)threads_.sleep(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(previous - now).count()));
         return 0;
     }
+public:
     // sceAudioOutGetLastOutputTime: how long ago the last buffer began to play
     // (negative: it begins later); played is false before the first output.
     int64_t last_output(int32_t handle, int64_t& age_us, bool& played) {

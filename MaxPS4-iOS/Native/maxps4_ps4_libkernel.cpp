@@ -487,6 +487,46 @@ constexpr Binding bindings[] = {
     {"scePadOpenExt2", "71E9e6n+2R8", PS4KernelService::pad_open_ext, "libScePad"},
     {"scePadReadExt", "QjwkT2Ycmew", PS4KernelService::pad_read, "libScePad"},
     {"scePadReadStateExt", "5Wf4q349s+Q", PS4KernelService::pad_read_state, "libScePad"},
+    // libSceAudio3d: beds and objects mixed to stereo, played through AudioOut.
+    {"sceAudio3dInitialize", "UmCvjSmuZIw", PS4KernelService::audio3d_initialize, "libSceAudio3d"},
+    {"sceAudio3dTerminate", "WW1TS2iz5yc", PS4KernelService::audio3d_terminate, "libSceAudio3d"},
+    {"sceAudio3dGetDefaultOpenParameters", "Im+jOoa5WAI", PS4KernelService::audio3d_default_parameters, "libSceAudio3d"},
+    {"sceAudio3dPortOpen", "XeDDK0xJWQA", PS4KernelService::audio3d_port_open, "libSceAudio3d"},
+    {"sceAudio3dPortCreate", "UHFOgVNz0kk", PS4KernelService::audio3d_port_create, "libSceAudio3d"},
+    {"sceAudio3dPortClose", "OyVqOeVNtSk", PS4KernelService::audio3d_port_close, "libSceAudio3d"},
+    {"sceAudio3dObjectReserve", "jO2tec4dJ2M", PS4KernelService::audio3d_object_reserve, "libSceAudio3d"},
+    {"sceAudio3dObjectUnreserve", "1HXxo-+1qCw", PS4KernelService::audio3d_object_unreserve, "libSceAudio3d"},
+    {"sceAudio3dObjectSetAttribute", "V1FBFpNIAzk", PS4KernelService::audio3d_object_attribute, "libSceAudio3d"},
+    {"sceAudio3dObjectSetAttributes", "4uyHN9q4ZeU", PS4KernelService::audio3d_object_attributes, "libSceAudio3d"},
+    {"sceAudio3dBedWrite", "9tEwE0GV0qo", PS4KernelService::audio3d_bed_write, "libSceAudio3d"},
+    {"sceAudio3dBedWrite2", "xH4Q9UILL3o", PS4KernelService::audio3d_bed_write2, "libSceAudio3d"},
+    {"sceAudio3dPortAdvance", "lw0qrdSjZt8", PS4KernelService::audio3d_advance, "libSceAudio3d"},
+    {"sceAudio3dPortPush", "VEVhZ9qd4ZY", PS4KernelService::audio3d_push, "libSceAudio3d"},
+    {"sceAudio3dPortFlush", "ZOGrxWLgQzE", PS4KernelService::audio3d_flush, "libSceAudio3d"},
+    {"sceAudio3dPortGetQueueLevel", "YaaDbDwKpFM", PS4KernelService::audio3d_queue_level, "libSceAudio3d"},
+    {"sceAudio3dPortGetAttributesSupported", "9ZA23Ia46Po", PS4KernelService::audio3d_attributes_supported, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOpen", "ucEsi62soTo", PS4KernelService::audio3d_out_open, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOutput", "7NYEzJ9SJbM", PS4KernelService::audio3d_out_output, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOutputs", "HbxYY27lK6E", PS4KernelService::audio3d_out_outputs, "libSceAudio3d"},
+    {"sceAudio3dAudioOutClose", "pZlOm1aF3aA", PS4KernelService::audio3d_out_close, "libSceAudio3d"},
+    // Speaker arrays, reports, port state queries and the GPU renderer: nothing to do.
+    {"sceAudio3dCreateSpeakerArray", "lvWMW6vEqFU", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dDeleteSpeakerArray", "8hm6YdoQgwg", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMemorySize", "kEqqyDkmgdI", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMixCoefficients", "-R1DukFq7Dk", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMixCoefficients2", "-Re+pCWvwjQ", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortDestroy", "Mw9mRQtWepY", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortFreeState", "uJ0VhGcxCTQ", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetList", "SEggctIeTcI", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetParameters", "flPcUaXVXcw", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetState", "CKHlRW2E9dA", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetStatus", "iRX6GJs9tvE", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortQueryDebug", "-pzYDZozm+M", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortSetAttribute", "Yq9bfUQ0uJg", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dReportRegisterHandler", "QfNXBrKZeI0", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dReportUnregisterHandler", "psv2gbihC1A", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dSetGpuRenderer", "yEYXcbAGK14", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dStrError", "Aacl5qkRU6U", PS4KernelService::succeed, "libSceAudio3d"},
     {"sceAvPlayerInit", "aS66RI0gGgo", PS4KernelService::avplayer_init, "libSceAvPlayer"},
     {"sceAvPlayerInitEx", "o9eWRkSL+M4", PS4KernelService::avplayer_init_ex, "libSceAvPlayer"},
     {"sceNgs2SystemCreate", "koBbCMvOKWw", PS4KernelService::ngs2_system_create, "libSceNgs2"},
@@ -1404,7 +1444,7 @@ PS4KernelService resolve_libkernel(std::string_view symbol, std::string_view lib
     return PS4KernelService::unresolved;
 }
 PS4Libkernel::PS4Libkernel(PS4GuestMemory& memory, PS4VirtualMemory* dynamic)
-    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
+    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
 PS4Libkernel::~PS4Libkernel() {
     reset();
 }
@@ -1438,6 +1478,7 @@ void PS4Libkernel::reset() {
     videoout_.reset();
     user_service_.reset();
     pad_.reset();
+    audio3d_.reset();
     audio_.reset();
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
@@ -3344,6 +3385,33 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return int64_t(ajm_.job_run(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
     }
     case S::ajm_batch_start: return ajm_.batch_start(c.rsi, c.rdx, c.r9);
+    // libSceAudio3d (maxps4_ps4_audio3d.h).
+    case S::audio3d_initialize: return audio3d_.initialize(int64_t(c.rdi));
+    case S::audio3d_terminate: return audio3d_.terminate();
+    case S::audio3d_default_parameters: return audio3d_.default_parameters(c.rdi);
+    case S::audio3d_port_open: return audio3d_.port_open(signed32(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_port_create: return audio3d_.port_create(uint32_t(c.rdi), uint32_t(c.rsi), int64_t(c.rdx), c.rcx);
+    case S::audio3d_port_close: return audio3d_.port_close(uint32_t(c.rdi));
+    case S::audio3d_object_reserve: return audio3d_.object_reserve(uint32_t(c.rdi), c.rsi);
+    case S::audio3d_object_unreserve: return audio3d_.object_unreserve(uint32_t(c.rdi), uint32_t(c.rsi));
+    case S::audio3d_object_attribute: return audio3d_.object_attribute(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, c.r8);
+    case S::audio3d_object_attributes: return audio3d_.object_attributes(uint32_t(c.rdi), uint32_t(c.rsi), c.rdx, c.rcx);
+    case S::audio3d_bed_write: return audio3d_.bed_write(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, uint32_t(c.r8), 0);
+    case S::audio3d_bed_write2: return audio3d_.bed_write(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, uint32_t(c.r8), uint32_t(c.r9));
+    case S::audio3d_advance: return audio3d_.advance(uint32_t(c.rdi));
+    case S::audio3d_push: return audio3d_.push(uint32_t(c.rdi), uint32_t(c.rsi));
+    case S::audio3d_flush: return audio3d_.flush(uint32_t(c.rdi));
+    case S::audio3d_queue_level: return audio3d_.queue_level(uint32_t(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_attributes_supported: return audio3d_.attributes_supported(uint32_t(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_out_open: {
+        // AudioOutOpen(port, user, type, index, length, frequency, param): param on the stack.
+        uint64_t param = 0;
+        if (!c.rsp || !memory_.read(c.rsp + 8, &param, 8)) return PS4Audio3d::error_invalid_parameter;
+        return audio3d_.audio_out_open(uint32_t(c.rdi), signed32(c.rsi), signed32(c.rdx), signed32(c.rcx), uint32_t(c.r8), uint32_t(c.r9), uint32_t(param));
+    }
+    case S::audio3d_out_output: return audio3d_.audio_out_output(signed32(c.rdi), c.rsi);
+    case S::audio3d_out_outputs: return audio3d_.audio_out_outputs(c.rdi, uint32_t(c.rsi));
+    case S::audio3d_out_close: return audio3d_.audio_out_close(signed32(c.rdi));
     case S::ajm_batch_wait: return 0;
     case S::save_term: save_umount(0); return 0;
     case S::save_mount2: return save_mount(c.rdi, c.rsi);

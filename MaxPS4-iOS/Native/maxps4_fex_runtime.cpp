@@ -2994,7 +2994,15 @@ extern "C" int32_t maxps4_fex_engine_ajm_status(maxps4_fex_engine* engine, uint6
 }
 extern "C" int32_t maxps4_fex_engine_ajm_note(maxps4_fex_engine* engine, char* text, size_t size) {
     if (!engine || !text || !size) return -EINVAL;
-    const std::string note = engine->libkernel.ajm().note();
+    std::string note = engine->libkernel.ajm().note();
+    const auto audio3d = engine->libkernel.audio3d().stats();
+    if (audio3d.mixes || audio3d.ports) {
+        char line[160];
+        std::snprintf(line, sizeof line, " · Audio3d : %u ports, %llu mixages, %llu joués (%llu beds, %llu objets)", audio3d.ports,
+                      (unsigned long long)audio3d.mixes, (unsigned long long)audio3d.played, (unsigned long long)audio3d.beds,
+                      (unsigned long long)audio3d.objects);
+        note += line;
+    }
     std::snprintf(text, size, "%s", note.c_str());
     return 0;
 }

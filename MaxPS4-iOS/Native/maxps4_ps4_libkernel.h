@@ -7,6 +7,7 @@
 #include "maxps4_ps4_pad.h"
 #include "maxps4_ps4_audio_out.h"
 #include "maxps4_ps4_ajm.h"
+#include "maxps4_ps4_audio3d.h"
 #include "maxps4_ps4_gnm.h"
 #include "maxps4_ps4_gnm_queue.h"
 #include <algorithm>
@@ -206,7 +207,13 @@ enum class PS4KernelService : uint32_t {
     rtc_parse_3339, rtc_parse_any,
     // GetMemoryPoolStats(context, {u64 pool, max in use, in use, s32}*) of libSceHttp, libSceSsl and
     // libSceNpWebApi (zeros); sceNpPartyGetMembers (not in a party), sceNpPartyGetState(u16*).
-    pool_stats, np_party_members, np_party_state
+    pool_stats, np_party_members, np_party_state,
+    // libSceAudio3d (maxps4_ps4_audio3d.h).
+    audio3d_initialize, audio3d_terminate, audio3d_default_parameters, audio3d_port_open, audio3d_port_create,
+    audio3d_port_close, audio3d_object_reserve, audio3d_object_unreserve, audio3d_object_attribute,
+    audio3d_object_attributes, audio3d_bed_write, audio3d_bed_write2, audio3d_advance, audio3d_push, audio3d_flush,
+    audio3d_queue_level, audio3d_attributes_supported, audio3d_out_open, audio3d_out_output, audio3d_out_outputs,
+    audio3d_out_close
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -306,6 +313,7 @@ public:
     PS4Pad& pad() { return pad_; }
     PS4AudioOut& audio() { return audio_; }
     PS4Ajm& ajm() { return ajm_; }
+    PS4Audio3d& audio3d() { return audio3d_; }
     PS4GnmQueue& graphics() { return graphics_; }
     // The last console_limit bytes the game wrote to its stdout and stderr.
     std::string console() { std::lock_guard<std::mutex> guard(lock_); return std::string(console_.begin(), console_.end()); }
@@ -333,6 +341,7 @@ private:
     PS4UserService user_service_;
     PS4Pad pad_;
     PS4AudioOut audio_;
+    PS4Audio3d audio3d_;
     PS4Ajm ajm_;
     PS4Gnm gnm_;
     PS4GnmQueue graphics_;
