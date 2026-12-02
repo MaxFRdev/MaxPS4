@@ -435,6 +435,8 @@ constexpr Binding bindings[] = {
     {"sceGnmDrawIndexOffset", "oYM+YzfCm2Y", PS4KernelService::gnm_draw_index_offset, "libSceGnmDriver"},
     {"sceGnmDrawIndirect", "4v+otIIdjqg", PS4KernelService::gnm_draw_indirect, "libSceGnmDriver"},
     {"sceGnmDrawIndexIndirect", "ED9-Fjr8Ta4", PS4KernelService::gnm_draw_index_indirect, "libSceGnmDriver"},
+    {"sceGnmDrawIndirectMulti", "f5QQLp9rzGk", PS4KernelService::gnm_draw_indirect_multi, "libSceGnmDriver"},
+    {"sceGnmDrawIndexIndirectMulti", "5q95ravnueg", PS4KernelService::gnm_draw_index_indirect_multi, "libSceGnmDriver"},
     {"sceGnmDispatchIndirect", "Z43vKp5k7r0", PS4KernelService::gnm_dispatch_indirect, "libSceGnmDriver"},
     {"sceGnmDispatchInitDefaultHardwareState", "nF6bFRUBRAU", PS4KernelService::gnm_dispatch_init, "libSceGnmDriver"},
     {"sceGnmDrawInitDefaultHardwareState", "Idffwf3yh8s", PS4KernelService::gnm_init350, "libSceGnmDriver"},
@@ -3047,6 +3049,13 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         const uint32_t flags = c.rsp && memory_.read(c.rsp + 8, stack, 4) ? uint32_t(get_le(stack, 4)) : 0;
         return gnm_.draw_indirect(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx),uint32_t(c.r8),uint32_t(c.r9),
                                   flags, service == S::gnm_draw_index_indirect);
+    }
+    case S::gnm_draw_indirect_multi: case S::gnm_draw_index_indirect_multi: {
+        uint8_t stack[16]{};
+        const bool read = c.rsp && memory_.read(c.rsp + 8, stack, sizeof stack);
+        return gnm_.draw_indirect_multi(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx),uint32_t(c.r8),uint32_t(c.r9),
+                                        read ? uint32_t(get_le(stack, 4)) : 0, read ? uint32_t(get_le(stack + 8, 4)) : 0,
+                                        service == S::gnm_draw_index_indirect_multi);
     }
     case S::gnm_dispatch_indirect: return gnm_.dispatch_indirect(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx));
     case S::gnm_dispatch_init: return gnm_.dispatch_init_default_state(c.rdi,uint32_t(c.rsi));

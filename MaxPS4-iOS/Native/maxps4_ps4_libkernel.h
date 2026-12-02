@@ -236,7 +236,10 @@ enum class PS4KernelService : uint32_t {
     posix_kqueue, posix_kevent,
     // sceSaveDataTransferringMount (no other title's save: not found);
     // sceAppContentGetEntitlementKey(label, entitlementLabel*, key*) (no keys).
-    save_transfer_mount, entitlement_key
+    save_transfer_mount, entitlement_key,
+    // sceGnmDraw(Index)IndirectMulti(cmdbuf, size, data_offset, max_count, stage,
+    // vertex_sgpr, instance_sgpr, flags): the last two on the stack.
+    gnm_draw_indirect_multi, gnm_draw_index_indirect_multi
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
