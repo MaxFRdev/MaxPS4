@@ -764,6 +764,11 @@ int main() {
         assert(call(S::audio_last_time, 99, 0x10f00) == signed32(0x80260003U) && call(S::audio_last_time, uint64_t(port), 0) == signed32(0x80260004U));
         assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::audio_system_state, 0x10f00) == 0);
         assert(memory.read(0x10f00, when, 8) && get_le(when, 8) == 0);
+        // A buffer output: the samples sent (frames x channels); Outputs: the frames per buffer.
+        assert(call(S::audio_output, uint64_t(port), 0x11000) == 512);
+        uint8_t entries[16] = {};
+        put_le(entries, 0, uint64_t(port), 4); put_le(entries, 8, 0x11000, 8);
+        assert(memory.write(0x10f40, entries, sizeof(entries)) && call(S::audio_outputs, 0x10f40, 1) == 256);
         assert(call(S::audio_close, uint64_t(port)) == 0);
         assert(resolve_libkernel("Ptlts326pds", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_last_time);
     }

@@ -195,6 +195,7 @@ int main() {
 #endif
     }
     assert(resolve_libkernel("QOQtbeDqsT4", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_output);
+    assert(resolve_libkernel("OAmWq+OHSjw", "libkernel", "libkernel", 1) == S::optional_zero);
     assert(resolve_libkernel("ekNvsT22rsY", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_open);
     assert(resolve_libkernel("JfEPXVxhFqA", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_init);
     assert(resolve_libkernel("sceKernelOpen", "libScePosix", "libkernel", 1) == S::unresolved);

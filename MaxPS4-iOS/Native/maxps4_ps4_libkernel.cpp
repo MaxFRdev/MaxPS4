@@ -1138,6 +1138,8 @@ constexpr Binding bindings[] = {
     {"pthread_setprio", "a2P9wYGeZvc", PS4KernelService::succeed},
     {"pthread_setcancelstate", "lZzFeSxPl08", PS4KernelService::optional_zero},
     {"pthread_setcanceltype", "2dEhvvjlq30", PS4KernelService::optional_zero},
+    {"scePthreadSetcancelstate", "OAmWq+OHSjw", PS4KernelService::optional_zero},
+    {"scePthreadSetcanceltype", "sCJd99Phct0", PS4KernelService::optional_zero},
     {"pthread_getaffinity_np", "Jb2uGFMr688", PS4KernelService::affinity_np},
     {"pthread_setaffinity_np", "5KWrg7-ZqvE", PS4KernelService::succeed},
     {"pthread_attr_getaffinity_np", "-wzZ7dvA7UU", PS4KernelService::affinity_np},
@@ -3569,15 +3571,20 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return int64_t(page);
     }
     // Outputs(OrbisAudioOutOutputParam* {s32 handle; u32; const void* samples}, count).
+    // Outputs(OrbisAudioOutOutputParam* (handle, samples*), count): the
+    // buffers in order; the frames per buffer, as shadPS4.
     case S::audio_outputs: {
         if (!c.rdi || !c.rsi || c.rsi > 25) return signed32(0x8026000AU);
-        int64_t result = 0;
-        for (uint64_t i = 0; i < c.rsi && !result; ++i) {
+        int64_t frames = 0;
+        for (uint64_t i = 0; i < c.rsi; ++i) {
             uint8_t entry[16];
             if (!memory_.read(c.rdi + 16 * i, entry, sizeof(entry))) return signed32(0x80260005U);
-            result = audio_.output(signed32(get_le(entry, 4)), get_le(entry + 8, 8));
+            const int32_t handle = signed32(get_le(entry, 4));
+            const int64_t result = audio_.output(handle, get_le(entry + 8, 8));
+            if (result < 0) return result;
+            if (i == 0) frames = audio_.frames(handle);
         }
-        return result;
+        return frames;
     }
     // GetPortState(handle, state*): the main output, stereo, full volume.
     case S::audio_port_state: {

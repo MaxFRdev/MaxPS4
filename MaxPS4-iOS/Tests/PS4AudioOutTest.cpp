@@ -53,7 +53,7 @@ int main() {
     std::vector<uint8_t> wire(256 * 2 * 2);
     for (size_t i = 0; i < 512; ++i) ps4::put_le(wire.data(), 2 * i, uint16_t(int16_t(i % 2 ? -16384 : 8192)), 2);
     assert(memory.write(samples, wire.data(), wire.size()));
-    assert(audio.output(stereo, samples) == 0);
+    assert(audio.output(stereo, samples) == 512); // samples sent: frames x channels
     assert(audio.read(out.data(), 100) == 100);
     assert(near(out[0], 0.25f) && near(out[1], -0.5f) && near(out[198], 0.25f) && near(out[199], -0.5f));
     assert(audio.read(out.data(), 200) == 156);
@@ -117,14 +117,14 @@ int main() {
         ps4::put_le(floats.data(), 4 * i, bits, 4);
     }
     assert(memory.write(samples, floats.data(), floats.size()));
-    assert(audio.output(mono, samples) == 0);
+    assert(audio.output(mono, samples) == 256);
     std::vector<uint8_t> eight(256 * 8 * 2, 0);
     // FL 0.25, FR 0, C 0.5, SL 0.5, SR -1 -> L 0.25+0.25+0.25, R 0.25-0.5.
     const int16_t frame[8] = {8192, 0, 16384, 0, 16384, -32768, 0, 0};
     for (size_t f = 0; f < 256; ++f)
         for (size_t c = 0; c < 8; ++c) ps4::put_le(eight.data(), 2 * (8 * f + c), uint16_t(frame[c]), 2);
     assert(memory.write(samples, eight.data(), eight.size()));
-    assert(audio.output(surround, samples) == 0);
+    assert(audio.output(surround, samples) == 2048);
     assert(audio.read(out.data(), 256) == 256);
     assert(out[0] == 1.0f && near(out[1], 0.75f - 0.25f)); // 0.75 + 0.75 clamps to 1.
     assert(near(out[2], 0.75f) && near(out[3], -0.25f));   // NaN played as silence.
@@ -135,7 +135,7 @@ int main() {
         assert(audio.open(1,0,0,2048,48000,0) == i);
     assert(audio.open(1,0,0,256,48000,1) == PS4AudioOut::error(0x05));
     threads.interrupt();
-    for (int i = 0; i < 7; ++i) assert(audio.output(4, samples) == 0); // 7 x 2048 > 12000 frames.
+    for (int i = 0; i < 7; ++i) assert(audio.output(4, samples) == 2048); // 7 x 2048 > 12000 frames.
     threads.resume();
     const auto stats = audio.stats();
     assert(stats.ports == PS4AudioOut::port_limit);
@@ -145,7 +145,7 @@ int main() {
     assert(audio.read(out.data(), 4096) == 4096);
 
     // Concurrent host reads while a game thread outputs.
-    std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 0); });
+    std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 512); });
     for (int i = 0; i < 200; ++i) { (void)audio.read(out.data(), 128); std::this_thread::yield(); }
     game.join();
 

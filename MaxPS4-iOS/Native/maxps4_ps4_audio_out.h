@@ -65,7 +65,8 @@ public:
         if (!port) return error(0x03);
         *port = Port{}; return 0;
     }
-    // sceAudioOutOutput(handle, samples): a null pointer only waits.
+    // sceAudioOutOutput(handle, samples): a null pointer only waits. The
+    // samples sent (frames x channels; 0 for a null pointer), as shadPS4 found.
     int64_t output(int32_t handle, uint64_t samples) {
         if (!samples) return play(handle, nullptr, 0);
         uint32_t length = 0, format = 0;
@@ -77,7 +78,14 @@ public:
         }
         std::vector<uint8_t> wire(size_t(length) * channels(format) * sample_bytes(format));
         if (!memory_.read(samples, wire.data(), wire.size())) return error(0x04);
-        return play(handle, wire.data(), wire.size());
+        const int64_t result = play(handle, wire.data(), wire.size());
+        return result < 0 ? result : int64_t(length) * channels(format);
+    }
+    // A port's buffer length in frames (sceAudioOutOutputs' result).
+    int64_t frames(int32_t handle) {
+        std::lock_guard<std::mutex> lock(lock_);
+        Port* port = find(handle);
+        return port ? int64_t(port->length) : error(0x03);
     }
     // Output of a buffer already on the host, in the port's format (libSceAudio3d).
     int64_t output_host(int32_t handle, const uint8_t* wire, size_t size) {
