@@ -85,6 +85,14 @@ public:
         wire[8] = wire[9] = 1; wire[11] = slot->connections; wire[12] = slot->connected ? 1 : 0;
         return output && memory_.write(output, wire, sizeof(wire)) ? 0 : error(1);
     }
+    // scePadDeviceClassGetExtendedInformation(handle, info*): 20 bytes, device
+    // class 0 (a standard controller, not a wheel, guitar, drum or stick).
+    int64_t class_information(int32_t handle, uint64_t output) {
+        std::lock_guard<std::mutex> lock(lock_);
+        if (!by_handle(handle)) return error(3);
+        const uint8_t wire[20]{};
+        return output && memory_.write(output, wire, sizeof(wire)) ? 0 : error(1);
+    }
     // Player 1 (user 1): the single-player path, unchanged.
     int32_t update(uint32_t buttons, const std::array<uint8_t, 4>& axes,
                    uint8_t l2, uint8_t r2, bool connected) {

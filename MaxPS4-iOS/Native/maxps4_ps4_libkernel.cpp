@@ -353,6 +353,15 @@ constexpr Binding bindings[] = {
     {"sigfillset", "VkTAsrZDcJ0", PS4KernelService::sigfillset, "libkernel", true},
     {"signal", "VADc3MNQ3cM", PS4KernelService::signal, "libkernel", true},
     {"sceKernelIsNeoMode", "WslcK1FQcGI", PS4KernelService::succeed},
+    // A retail console's process: CEX, sandboxed, a PS4 SoC (shadPS4, from hardware).
+    {"sceKernelIsCEX", "8aCOCGoRkUI", PS4KernelService::answer_true},
+    {"sceKernelIsInSandbox", "xeu-pV8wkKs", PS4KernelService::answer_true},
+    {"sceKernelGetMainSocId", "0vTn5IDMU9A", PS4KernelService::main_soc_id},
+    {"sceKernelGetAppInfo", "G-MYv5erXaU", PS4KernelService::app_info},
+    {"sceKernelTitleWorkaroundIsEnabled", "1yca4VvfcNA", PS4KernelService::title_workaround},
+    {"sceKernelGetDirectMemoryType", "BC+OG5m9+bw", PS4KernelService::direct_type},
+    {"sceKernelMemoryPoolGetBlockStats", "bvD+95Q6asU", PS4KernelService::pool_block_stats},
+    {"sceKernelDebugOutText", "9JYNqN6jAKI", PS4KernelService::debug_text},
     {"sceKernelIsAddressSanitizerEnabled", "jh+8XiK4LeE", PS4KernelService::succeed},
     {"sceKernelConvertUtcToLocaltime", "-o5uEDpN+oY", PS4KernelService::utc_to_local},
     {"sceKernelConvertLocaltimeToUtc", "0NTHN1NKONI", PS4KernelService::local_to_utc},
@@ -987,6 +996,7 @@ constexpr Binding bindings[] = {
     {"sceVideoOutConfigureOutputMode_", "N1bEoJ4SRw4", PS4KernelService::succeed, "libSceVideoOut"},
     {"sceVideoOutModeSetAny_", "pjkDsgxli6c", PS4KernelService::succeed, "libSceVideoOut"},
     {"sceVideoOutSetWindowModeMargins", "MTxxrOCeSig", PS4KernelService::succeed, "libSceVideoOut"},
+    {"scePadDeviceClassGetExtendedInformation", "AcslpN1jHR8", PS4KernelService::pad_class_information, "libScePad"},
     {"scePadSetLightBar", "RR4novUEENY", PS4KernelService::succeed, "libScePad"},
     {"scePadResetLightBar", "DscD1i9HX1w", PS4KernelService::succeed, "libScePad"},
     {"scePadSetVibration", "yFVnOdGxvZY", PS4KernelService::succeed, "libScePad"},
@@ -3162,6 +3172,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::pad_read: return pad_.read(signed32(c.rdi), c.rsi, signed32(c.rdx), false);
     case S::pad_read_state: return pad_.read(signed32(c.rdi), c.rsi, 1, true);
     case S::pad_information: return pad_.information(signed32(c.rdi), c.rsi);
+    case S::pad_class_information: return pad_.class_information(signed32(c.rdi), c.rsi);
     case S::audio_init: return audio_.initialize();
     case S::audio_open:
         return audio_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9));
@@ -3206,6 +3217,42 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // modifiers, u16 codes[32]}*): no key down.
     case S::keyboard_open: return 1;
     case S::answer_true: return 1;
+    case S::main_soc_id: return 0x710f10;
+    // GetAppInfo(pid, OrbisKernelAppInfo*): 72 bytes; a param.sfo (has_param_sfo
+    // at 44), no title workaround bits.
+    case S::app_info: {
+        if (!c.rsi) return 0;
+        uint8_t info[72] = {};
+        info[44] = 1;
+        return memory_.write(c.rsi, info, sizeof info) ? 0 : kernel_error(fault);
+    }
+    // TitleWorkaroundIsEnabled(OrbisKernelTitleWorkaround* {version, align,
+    // u64 ids[2]}, bit, s32* result): the bit, below 0x3a.
+    case S::title_workaround: {
+        if (!c.rdi || !c.rdx) return kernel_error(fault);
+        const int32_t bit = signed32(c.rsi);
+        if (bit < 0 || bit >= 0x3a) return kernel_error(inval);
+        uint8_t ids[8];
+        if (!memory_.read(c.rdi + 8, ids, sizeof ids)) return kernel_error(fault);
+        return write(c.rdx, (get_le(ids, 8) >> bit) & 1, 4) ? 0 : kernel_error(fault);
+    }
+    // MemoryPoolGetBlockStats(stats*, size): four zero block counts (the pools are not used).
+    case S::pool_block_stats: {
+        if (!c.rdi || !c.rsi) return 0;
+        const uint8_t zeros[16] = {};
+        return memory_.write(c.rdi, zeros, std::min<uint64_t>(c.rsi, sizeof zeros)) ? 0 : kernel_error(fault);
+    }
+    // DebugOutText(unknown, text): debug output, as the game's standard output.
+    case S::debug_text: {
+        char text[1024];
+        if (!c.rsi || !memory_.read_cstring(c.rsi, text, sizeof text)) return 0;
+        const size_t length = std::strlen(text);
+        std::fwrite(text, 1, length, stderr);
+        std::lock_guard<std::mutex> guard(lock_);
+        console_.insert(console_.end(), text, text + length);
+        if (console_.size() > console_limit) console_.erase(console_.begin(), console_.end() - std::ptrdiff_t(console_limit));
+        return 0;
+    }
     // Pool statistics: nothing allocated (the pools are not used).
     case S::pool_stats:
         if (!c.rsi) return 0;
@@ -3850,7 +3897,7 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::direct_map: case S::flexible_map: case S::posix_mmap:
     case S::direct_available: case S::direct_allocate_main: case S::flexible_map_unnamed: case S::flexible_release:
     case S::virtual_query: case S::query_protection: case S::sdk_version: case S::system_version:
-    case S::reserve_range: case S::mtype_protect: case S::direct_query:
+    case S::reserve_range: case S::mtype_protect: case S::direct_query: case S::direct_type:
     case S::flexible_available: case S::pool_reserve: case S::pool_commit: case S::pool_decommit:
         return memory_service(service, c);
     // MapDirectMemory2(void** addr, len, type, prot, flags, physical, alignment):
@@ -4254,6 +4301,16 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
         uint8_t info[24]{};
         put_le(info, 0, it->first, 8); put_le(info, 8, it->first + it->second, 8);
         return memory_.write(c.rdx, info, sizeof(info)) ? 0 : kernel_error(fault);
+    }
+    // GetDirectMemoryType(physical, s32* type, void** start, void** end): the
+    // allocated range holding it; memory types are not kept (0, write-back onion).
+    case S::direct_type: {
+        auto it = direct_.upper_bound(c.rdi);
+        if (it == direct_.begin() || std::prev(it)->first + std::prev(it)->second <= c.rdi) return kernel_error(noent);
+        --it;
+        if ((c.rsi && !put(c.rsi, 0, 4)) || (c.rdx && !write_pointer(c.rdx, it->first)) ||
+            (c.rcx && !write_pointer(c.rcx, it->first + it->second))) return kernel_error(fault);
+        return 0;
     }
     // QueryMemoryProtection(address, void** start, void** end, s32* protection).
     case S::query_protection: {

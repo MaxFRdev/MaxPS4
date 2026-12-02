@@ -3,6 +3,7 @@
 #include "GuestELFFixture.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 using namespace maxps4;
 int main() {
@@ -47,6 +48,13 @@ int main() {
     assert(pad.read(handle,output,1,true) == 0 && memory.read(output,bytes,4) && ps4::get_le(bytes,4) == 0x4000);
     assert(other.read(handle,output,1,true) == PS4Pad::error(3));
     assert(pad.information(handle,output) == 0 && memory.read(output,bytes,28));
+    {
+        uint8_t info[20];
+        std::memset(info, 0xcc, sizeof info); assert(memory.write(output + 0x100, info, sizeof info));
+        assert(pad.class_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, info, sizeof info));
+        for (uint8_t b : info) assert(b == 0); // a standard controller
+        assert(pad.class_information(handle + 77, output + 0x100) == PS4Pad::error(3));
+    }
     assert(ps4::get_le(bytes+4,2) == 1920 && ps4::get_le(bytes+6,2) == 950);
     assert(bytes[11] == 1 && bytes[12] == 1);
     std::thread producer([&] { for (int i=0;i<1000;++i) assert(pad.update(0x4000,{{1,2,3,4}},5,6,true) == 0); });

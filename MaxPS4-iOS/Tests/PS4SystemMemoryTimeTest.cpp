@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <unistd.h>
 
 using namespace maxps4;
@@ -96,6 +97,11 @@ int main() {
     assert(memory.read(phys, word, 8) && get_le(word, 8) == 0x10000);
     assert(invoke(S::direct_allocate, {0, 0x8000, 0x4000, 0, 0, phys}) == kernel_error(again));
     assert(invoke(S::direct_allocate, {0, 1ULL << 30, 0x1000, 0, 0, phys}) == kernel_error(inval));
+    // GetDirectMemoryType: the allocated range holding an address, type 0.
+    assert(invoke(S::direct_type, {0x11000, 0x11228, 0x11230, 0x11238}) == 0);
+    assert(memory.read(0x11228, word, 4) && get_le(word, 4) == 0 && memory.read(0x11230, word, 8) && get_le(word, 8) == 0x10000);
+    assert(memory.read(0x11238, word, 8) && get_le(word, 8) == 0x14000);
+    assert(invoke(S::direct_type, {0x9000, 0x11228, 0, 0}) == kernel_error(noent) && invoke(S::direct_type, {0x14000, 0, 0, 0}) == kernel_error(noent));
     put_le(word, 0, 0, 8); assert(memory.write(where, word, 8));
     assert(invoke(S::direct_map, {where, 0x8000, 0x33, 0, 0, 0}) == 0 && memory.read(where, word, 8));
     assert(memory.permitted(get_le(word, 8), 0x8000, 6)); // GPU+CPU read/write: CPU read/write.
@@ -140,6 +146,17 @@ int main() {
     assert(invoke(S::flexible_release, {flexible_at, 0x8000}) == 0);
     assert(invoke(S::query_protection, {flexible_at, start_out, end_out, prot_out}) == kernel_error(ps4::access));
     assert(invoke(S::sdk_version, {prot_out}) == 0 && memory.read(prot_out, word, 4) && get_le(word, 4) == 0x09008001);
+    // A retail PS4's process: its SoC, its app info (a param.sfo), title workarounds, pool block stats.
+    assert(invoke(S::main_soc_id, {}) == 0x710f10);
+    uint8_t app[72];
+    std::memset(app, 0xcc, sizeof app); assert(memory.write(info, app, sizeof app));
+    assert(invoke(S::app_info, {1, info}) == 0 && memory.read(info, app, sizeof app) && app[44] == 1 && app[0] == 0 && app[71] == 0);
+    put_le(word, 0, 0x5, 8); assert(memory.write(info + 8, word, 8));
+    assert(invoke(S::title_workaround, {info, 2, prot_out}) == 0 && memory.read(prot_out, word, 4) && get_le(word, 4) == 1);
+    assert(invoke(S::title_workaround, {info, 1, prot_out}) == 0 && memory.read(prot_out, word, 4) && get_le(word, 4) == 0);
+    assert(invoke(S::title_workaround, {info, 0x3a, prot_out}) == kernel_error(inval) && invoke(S::title_workaround, {0, 1, prot_out}) == kernel_error(fault));
+    std::memset(app, 0xcc, sizeof app); assert(memory.write(info, app, sizeof app));
+    assert(invoke(S::pool_block_stats, {info, 12}) == 0 && memory.read(info, app, 16) && app[11] == 0 && app[12] == 0xcc);
     const int64_t anonymous = kernel.invoke(S::posix_mmap, {0, 0x4000, 3, 0x1002, uint64_t(-1LL), 0}, 1, true);
     assert(anonymous > 0 && memory.permitted(uint64_t(anonymous), 0x4000, 6));
     assert(kernel.invoke(S::posix_mmap, {0, 0x4000, 3, 0x2, 3, 0}, 1, true) == -1); // File mapping.
