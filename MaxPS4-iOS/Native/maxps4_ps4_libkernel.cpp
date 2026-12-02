@@ -1298,6 +1298,31 @@ constexpr Binding bindings[] = {
     {"sceNgs2SystemEnumRackHandles", "U-+7HsswcIs", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
     {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
+    // Progress bars of dialogs that finish at once (msg_open, save_dialog_open).
+    {"sceMsgDialogProgressBarInc", "Gc5k1qcK4fs", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceMsgDialogProgressBarSetMsg", "6H-71OdrpXM", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceMsgDialogProgressBarSetValue", "wTpfglkmv34", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceSaveDataDialogClose", "fH46Lag88XY", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogProgressBarInc", "V-uEeFKARJU", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogProgressBarSetValue", "hay1CfTmLyA", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    // Signal handlers a game installs for its crash reports: accepted, never
+    // called (MaxPS4 reports guest faults itself).
+    {"sceKernelInstallExceptionHandler", "WkwEd3N7w0Y", PS4KernelService::succeed},
+    {"sceKernelRemoveExceptionHandler", "Qhv5ARAoOEc", PS4KernelService::succeed},
+    // sync(): files are written through.
+    {"sync", "Y2OqwJQ3lr8", PS4KernelService::succeed},
+    // Spin and yield counts of a mutex: none (0), any accepted.
+    {"pthread_mutex_getspinloops_np", "x4vQj3JKKmc", PS4KernelService::optional_zero},
+    {"pthread_mutex_getyieldloops_np", "OxEIUqkByy4", PS4KernelService::optional_zero},
+    {"pthread_mutex_setspinloops_np", "5-ncLMtL5+g", PS4KernelService::succeed},
+    {"pthread_mutex_setyieldloops_np", "frFuGprJmPc", PS4KernelService::succeed},
+    {"scePadSetLightBarForTracker", "iHuOWdvQVpg", PS4KernelService::succeed, "libScePad"},
+    // The clock is the iPhone's: setting it is accepted, without effect.
+    {"sceRtcSetCurrentTick", "d4fHLCGmY80", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentNetworkTick", "qhDBtIo+auw", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentAdNetworkTick", "sV2tK+yOhBU", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentDebugNetworkTick", "VLDUPKmw5L8", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetConf", "fFLgmNUpChg", PS4KernelService::succeed, "libSceRtc"},
     // libSceFiber (maxps4_ps4_fiber.h): sceFiberInitialize is the SDK's inline
     // wrapper of _sceFiberInitializeImpl, as GetThreadFramePointerAddress is.
     {"_sceFiberInitializeImpl", "hVYD7Ou2pCQ", PS4KernelService::fiber_initialize, "libSceFiber"},

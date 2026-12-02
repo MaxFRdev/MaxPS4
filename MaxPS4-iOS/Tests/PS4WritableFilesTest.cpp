@@ -817,6 +817,15 @@ int main() {
         assert(resolve_libkernel("4lFaRxd-aLs", "libSceNgs2", "libSceNgs2", 1) == S::ngs2_user_data);
         assert(memory.write(0x10f00, "0123456789abcdef", 16) && call(S::ngs2_user_data, 0x1234, 0x10f00) == 0 && value32(0x10f00) == 0 && value32(0x10f04) == 0);
         assert(call(S::ngs2_user_data, 0, 0x10f00) == signed32(0x804A0230U));
+        // Dialog progress bars, exception handlers, sync, mutex spin counts, the light bar, the clock.
+        for (auto [nid, library] : {std::pair{"Gc5k1qcK4fs", "libSceMsgDialog"}, {"6H-71OdrpXM", "libSceMsgDialog"}, {"wTpfglkmv34", "libSceMsgDialog"},
+                                    {"fH46Lag88XY", "libSceSaveDataDialog"}, {"V-uEeFKARJU", "libSceSaveDataDialog"}, {"hay1CfTmLyA", "libSceSaveDataDialog"},
+                                    {"WkwEd3N7w0Y", "libkernel"}, {"Qhv5ARAoOEc", "libkernel"}, {"Y2OqwJQ3lr8", "libScePosix"}, {"5-ncLMtL5+g", "libScePosix"},
+                                    {"frFuGprJmPc", "libkernel"}, {"iHuOWdvQVpg", "libScePad"}, {"d4fHLCGmY80", "libSceRtc"}, {"qhDBtIo+auw", "libSceRtc"},
+                                    {"sV2tK+yOhBU", "libSceRtc"}, {"VLDUPKmw5L8", "libSceRtc"}, {"fFLgmNUpChg", "libSceRtc"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
+        assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
+        assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
     }
     // HTTP stays unavailable whichever way a connection or request is made.
     for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
