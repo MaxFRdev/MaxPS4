@@ -652,6 +652,63 @@ int main() {
         assert(resolve_libkernel("TLar1HULv1Q", "libSceZlib", "libSceZlib", 1) == S::zlib_inflate);
         assert(general_only(S::zlib_wait));
     }
+    // libScePngDec: a 3x2 RGB image (its second row filtered Up) and a 2x2
+    // two-bit palette image, Adam7-interlaced, entry 0 transparent (pixels as
+    // libpng gives them).
+    {
+        static const char rgb[] =
+            "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x03\x00\x00\x00\x02\x08\x02\x00\x00\x00\x12\x16\xf1"
+            "\x4d\x00\x00\x00\x15\x49\x44\x41\x54\x78\xda\x63\xe0\x12\x91\xd3\x30\xb2\x71\x0b\x88\x62\x8a\x82\x01\x00\x28\x00\x04\xef\x06\x5b"
+            "\xfb\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        static const char palette[] =
+            "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02\x02\x03\x00\x00\x01\x78\xdf\xd5"
+            "\x21\x00\x00\x00\x09\x50\x4c\x54\x45\xff\x00\x00\x00\xff\x00\x00\x00\xff\x2d\x4a\xcd\x8a\x00\x00\x00\x01\x74\x52\x4e\x53\x00\x40"
+            "\xe6\xd8\x66\x00\x00\x00\x0e\x49\x44\x41\x54\x78\xda\x63\x60\x60\x70\x60\x98\x00\x00\x01\x56\x00\xd1\xc6\x68\x7a\x52\x00\x00\x00"
+            "\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        static_assert(sizeof(rgb) - 1 == 78 && sizeof(palette) - 1 == 105, "the files above");
+        constexpr uint64_t file = 0x10400, image = 0x11000, create = 0x10f00, handle = 0x10f10, param = 0x10f20, info = 0x10f40;
+        auto word = [&](uint64_t address) { uint8_t w[4]{}; assert(memory.read(address, w, 4)); return uint32_t(get_le(w, 4)); };
+        auto half = [&](uint64_t address) { uint8_t w[2]{}; assert(memory.read(address, w, 2)); return unsigned(get_le(w, 2)); };
+        uint8_t create_param[12]{};
+        put_le(create_param, 0, 12, 4); put_le(create_param, 8, 4096, 4);
+        assert(memory.write(create, create_param, sizeof(create_param)));
+        assert(call(S::png_query, create) == 16 && call(S::png_query, 0) == signed32(0x80690003U));
+        assert(call(S::png_create, create, 0x10e00, 16, handle) == 0 && word(handle) == 0x10e00);
+        auto decode = [&](const char* data, uint32_t size, uint32_t format, uint32_t alpha, uint32_t pitch, uint32_t room) {
+            assert(memory.write(file, data, size));
+            uint8_t wire[32]{};
+            put_le(wire, 0, file, 8); put_le(wire, 8, image, 8); put_le(wire, 16, size, 4); put_le(wire, 20, room, 4);
+            put_le(wire, 24, format, 2); put_le(wire, 26, alpha, 2); put_le(wire, 28, pitch, 4);
+            assert(memory.write(param, wire, sizeof(wire)));
+            return call(S::png_decode, 0x10e00, param, info);
+        };
+        // RGB with the caller's alpha, rows 16 bytes apart: the padding is left alone.
+        std::vector<uint8_t> fill(64, 0xee);
+        assert(memory.write(image, fill.data(), fill.size()));
+        assert(decode(rgb, 78, 0, 0x80, 16, 64) == (3 << 16 | 2));
+        const uint8_t want_rgb[2][16] = {{10, 20, 30, 0x80, 40, 50, 60, 0x80, 70, 80, 90, 0x80, 0xee, 0xee, 0xee, 0xee},
+                                         {100, 110, 120, 0x80, 130, 140, 150, 0x80, 160, 170, 180, 0x80, 0xee, 0xee, 0xee, 0xee}};
+        uint8_t got[32];
+        assert(memory.read(image, got, 32) && !std::memcmp(got, want_rgb, 32));
+        assert(word(info) == 3 && word(info + 4) == 2 && half(info + 8) == 3 && half(info + 10) == 8 && word(info + 12) == 0);
+        // BGRA swaps red and blue; a buffer too small is refused.
+        assert(decode(rgb, 78, 1, 0xff, 0, 24) == (3 << 16 | 2));
+        assert(memory.read(image, got, 4) && got[0] == 30 && got[1] == 20 && got[2] == 10 && got[3] == 0xff);
+        assert(decode(rgb, 78, 0, 0xff, 0, 23) == signed32(0x80690002U));
+        // Palette, interlaced, tRNS: CLUT, 2 bits, flags Adam7 | tRNS.
+        assert(decode(palette, 105, 0, 0xff, 0, 16) == (2 << 16 | 2));
+        const uint8_t want_palette[16] = {255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255};
+        assert(memory.read(image, got, 16) && !std::memcmp(got, want_palette, 16));
+        assert(half(info + 8) == 4 && half(info + 10) == 2 && word(info + 12) == 3);
+        // ParseHeader alone; a damaged signature is invalid data.
+        uint8_t parse[16]{};
+        put_le(parse, 0, file, 8); put_le(parse, 8, 105, 4);
+        assert(memory.write(param, parse, sizeof(parse)) && memory.write(info, fill.data(), 16));
+        assert(call(S::png_parse_header, param, info) == 0 && word(info) == 2 && word(info + 12) == 3);
+        assert(memory.write(file, "\x89PNX", 4) && call(S::png_parse_header, param, info) == signed32(0x80690010U));
+        assert(call(S::png_delete, 0x10e00) == 0 && call(S::png_decode, 0, param, info) == signed32(0x80690004U));
+        assert(resolve_libkernel("WC216DD3El4", "libScePngDec", "libScePngDec", 1) == S::png_decode);
+    }
     // No save is ever backed up: CheckBackupData and RestoreBackupData find none.
     {
         uint8_t check[24]{};

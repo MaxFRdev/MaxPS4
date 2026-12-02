@@ -5,6 +5,7 @@
 #include "maxps4_ps4_libkernel.h"
 #include "maxps4_fex_runtime.h"
 #include "maxps4_ps4_kernel_path.h"
+#include "maxps4_png_decode.h"
 #include "maxps4_zlib_inflate.h"
 #include <algorithm>
 #include <cctype>
@@ -1029,6 +1030,12 @@ constexpr Binding bindings[] = {
     {"sceZlibInflate", "TLar1HULv1Q", PS4KernelService::zlib_inflate, "libSceZlib"},
     {"sceZlibWaitForDone", "uB8VlDD4e0s", PS4KernelService::zlib_wait, "libSceZlib"},
     {"sceZlibGetResult", "2eDcGHC0YaM", PS4KernelService::zlib_result, "libSceZlib"},
+    // libScePngDec: PNG images decoded into game buffers (maxps4_png_decode.h).
+    {"scePngDecQueryMemorySize", "-6srIGbLTIU", PS4KernelService::png_query, "libScePngDec"},
+    {"scePngDecCreate", "m0uW+8pFyaw", PS4KernelService::png_create, "libScePngDec"},
+    {"scePngDecDelete", "QbD+eENEwo8", PS4KernelService::png_delete, "libScePngDec"},
+    {"scePngDecParseHeader", "U6h4e5JRPaQ", PS4KernelService::png_parse_header, "libScePngDec"},
+    {"scePngDecDecode", "WC216DD3El4", PS4KernelService::png_decode, "libScePngDec"},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -3329,6 +3336,69 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         zlib_finished_.pop_front();
         guard.unlock();
         return write(c.rdi, id, 8) ? 0 : signed32(0x8112000EU);
+    }
+    // libScePngDec. QueryMemorySize/Create({u32 size, u32 attribute, u32 maxImageWidth}*...):
+    // the work memory is not used; the handle is its address.
+    case S::png_query: case S::png_create: {
+        constexpr int64_t invalid_addr = int32_t(0x80690001U), invalid_size = int32_t(0x80690002U), invalid_param = int32_t(0x80690003U);
+        uint8_t param[12];
+        if (!c.rdi || !memory_.read(c.rdi, param, sizeof(param))) return invalid_param;
+        const uint32_t attribute = uint32_t(get_le(param + 4, 4)), max_width = uint32_t(get_le(param + 8, 4));
+        if (attribute > 1) return service == S::png_query ? invalid_addr : invalid_param; // as shadPS4
+        if (max_width - 1 > 1000000) return invalid_size;
+        if (service == S::png_query) return 16;
+        if (!c.rsi || !c.rcx) return invalid_addr;
+        return write(c.rcx, c.rsi, 8) ? 0 : invalid_addr;
+    }
+    case S::png_delete: return c.rdi ? 0 : int32_t(0x80690004U);
+    // ParseHeader({png*, u32 size}*, info*) and Decode(handle, {png*, image*, u32 pngSize,
+    // u32 imageSize, u16 format (0 RGBA, 1 BGRA), u16 alpha, u32 pitch}*, info*).
+    // info: u32 width, height, u16 color space, bit depth, u32 flags (1 Adam7, 2 tRNS).
+    case S::png_parse_header: case S::png_decode: {
+        constexpr int64_t invalid_addr = int32_t(0x80690001U), invalid_size = int32_t(0x80690002U), invalid_param = int32_t(0x80690003U),
+                          invalid_data = int32_t(0x80690010U), decode_error = int32_t(0x80690012U);
+        const bool decoding = service == S::png_decode;
+        if (decoding && !c.rdi) return int32_t(0x80690004U); // invalid handle
+        const uint64_t param_at = decoding ? c.rsi : c.rdi, info_at = decoding ? c.rdx : c.rsi;
+        uint8_t param[32]{};
+        if (!param_at || !memory_.read(param_at, param, decoding ? 32 : 16)) return invalid_param;
+        const uint64_t png = get_le(param, 8), image = decoding ? get_le(param + 8, 8) : 0;
+        const uint32_t png_size = uint32_t(get_le(param + (decoding ? 16 : 8), 4));
+        if (!png || (decoding && !image)) return invalid_addr;
+        const uint32_t image_size = uint32_t(get_le(param + 20, 4)), format = uint32_t(get_le(param + 24, 2));
+        const uint8_t alpha = uint8_t(get_le(param + 26, 2)); // the low byte, as libpng's filler
+        uint32_t pitch = uint32_t(get_le(param + 28, 4));
+        if (decoding && format > 1) return invalid_param;
+        // The file as far as it is mapped.
+        std::vector<uint8_t> file(std::min<uint32_t>(png_size, 64u << 20));
+        size_t have = 0;
+        while (have < file.size()) {
+            const size_t piece = std::min<size_t>(file.size() - have, 0x1000 - ((png + have) & 0xfff));
+            if (!memory_.read(png + have, file.data() + have, piece)) break;
+            have += piece;
+        }
+        PngInfo info;
+        if (png_read_info(file.data(), have, info) != PngStatus::ok) return invalid_data;
+        auto put_info = [&]() {
+            static constexpr uint8_t space[7] = {2, 0, 3, 4, 18, 0, 19}; // gray, RGB, CLUT, gray+alpha, RGBA
+            uint8_t wire[16]{};
+            put_le(wire, 0, info.width, 4); put_le(wire, 4, info.height, 4);
+            put_le(wire, 8, space[info.color_type], 2); put_le(wire, 10, info.bit_depth, 2);
+            put_le(wire, 12, (info.interlace ? 1u : 0u) | (info.trns ? 2u : 0u), 4);
+            return memory_.write(info_at, wire, sizeof(wire));
+        };
+        if (!decoding) return info_at && put_info() ? 0 : invalid_addr;
+        if (!pitch) pitch = info.width * 4;
+        const uint64_t needed = (uint64_t(info.height) - 1) * pitch + uint64_t(info.width) * 4;
+        if (pitch < uint64_t(info.width) * 4 || needed > image_size || needed > (1u << 30)) return invalid_size;
+        std::vector<uint8_t> pixels(static_cast<size_t>(needed));
+        const PngStatus decoded = maxps4::png_decode(file.data(), have, pixels.data(), pixels.size(), pitch, format == 1, alpha, info);
+        if (decoded != PngStatus::ok) return decoded == PngStatus::unsupported ? invalid_size : decode_error;
+        // Each row's pixels; the padding past them is the game's.
+        for (uint64_t y = 0; y < info.height; ++y)
+            if (!memory_.write(image + y * pitch, pixels.data() + y * pitch, size_t(info.width) * 4)) return invalid_addr;
+        if (info_at && !put_info()) return invalid_addr;
+        return info.width > 32767 || info.height > 32767 ? 0 : int64_t(info.width << 16 | info.height);
     }
     // GetResult(u64 requestId, u32* dstLength, s32* status).
     case S::zlib_result: {

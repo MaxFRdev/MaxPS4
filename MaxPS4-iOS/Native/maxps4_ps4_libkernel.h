@@ -183,7 +183,9 @@ enum class PS4KernelService : uint32_t {
     // libSceZlib: Initialize, Finalize, Inflate (done in the calling thread), WaitForDone, GetResult.
     zlib_init, zlib_finalize, zlib_inflate, zlib_wait, zlib_result,
     // sceSaveDataCheckBackupData / RestoreBackupData({userId, titleId*, dirName*, ...}*): no backup is ever made.
-    save_no_backup
+    save_no_backup,
+    // libScePngDec: QueryMemorySize, Create, Delete, ParseHeader, Decode (8-bit RGBA/BGRA).
+    png_query, png_create, png_delete, png_parse_header, png_decode
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
