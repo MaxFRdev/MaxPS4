@@ -260,7 +260,9 @@ enum class PS4KernelService : uint32_t {
     // np_thread_create is a guest thread service, like thread_create.
     np_mutex_init, np_cond_init, np_cond_timedwait, np_thread_create,
     np_cmp_npid, np_cmp_npid_order, np_cmp_online_id, np_platform_type,
-    np_sdk_version, np_clock_usec, np_valid_online_id
+    np_sdk_version, np_clock_usec, np_valid_online_id,
+    // sceImeParamInit(SceImeParam*): 96 zero bytes, no user (-1).
+    ime_param_init
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis

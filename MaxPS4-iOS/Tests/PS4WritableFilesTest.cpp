@@ -924,6 +924,13 @@ int main() {
         assert(memory.write(0x11000, "ab\0", 3) && call(S::np_valid_online_id, 0x11000) == 0);
         assert(call(S::np_sdk_version, 0x11000) == 0 && memory.read(0x11000, a, 5) && !std::memcmp(a, "9.00", 5));
         assert(call(S::np_clock_usec, 0x11000) == 0 && call(S::np_clock_usec, 0) == kernel_error(fault));
+        // What NpToolkit registers with the system; sceImeParamInit.
+        assert(resolve_libkernel("wuI7c7UNk0A", "libSceUserService", "libSceUserService", 1) == S::succeed);
+        assert(resolve_libkernel("WmYDzdC4EHI", "libSceIme", "libSceIme", 1) == S::ime_param_init);
+        std::vector<uint8_t> param(100, 0x5a);
+        assert(memory.write(0x11000, param.data(), param.size()) && call(S::ime_param_init, 0x11000) == 0);
+        assert(memory.read(0x11000, param.data(), param.size()) && get_le(param.data(), 4) == 0xffffffffu);
+        assert(param[4] == 0 && param[95] == 0 && param[96] == 0x5a && call(S::ime_param_init, 0) == 0);
     }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {

@@ -316,6 +316,21 @@ constexpr Binding bindings[] = {
     {"sceNpGetSystemClockUsec", "PVVsRmMkO1g", PS4KernelService::np_clock_usec, "libSceNpCommon"},
     {"sceNpIntIsValidOnlineId", "hkeX9iuCwlI", PS4KernelService::np_valid_online_id, "libSceNpCommon"},
     {"sceNpGetSdkVersion", "Pglk7zFj0DI", PS4KernelService::np_sdk_version, "libSceNpCommon"},
+    // What the NpToolkit modules register with the system: nothing ever calls back.
+    {"sceNetCtlRegisterCallbackForNpToolkit", "wIsKy+TfeLs", PS4KernelService::netctl_callback, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallbackForNpToolkit", "2oUqKR5odGc", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlCheckCallbackForNpToolkit", "u5oqtlIP+Fw", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlClearEventForNpToolkit", "saYB0b2ZWtI", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNpCheckCallbackForLib", "JELHf4xPufo", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpRegisterStateCallbackForToolkit", "0c7HbXRKUt4", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpUnregisterStateCallbackForToolkit", "YIvqqvJyjEc", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpCheckCallbackForLib", "JELHf4xPufo", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceUserServiceRegisterEventCallback", "wuI7c7UNk0A", PS4KernelService::succeed, "libSceUserService"},
+    {"sceUserServiceUnregisterEventCallback", "spW--yoLQ9o", PS4KernelService::succeed, "libSceUserService"},
+    {"sceUserServiceRegisterEventCallback", "wuI7c7UNk0A", PS4KernelService::succeed, "libSceUserServiceForNpToolkit", false, false, 0, nullptr, 0, "libSceUserService"},
+    {"sceUserServiceUnregisterEventCallback", "spW--yoLQ9o", PS4KernelService::succeed, "libSceUserServiceForNpToolkit", false, false, 0, nullptr, 0, "libSceUserService"},
+    {"sceCoredumpUnregisterCoredumpHandler", "fFkhOgztiCA", PS4KernelService::succeed, "libSceCoredump", false, false, 0, nullptr, 0, "libkernel"},
+    {"sceImeParamInit", "WmYDzdC4EHI", PS4KernelService::ime_param_init, "libSceIme"},
     {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
@@ -3428,6 +3443,12 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         for (size_t k = 1; k < length; ++k)
             if (!std::isalnum(id[k]) && id[k] != '_' && id[k] != '-') return 0;
         return 1;
+    }
+    case S::ime_param_init: {
+        if (!c.rdi) return 0;
+        uint8_t param[96]{};
+        put_le(param, 0, 0xffffffffu, 4);
+        return memory_.write(c.rdi, param, sizeof param) ? 0 : kernel_error(fault);
     }
     // pthread_mutexattr_getkind_np(attr): the attribute object itself (not a
     // pointer to it), its type returned.
