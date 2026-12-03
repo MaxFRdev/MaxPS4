@@ -103,11 +103,15 @@ struct GuestControl {
     std::atomic<int> parked {0};      // 1 while it waits to be resumed
     std::atomic<bool> inside {false}; // in an HLE call
     std::atomic<bool> captured {false};
+    // SIGURGs a suspension sent and the thread has not handled yet: one can
+    // land after the resume (sent while the first was on its way), and must
+    // not read as a stop then.
+    std::atomic<int> kicks {0};
     uint64_t gregs[16] {}, rip = 0;   // the context captured at the stop
     void reset(uint64_t thread, uint64_t rsp, uint64_t entry) {
         id = thread; start_rsp = rsp; start_rip = entry;
         host.store(pthread_t{}); fex.store(nullptr);
-        requested.store(0); parked.store(0); inside.store(false); captured.store(false);
+        requested.store(0); parked.store(0); inside.store(false); captured.store(false); kicks.store(0);
     }
 };
 struct GuestControls {
@@ -835,6 +839,11 @@ private:
         // suspension holds it.
         if (number == SIGURG) {
             GuestControl* control = GuestControls::self;
+            int sent = 0; // a suspension's signal (stops set `released` first)
+            if (control && !GuestControls::released.load()) {
+                sent = control->kicks.load();
+                while (sent > 0 && !control->kicks.compare_exchange_weak(sent, sent - 1)) {}
+            }
             if (control && control->requested.load() > 0 && !control->parked.load() && !GuestControls::released.load()) {
                 if (guard && !maxps4_jit_held() && guard->context->IsAddressInCodeBuffer(guard->thread, pc)) {
                     static constexpr int host_of[16] = {4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29};
@@ -856,6 +865,9 @@ private:
                 }
                 return;
             }
+            // A late one (the thread was resumed, or waits in an HLE call):
+            // nothing to do, unless a sample asked for this signal too.
+            if (sent > 0 && !(guard && guard->sample_request.load())) return;
         }
         if (number == SIGURG && guard && guard->sample_request.exchange(false)) {
             // Inside the JIT pool lock the thread runs host code; asking FEX
@@ -1274,7 +1286,10 @@ int64_t GuestControls::suspend(uint64_t id) {
         if (control->parked.load()) return 0;
         if (!control->fex.load() || control->inside.load()) { from_state(*control); return 0; } // not started / in a call
         const pthread_t host = control->host.load();
-        if (GuestFaultGuard::available && host != pthread_t{}) ::pthread_kill(host, SIGURG);
+        if (GuestFaultGuard::available && host != pthread_t{}) {
+            control->kicks.fetch_add(1);
+            ::pthread_kill(host, SIGURG);
+        }
         guard.unlock();
         std::this_thread::sleep_for(std::chrono::microseconds(500));
         guard.lock();

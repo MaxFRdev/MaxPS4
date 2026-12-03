@@ -214,6 +214,9 @@ static int suspend_main_test(bool hle) {
     if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
     CHECK(prepared==0);
     CHECK(maxps4_fex_engine_initialize(process)==0);
+    // A thread left suspended ends the run (and reports) instead of hanging.
+    const int limited = maxps4_fex_engine_set_time_limit(process,10000); // no limit under the simulator
+    CHECK(limited==0 || (hle && limited==-ENOTSUP));
     for (int repeat=0;repeat<2;++repeat) {
         uint64_t observed=99, logical_entry=0; uint32_t cpu=0;
         const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
