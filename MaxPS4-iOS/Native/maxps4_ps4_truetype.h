@@ -146,7 +146,8 @@ public:
         if (!loaded_ || id >= glyphs_ || !(scale_x > 0) || !(scale_y > 0) || scale_x > 64 || scale_y > 64) return false;
         std::vector<Point> points;
         std::vector<size_t> ends;
-        if (!outline(id, Transform{}, 0, points, ends)) return false;
+        int budget = 256; // Glyphs visited: a composite may name itself many times over.
+        if (!outline(id, Transform{}, 0, budget, points, ends)) return false;
         if (points.empty()) return true;
         for (auto& p : points) {
             p.x = (p.x + slant * p.y) * scale_x + shift_x;
@@ -156,7 +157,7 @@ public:
         for (const auto& p : points) { x0 = std::min(x0, p.x); x1 = std::max(x1, p.x); y0 = std::min(y0, p.y); y1 = std::max(y1, p.y); }
         const int left = int(std::floor(x0)), right = int(std::ceil(x1)), top = int(std::ceil(y1)), bottom = int(std::floor(y0));
         const int width = std::max(right - left, 1), height = std::max(top - bottom, 1);
-        if (width > 4096 || height > 4096) return false;
+        if (width > 2048 || height > 2048) return false; // 16 MiB of accumulation at most
         out.width = width; out.height = height; out.left = left; out.top = top;
         const size_t stride = size_t(width) + 2;
         std::vector<float> area(stride * size_t(height) + 2, 0.f);
@@ -227,8 +228,8 @@ private:
     }
     // The outline of glyph `id` in font units through `t`, appended:
     // `ends` holds one past each contour's last point.
-    bool outline(uint32_t id, const Transform& t, int depth, std::vector<Point>& points, std::vector<size_t>& ends) const {
-        if (depth > 8 || id >= glyphs_) return false;
+    bool outline(uint32_t id, const Transform& t, int depth, int& budget, std::vector<Point>& points, std::vector<size_t>& ends) const {
+        if (depth > 8 || id >= glyphs_ || --budget < 0 || points.size() > 65536) return false;
         uint32_t at = 0, length = 0;
         if (!glyph_data(id, at, length)) return false;
         if (!length) return true;
@@ -305,7 +306,7 @@ private:
             c.dx = dx; c.dy = dy;
             const Transform combined{t.a * c.a + t.c * c.b, t.b * c.a + t.d * c.b, t.a * c.c + t.c * c.d, t.b * c.c + t.d * c.d,
                                      t.a * c.dx + t.c * c.dy + t.dx, t.b * c.dx + t.d * c.dy + t.dy};
-            if (!outline(component, combined, depth + 1, points, ends)) return false;
+            if (!outline(component, combined, depth + 1, budget, points, ends)) return false;
             if (!(flags & 0x20)) return true;
         }
         return false;
