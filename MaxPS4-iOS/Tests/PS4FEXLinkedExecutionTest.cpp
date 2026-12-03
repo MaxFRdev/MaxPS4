@@ -692,6 +692,54 @@ int main(int argc, char** argv) {
         maxps4_fex_engine_close(process);
     }
     {
+        // Float arguments reach the HLE services: XMM0/XMM1 of the call
+        // (libSceFont's scales), read from the state FEX spilled.
+        auto app = orbis_execution::make_general_float_args_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        std::printf("general float arguments: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==49);
+        std::puts("PASS general float arguments in XMM0/XMM1 -> sceFontStyleFrameSetScalePixel(12.5, 24) -> GetScalePixel -> exit(49)");
+        maxps4_fex_engine_close(process);
+    }
+    for (int which=0; which<2; ++which) {
+        // sceNpCreateThread (remapped to the guest thread service) and
+        // sceNpJoinThread; pthread_timedjoin_np with an invalid, a past and a
+        // far deadline.
+        auto app = which ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        std::printf("general %s: run=%d exited=%u status=%d\n",which ? "timed join" : "NpCommon thread",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==(which ? 84 : 42));
+        std::puts(which ? "PASS general pthread_timedjoin_np: invalid deadline EINVAL, past deadline ETIMEDOUT (still joinable), far deadline joins -> exit(84)" :
+                          "PASS general sceNpCreateThread (name on the stack) -> sceNpJoinThread -> child's value -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
+    {
         // One thread: scePthreadCondTimedwait with nobody to signal times out
         // (no thread needed, so this also runs under the VIXL simulator).
         auto app = orbis_execution::make_general_timedwait_app();

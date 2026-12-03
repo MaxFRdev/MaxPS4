@@ -571,6 +571,133 @@ inline std::vector<uint8_t> make_general_fiber_app() {
     std::copy_n("main fiber",11,b.begin()+0x300+(name-data));
     return b;
 }
+// Float arguments through the HLE gate (XMM0, XMM1): sceFontStyleFrameInit,
+// sceFontStyleFrameSetScalePixel(frame, 12.5f, 24.0f) and
+// sceFontStyleFrameGetScalePixel(frame, &w, &h); exits with w * 2 + h = 49
+// (truncated), or the failing call's error.
+inline std::vector<uint8_t> make_general_float_args_app() {
+    auto b=make_kernel_app();
+    const std::initializer_list<const char*> nids={"la2AOWnHEAc","da4rQ4-+p-4","2QfqfeLblbg"};
+    use_libkernel_imports(b,nids);
+    using orbis_fixture::put;
+    std::fill(b.begin()+0x601,b.begin()+0x700,0);
+    std::string names(1,'\0'); names+="libSceFont"; names.push_back('\0');
+    const size_t module=names.size(); names+="libSceFont"; names.push_back('\0');
+    size_t i=0;
+    for(const char* nid:nids) {
+        put(b,0x818+24*i++,names.size(),4); names+=nid; names+="#B#B"; names.push_back('\0');
+    }
+    std::copy(names.begin(),names.end(),b.begin()+0x600);
+    orbis_fixture::setTag(b,0x61000037,names.size());
+    orbis_fixture::setTag(b,0x6100000f,module|(uint64_t{1}<<32)|(uint64_t{1}<<48));
+    constexpr uint64_t width=data+0x80, height=data+0x84; // 12.5f, 24.0f in the file bytes
+    constexpr uint64_t frame=data+0x100, out_w=data+0x180, out_h=data+0x184;
+    std::vector<uint8_t> code; std::vector<size_t> failures;
+    auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
+    auto imm=[&](uint64_t value,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(value>>(8*n))); };
+    auto rip=[&](std::initializer_list<uint8_t> op,uint64_t target,size_t tail=0) {
+        emit(op); imm(target-(entry+code.size()+4+tail),4);
+    };
+    auto call=[&](size_t index) {
+        rip({0xff,0x15},data+8*index);
+        emit({0x85,0xc0,0x0f,0x85}); failures.push_back(code.size()); imm(0,4);
+    };
+    emit({0x53,0x48,0x89,0xf3});                                   // PUSH RBX; MOV RBX,RSI (exit)
+    rip({0x48,0x8d,0x3d},frame); call(0);                          // init(frame)
+    rip({0x48,0x8d,0x3d},frame); rip({0xf3,0x0f,0x10,0x05},width); rip({0xf3,0x0f,0x10,0x0d},height); call(1); // set(frame, w, h)
+    rip({0x48,0x8d,0x3d},frame); rip({0x48,0x8d,0x35},out_w); rip({0x48,0x8d,0x15},out_h); call(2); // get(frame, &w, &h)
+    rip({0xf3,0x0f,0x10,0x05},out_w); emit({0xf3,0x0f,0x58,0xc0}); rip({0xf3,0x0f,0x58,0x05},out_h); // XMM0 = w + w + h
+    emit({0xf3,0x0f,0x2c,0xf8,0xff,0xd3,0xf4});                    // EDI = (int)XMM0; exit
+    const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
+    for(size_t at:failures) put(code,at,fail-(at+4),4);
+    b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
+    put(b,64+8,0xc00); put(b,64+32,code.size()); put(b,64+40,code.size());
+    put(b,0x300+(width-data),0x41480000u,4); put(b,0x300+(height-data),0x41c00000u,4);
+    return b;
+}
+// sceNpCreateThread(thread*, entry, 40, priority 0, stack 64 KiB, affinity 0,
+// name (stack)) and sceNpJoinThread: the child returns its argument + 2;
+// exits with it (42), or the failing call's error.
+inline std::vector<uint8_t> make_general_np_thread_app() {
+    auto b=make_kernel_app();
+    const std::initializer_list<const char*> nids={"fhJ5uKzcn0w","EjMsfO3GCIA"};
+    use_libkernel_imports(b,nids);
+    using orbis_fixture::put;
+    std::fill(b.begin()+0x601,b.begin()+0x700,0);
+    std::string names(1,'\0'); names+="libSceNpCommon"; names.push_back('\0');
+    const size_t module=names.size(); names+="libSceNpCommon"; names.push_back('\0');
+    size_t i=0;
+    for(const char* nid:nids) {
+        put(b,0x818+24*i++,names.size(),4); names+=nid; names+="#B#B"; names.push_back('\0');
+    }
+    std::copy(names.begin(),names.end(),b.begin()+0x600);
+    orbis_fixture::setTag(b,0x61000037,names.size());
+    orbis_fixture::setTag(b,0x6100000f,module|(uint64_t{1}<<32)|(uint64_t{1}<<48));
+    constexpr uint64_t name=data+0x80, handle=data+0x100, value=data+0x108;
+    std::vector<uint8_t> code; std::vector<size_t> failures;
+    auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
+    auto imm=[&](uint64_t v,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(v>>(8*n))); };
+    auto rip=[&](std::initializer_list<uint8_t> op,uint64_t target,size_t tail=0) {
+        emit(op); imm(target-(entry+code.size()+4+tail),4);
+    };
+    auto check=[&] { emit({0x85,0xc0,0x0f,0x85}); failures.push_back(code.size()); imm(0,4); };
+    emit({0x53,0x48,0x89,0xf3});                                   // PUSH RBX; MOV RBX,RSI (exit)
+    emit({0x48,0x83,0xec,0x08}); rip({0x48,0x8d,0x05},name); emit({0x50}); // SUB RSP,8; PUSH name
+    rip({0x48,0x8d,0x3d},handle); rip({0x48,0x8d,0x35},0); const size_t child_ref=code.size()-4;
+    emit({0xba,40,0,0,0, 0x31,0xc9, 0x41,0xb8}); imm(0x10000,4); emit({0x45,0x31,0xc9}); // EDX=40 ECX=0 R8D=64K R9D=0
+    rip({0xff,0x15},data); emit({0x48,0x83,0xc4,0x10}); check();  // create; ADD RSP,16
+    rip({0x48,0x8b,0x3d},handle); rip({0x48,0x8d,0x35},value); rip({0xff,0x15},data+8); check(); // join
+    rip({0x8b,0x3d},value); emit({0xff,0xd3,0xf4});                // exit(value)
+    const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
+    for(size_t at:failures) put(code,at,fail-(at+4),4);
+    const size_t child=code.size(); put(code,child_ref,child-(child_ref+4),4);
+    emit({0x8d,0x47,0x02,0xc3});                                   // child: EAX = EDI + 2; RET
+    b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
+    put(b,64+8,0xc00); put(b,64+32,code.size()); put(b,64+40,code.size());
+    std::copy_n("np worker",10,b.begin()+0x300+(name-data));
+    return b;
+}
+// pthread_timedjoin_np on a child that waits for a flag: an invalid deadline
+// (2e9 ns) is EINVAL (22), one already past ({0, 0}) is ETIMEDOUT (60) and
+// leaves the child joinable; with the flag set and a far deadline the join
+// returns the child's value (2). Exits with 22 + 60 + 2 = 84.
+inline std::vector<uint8_t> make_general_timedjoin_app() {
+    auto b=make_kernel_app();
+    use_libkernel_imports(b,{"6UgtwV+0zb4","PkS44IGrDkM"});
+    using orbis_fixture::put;
+    constexpr uint64_t invalid=data+0x80, past=data+0x90, far=data+0xa0;
+    constexpr uint64_t handle=data+0x100, value=data+0x108, flag=data+0x110, total=data+0x118;
+    std::vector<uint8_t> code; std::vector<size_t> failures;
+    auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
+    auto imm=[&](uint64_t v,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(v>>(8*n))); };
+    auto rip=[&](std::initializer_list<uint8_t> op,uint64_t target,size_t tail=0) {
+        emit(op); imm(target-(entry+code.size()+4+tail),4);
+    };
+    auto timed=[&](uint64_t deadline) {                            // EAX = timedjoin(handle, &value, deadline)
+        rip({0x48,0x8b,0x3d},handle); rip({0x48,0x8d,0x35},value); rip({0x48,0x8d,0x15},deadline);
+        rip({0xff,0x15},data+8);
+    };
+    emit({0x53,0x48,0x89,0xf3});                                   // PUSH RBX; MOV RBX,RSI (exit)
+    rip({0xc7,0x05},flag,4); imm(0,4); rip({0xc7,0x05},total,4); imm(0,4);
+    rip({0x48,0x8d,0x3d},handle); emit({0x31,0xf6}); rip({0x48,0x8d,0x15},0); const size_t child_ref=code.size()-4;
+    emit({0x31,0xc9,0x45,0x31,0xc0}); rip({0xff,0x15},data);       // scePthreadCreate(&handle, 0, child, 0, 0)
+    emit({0x85,0xc0,0x0f,0x85}); failures.push_back(code.size()); imm(0,4);
+    timed(invalid); rip({0x01,0x05},total);                        // total += EINVAL
+    timed(past); rip({0x01,0x05},total);                           // total += ETIMEDOUT
+    rip({0xc7,0x05},flag,4); imm(1,4);                             // let the child end
+    timed(far); emit({0x85,0xc0,0x0f,0x85}); failures.push_back(code.size()); imm(0,4);
+    rip({0x8b,0x3d},total); rip({0x03,0x3d},value); emit({0xff,0xd3,0xf4}); // exit(total + value)
+    const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
+    for(size_t at:failures) put(code,at,fail-(at+4),4);
+    const size_t child=code.size(); put(code,child_ref,child-(child_ref+4),4);
+    const size_t spin=code.size();
+    rip({0x83,0x3d},flag,1); imm(0,1); emit({0x74}); imm(uint8_t(spin-(code.size()+1)),1); // wait for the flag
+    emit({0xb8,2,0,0,0,0xc3});                                     // return 2
+    b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
+    put(b,64+8,0xc00); put(b,64+32,code.size()); put(b,64+40,code.size());
+    put(b,0x300+(invalid-data)+8,2000000000ull); put(b,0x300+(far-data),0x7fffffffull);
+    return b;
+}
 // One child thread that never returns. With `fault` it loads from address 0
 // while the entry waits in scePthreadJoin; otherwise it spins forever and the
 // entry exits at once with scePthreadCreate's result (0).
