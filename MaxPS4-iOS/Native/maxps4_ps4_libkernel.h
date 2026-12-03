@@ -247,7 +247,20 @@ enum class PS4KernelService : uint32_t {
     // sceHmdGetDeviceInformation(info*) not detected.
     camera_not_connected, move_open, hmd_disconnected, hmd_device_info,
     // sceNetGetRandom(u32*), sceNetGetSystemTime(u64*), sceNetUsleep(s32).
-    net_random, net_system_time, net_usleep
+    net_random, net_system_time, net_usleep,
+    // pthread_cleanup_push / pop: the handler stack of the calling thread.
+    // pop changes the caller's registers to run a handler (changes_registers).
+    cleanup_push, cleanup_pop,
+    // pthread_mutexattr_getkind_np(attr): the type, returned.
+    mutexattr_kind,
+    // pthread_timedjoin_np: a guest thread service, like thread_join.
+    thread_timedjoin,
+    // libSceNpCommon (what the NpToolkit modules games ship import): its
+    // mutexes, conditions and threads are libkernel's; NpId comparisons.
+    // np_thread_create is a guest thread service, like thread_create.
+    np_mutex_init, np_cond_init, np_cond_timedwait, np_thread_create,
+    np_cmp_npid, np_cmp_npid_order, np_cmp_online_id, np_platform_type,
+    np_sdk_version, np_clock_usec, np_valid_online_id
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -278,7 +291,11 @@ constexpr bool general_only(PS4KernelService service) {
            // Fiber switches load guest addresses into the registers (identity mapping).
            service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
            service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
-           service == PS4KernelService::fiber_return;
+           service == PS4KernelService::fiber_return ||
+           // pop jumps to a guest handler; push alone would only fill the stack.
+           service == PS4KernelService::cleanup_push || service == PS4KernelService::cleanup_pop ||
+           service == PS4KernelService::thread_timedjoin ||
+           service == PS4KernelService::np_thread_create || service == PS4KernelService::np_cond_timedwait;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends
@@ -342,17 +359,20 @@ public:
     // `posix`: the trampoline's token had posix_token; an Orbis error result
     // becomes -1 with that error in the thread's errno cell.
     int64_t invoke(PS4KernelService service, const PS4KernelCall& call, uint64_t thread = 1, bool posix = false);
-    // The fiber services that switch contexts (run, switch, return to thread).
-    static bool fiber_switches(PS4KernelService service) {
+    // The services that change the caller's registers: the fiber switches
+    // (run, switch, return to thread) and pthread_cleanup_pop, which runs a
+    // handler.
+    static bool changes_registers(PS4KernelService service) {
         return service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
                service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
-               service == PS4KernelService::fiber_return;
+               service == PS4KernelService::fiber_return || service == PS4KernelService::cleanup_pop;
     }
     // One of them for `thread`, whose registers at the call are in
-    // `registers`: when `switched` comes back true, it holds those to go on
-    // with (PS4Fibers). `exit`: where a fiber entry that returns goes.
-    int64_t fiber(PS4KernelService service, const PS4KernelCall& call, uint64_t thread, PS4FiberRegisters& registers,
-                  uint64_t exit, bool& switched);
+    // `registers` (RSP at the return address the thunk's RET pops): when
+    // `switched` comes back true, it holds those to go on with (PS4Fibers).
+    // `exit`: where a fiber entry that returns goes.
+    int64_t change_registers(PS4KernelService service, const PS4KernelCall& call, uint64_t thread,
+                             PS4FiberRegisters& registers, uint64_t exit, bool& switched);
     PS4Fibers& fibers() { return fibers_; }
     // Fills a linked data object (stack_chk_guard, progname, errno_table) at
     // its guest address. Returns false for an unknown service or bad memory.
@@ -394,6 +414,12 @@ private:
     PS4AudioOut audio_;
     PS4Audio3d audio3d_;
     PS4Fibers fibers_;
+    // pthread_cleanup_push's handlers {routine, argument} per guest thread,
+    // the last pushed at the back. At most cleanup_limit per thread: a
+    // longjmp out of a push's scope leaves its handler behind for good.
+    static constexpr size_t cleanup_limit = 256;
+    std::mutex cleanups_lock_;
+    std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> cleanups_;
     PS4Ajm ajm_;
     PS4Gnm gnm_;
     PS4GnmQueue graphics_;

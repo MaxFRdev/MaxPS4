@@ -213,6 +213,12 @@ Error PS4Threads::mutexattr_gettype(uint64_t slot, uint64_t output) {
     if (!attr) return error;
     return write_output(output, attr->type, 4) ? ok : fault;
 }
+Error PS4Threads::mutexattr_kind(uint64_t token, uint32_t& type) {
+    std::lock_guard<std::mutex> lock(guard_);
+    for (const auto& attr : mutexattrs_)
+        if (token && attr.token == token) { type = attr.type; return ok; }
+    return inval;
+}
 Error PS4Threads::mutexattr_accept(uint64_t slot) {
     std::lock_guard<std::mutex> lock(guard_);
     Error error = ok;
@@ -227,6 +233,14 @@ Error PS4Threads::init(uint64_t slot, uint64_t attributes, uint64_t name) {
         if (!attr) return error;
         type = attr->type;
     }
+    return init_locked(slot, type, name);
+}
+Error PS4Threads::init_typed(uint64_t slot, uint32_t type, uint64_t name) {
+    if (type < error_check || type > adaptive) return inval;
+    std::lock_guard<std::mutex> lock(guard_);
+    return init_locked(slot, type, name);
+}
+Error PS4Threads::init_locked(uint64_t slot, uint32_t type, uint64_t name) {
     if (!writable(slot)) return fault;
     if (name) {
         char text[1024];

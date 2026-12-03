@@ -286,6 +286,58 @@ constexpr Binding bindings[] = {
     {"pthread_mutexattr_gettype", "GZFlI7RhuQo", PS4KernelService::mutexattr_gettype},
     // FreeBSD's kind: the same values as the type.
     {"pthread_mutexattr_setkind_np", "J9rlRuQ8H5s", PS4KernelService::mutexattr_settype},
+    {"pthread_mutexattr_getkind_np", "U6SNV+RnyLQ", PS4KernelService::mutexattr_kind, "libkernel", true},
+    {"pthread_timedjoin_np", "PkS44IGrDkM", PS4KernelService::thread_timedjoin},
+    {"__pthread_cleanup_push_imp", "1xvtUVx1-Sg", PS4KernelService::cleanup_push},
+    {"__pthread_cleanup_pop_imp", "iWsFlYMf3Kw", PS4KernelService::cleanup_pop},
+    {"pthread_cleanup_push", "4ZeZWcMsAV0", PS4KernelService::cleanup_push},
+    {"pthread_cleanup_pop", "RVxb0Ssa5t0", PS4KernelService::cleanup_pop},
+    // libSceNpCommon, and libSceNpCommonCompat of the same module.
+    {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommon"},
+    {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommon"},
+    {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommon"},
+    {"sceNpLwMutexLock", "18j+qk6dRwk", PS4KernelService::mutex_lock, "libSceNpCommon"},
+    {"sceNpMutexUnlock", "oZyb9ktuCpA", PS4KernelService::mutex_unlock, "libSceNpCommon"},
+    {"sceNpLwMutexUnlock", "CQG2oyx1-nM", PS4KernelService::mutex_unlock, "libSceNpCommon"},
+    {"sceNpMutexTryLock", "DuslmoqQ+nk", PS4KernelService::mutex_trylock, "libSceNpCommon"},
+    {"sceNpLwMutexTryLock", "hp0kVgu5Fxw", PS4KernelService::mutex_trylock, "libSceNpCommon"},
+    {"sceNpMutexDestroy", "lQ11BpMM4LU", PS4KernelService::mutex_destroy, "libSceNpCommon"},
+    {"sceNpLwMutexDestroy", "4zxevggtYrQ", PS4KernelService::mutex_destroy, "libSceNpCommon"},
+    {"sceNpCondInit", "q2tsVO3lM4A", PS4KernelService::np_cond_init, "libSceNpCommon"},
+    {"sceNpCondDestroy", "1a+iY5YUJcI", PS4KernelService::cond_destroy, "libSceNpCommon"},
+    {"sceNpCondSignal", "uMJFOA62mVU", PS4KernelService::cond_signal, "libSceNpCommon"},
+    {"sceNpCondTimedwait", "ss2xO9IJxKQ", PS4KernelService::np_cond_timedwait, "libSceNpCommon"},
+    {"sceNpCreateThread", "fhJ5uKzcn0w", PS4KernelService::np_thread_create, "libSceNpCommon"},
+    {"sceNpJoinThread", "EjMsfO3GCIA", PS4KernelService::thread_join, "libSceNpCommon"},
+    {"sceNpCmpNpId", "i8UmXTSq7N4", PS4KernelService::np_cmp_npid, "libSceNpCommon"},
+    {"sceNpCmpNpIdInOrder", "TcwEFnakiSc", PS4KernelService::np_cmp_npid_order, "libSceNpCommon"},
+    {"sceNpCmpOnlineId", "dj+O5aD2a0Q", PS4KernelService::np_cmp_online_id, "libSceNpCommon"},
+    {"sceNpGetPlatformType", "sXVQUIGmk2U", PS4KernelService::np_platform_type, "libSceNpCommon"},
+    {"sceNpGetSystemClockUsec", "PVVsRmMkO1g", PS4KernelService::np_clock_usec, "libSceNpCommon"},
+    {"sceNpIntIsValidOnlineId", "hkeX9iuCwlI", PS4KernelService::np_valid_online_id, "libSceNpCommon"},
+    {"sceNpGetSdkVersion", "Pglk7zFj0DI", PS4KernelService::np_sdk_version, "libSceNpCommon"},
+    {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexLock", "18j+qk6dRwk", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexUnlock", "oZyb9ktuCpA", PS4KernelService::mutex_unlock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexUnlock", "CQG2oyx1-nM", PS4KernelService::mutex_unlock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexTryLock", "DuslmoqQ+nk", PS4KernelService::mutex_trylock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexTryLock", "hp0kVgu5Fxw", PS4KernelService::mutex_trylock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexDestroy", "lQ11BpMM4LU", PS4KernelService::mutex_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexDestroy", "4zxevggtYrQ", PS4KernelService::mutex_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondInit", "q2tsVO3lM4A", PS4KernelService::np_cond_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondDestroy", "1a+iY5YUJcI", PS4KernelService::cond_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondSignal", "uMJFOA62mVU", PS4KernelService::cond_signal, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondTimedwait", "ss2xO9IJxKQ", PS4KernelService::np_cond_timedwait, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCreateThread", "fhJ5uKzcn0w", PS4KernelService::np_thread_create, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpJoinThread", "EjMsfO3GCIA", PS4KernelService::thread_join, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpNpId", "i8UmXTSq7N4", PS4KernelService::np_cmp_npid, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpNpIdInOrder", "TcwEFnakiSc", PS4KernelService::np_cmp_npid_order, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpOnlineId", "dj+O5aD2a0Q", PS4KernelService::np_cmp_online_id, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpGetPlatformType", "sXVQUIGmk2U", PS4KernelService::np_platform_type, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpGetSystemClockUsec", "PVVsRmMkO1g", PS4KernelService::np_clock_usec, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpIntIsValidOnlineId", "hkeX9iuCwlI", PS4KernelService::np_valid_online_id, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"pthread_mutexattr_setprotocol", "5txKfcMUAok", PS4KernelService::mutexattr_accept},
     {"pthread_cond_init", "0TyVk4MSLt0", PS4KernelService::cond_init},
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
@@ -1659,6 +1711,7 @@ void PS4Libkernel::reset() {
     pad_.reset();
     audio3d_.reset();
     fibers_.reset();
+    { std::lock_guard<std::mutex> cleanups(cleanups_lock_); cleanups_.clear(); }
     audio_.reset();
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
@@ -3305,6 +3358,84 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::net_usleep:
         if (signed32(c.rdi) < 0) return signed32(0x80410116U);
         return kernel_error(threads_.sleep(uint32_t(c.rdi)));
+    // pthread_cleanup_push(routine, argument), and __pthread_cleanup_push_imp
+    // with the caller's buffer third (libkernel keeps the stack itself, so
+    // the buffer is left alone). A full stack drops its oldest handler.
+    case S::cleanup_push: {
+        if (!c.rdi) return 0;
+        std::lock_guard<std::mutex> guard(cleanups_lock_);
+        auto& stack = cleanups_[thread];
+        if (stack.size() >= cleanup_limit) stack.erase(stack.begin());
+        stack.emplace_back(c.rdi, c.rsi);
+        return 0;
+    }
+    // sceNpMutexInit / sceNpLwMutexInit(mutex, name, flags): bit 0 makes it
+    // recursive. sceNpCondInit(cond, name, flags).
+    case S::np_mutex_init:
+        if (!threads_.known(thread)) return kernel_error(inval);
+        return kernel_error(threads_.init_typed(c.rdi, (c.rdx & 1) ? PS4Threads::recursive : PS4Threads::error_check, c.rsi));
+    case S::np_cond_init:
+        return threads_.known(thread) ? kernel_error(threads_.cond_init(c.rdi, 0, c.rsi)) : kernel_error(inval);
+    // sceNpCondTimedwait(cond, mutex, usec): 0 waits for good; a timeout is
+    // libSceNpCommon's own error.
+    case S::np_cond_timedwait: {
+        const Error e = threads_.cond_wait(c.rdi, c.rsi, thread, uint32_t(c.rdx) != 0, uint32_t(c.rdx));
+        return e == timedout ? signed32(0x8055800BU) : kernel_error(e);
+    }
+    // SceNpId: online ID text[16], terminator, 3 padding bytes, opt[8],
+    // reserved[8]. CmpNpId(a, b): 0 or NOT_MATCH; CmpNpIdInOrder(a, b, int*
+    // order): -1, 0 or 1; CmpOnlineId(a, b). The text compares as strncmp.
+    case S::np_cmp_npid: case S::np_cmp_npid_order: case S::np_cmp_online_id: {
+        const bool order = service == S::np_cmp_npid_order;
+        const size_t size = service == S::np_cmp_online_id ? 16 : 36;
+        uint8_t a[36]{}, b[36]{};
+        if (!c.rdi || !c.rsi || (order && !c.rdx)) return signed32(0x80550003U);
+        if (!memory_.read(c.rdi, a, size) || !memory_.read(c.rsi, b, size)) return signed32(0x80550003U);
+        int compare = 0;
+        for (size_t k = 0; k < 16 && !compare; ++k) {
+            compare = int(a[k]) - int(b[k]);
+            if (!a[k]) break;
+        }
+        for (size_t k = 20; k < size && !compare; ++k) compare = int(a[k]) - int(b[k]);
+        if (!order) return compare ? signed32(0x80550609U) : 0;
+        return write(c.rdx, uint32_t(compare < 0 ? -1 : compare > 0 ? 1 : 0), 4) ? 0 : signed32(0x80550003U);
+    }
+    // sceNpGetPlatformType(npid): from opt[4..7], "ps3", "psp2" or "ps4" (1-3),
+    // 0 for none.
+    case S::np_platform_type: {
+        uint8_t opt[4]{};
+        if (!c.rdi || !memory_.read(c.rdi + 24, opt, sizeof opt)) return signed32(0x80550003U);
+        if (!opt[0]) return 0;
+        const uint32_t tag = uint32_t(get_le(opt, 4));
+        return tag == 0x00337370 ? 1 : tag == 0x32707370 ? 2 : tag == 0x00347370 ? 3 : signed32(0x80550004U);
+    }
+    // sceNpGetSdkVersion(char[8]): the system version, "9.00".
+    case S::np_sdk_version: {
+        static const char text[] = "9.00";
+        return c.rdi && memory_.write(c.rdi, text, sizeof text) ? 0 : kernel_error(fault);
+    }
+    // sceNpGetSystemClockUsec(int64*): the monotonic clock.
+    case S::np_clock_usec:
+        return write(c.rdi, monotonic_us(), 8) ? 0 : kernel_error(fault);
+    // sceNpIntIsValidOnlineId(id): 3 to 16 letters, digits, '-' or '_',
+    // starting with a letter or digit, terminated. 1 or 0.
+    case S::np_valid_online_id: {
+        uint8_t id[17]{};
+        if (!c.rdi || !memory_.read(c.rdi, id, sizeof id) || id[16]) return 0;
+        size_t length = 0;
+        while (length < 16 && id[length]) ++length;
+        if (length < 3 || !std::isalnum(id[0])) return 0;
+        for (size_t k = 1; k < length; ++k)
+            if (!std::isalnum(id[k]) && id[k] != '_' && id[k] != '-') return 0;
+        return 1;
+    }
+    // pthread_mutexattr_getkind_np(attr): the attribute object itself (not a
+    // pointer to it), its type returned.
+    case S::mutexattr_kind: {
+        uint32_t type = 0;
+        const Error e = threads_.mutexattr_kind(c.rdi, type);
+        return e ? kernel_error(e) : int64_t(type);
+    }
     // sceKernelUuidCreate(SceKernelUuid*): a random version 4 UUID.
     case S::uuid_create: {
         if (!c.rdi) return kernel_error(inval);
@@ -4838,11 +4969,34 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
     default: return kernel_error(nosys);
     }
 }
-int64_t PS4Libkernel::fiber(PS4KernelService service, const PS4KernelCall& c, uint64_t thread, PS4FiberRegisters& registers,
-                            uint64_t exit, bool& switched) {
+int64_t PS4Libkernel::change_registers(PS4KernelService service, const PS4KernelCall& c, uint64_t thread,
+                                       PS4FiberRegisters& registers, uint64_t exit, bool& switched) {
     using S = PS4KernelService;
     switched = false;
     switch (service) {
+    // pthread_cleanup_pop(execute): the last handler comes off; to run it,
+    // the thunk's RET goes to the routine (pushed below the caller's return
+    // address, where RSP is) with the argument in RDI, and the routine's own
+    // RET goes back to the caller. Nothing to pop: nothing happens.
+    case S::cleanup_pop: {
+        std::pair<uint64_t, uint64_t> handler{};
+        {
+            std::lock_guard<std::mutex> guard(cleanups_lock_);
+            auto found = cleanups_.find(thread);
+            if (found == cleanups_.end() || found->second.empty()) return 0;
+            handler = found->second.back();
+            found->second.pop_back();
+            if (found->second.empty()) cleanups_.erase(found);
+        }
+        if (!uint32_t(c.rdi) || !handler.first || registers.rsp < 8) return 0;
+        uint8_t wire[8];
+        put_le(wire, 0, handler.first, 8);
+        if (!memory_.write(registers.rsp - 8, wire, sizeof wire)) return 0;
+        registers.rsp -= 8;
+        registers.rdi = handler.second;
+        switched = true;
+        return 0;
+    }
     case S::fiber_run: return fibers_.run(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);
     case S::fiber_attach_run: return fibers_.run(thread, c.rdi, c.rsi, c.rdx, c.rcx, c.r8, registers, exit, switched);
     case S::fiber_switch: return fibers_.switch_to(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);

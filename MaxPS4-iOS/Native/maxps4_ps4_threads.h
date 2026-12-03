@@ -50,8 +50,12 @@ public:
     ps4::Error mutexattr_destroy(uint64_t slot);
     ps4::Error mutexattr_settype(uint64_t slot, uint64_t type);
     ps4::Error mutexattr_gettype(uint64_t slot, uint64_t output);
+    // The type of the attribute object whose token (the value its slot holds) is `token`.
+    ps4::Error mutexattr_kind(uint64_t token, uint32_t& type);
     ps4::Error mutexattr_accept(uint64_t slot);
     ps4::Error init(uint64_t slot, uint64_t attributes, uint64_t name);
+    // A mutex of `type` (MutexType) without an attribute object (sceNpMutexInit).
+    ps4::Error init_typed(uint64_t slot, uint32_t type, uint64_t name);
     ps4::Error trylock(uint64_t slot, uint64_t thread);
     // pthread_mutex_isowned_np: whether `thread` holds the mutex at `slot` (false for none).
     bool mutex_owned(uint64_t slot, uint64_t thread);
@@ -156,6 +160,7 @@ public:
     static constexpr size_t thread_limit = 128, mutex_limit = 2048, cond_limit = 2048, attr_limit = 256,
                             key_limit = 256, rwlock_limit = 512;
 private:
+    ps4::Error init_locked(uint64_t slot, uint32_t type, uint64_t name);
     struct Mutex { uint64_t token = 0, owner = 0, slot = 0; uint32_t type = error_check, count = 0; };
     // A signal or broadcast starts a new generation with `wakeups` waiters of
     // older generations allowed to return.

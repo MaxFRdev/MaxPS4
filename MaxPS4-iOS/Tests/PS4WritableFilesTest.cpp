@@ -866,6 +866,65 @@ int main() {
         assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::hmd_device_info, 0x10f00) == 0);
         assert(value32(0x10f00) == 2 && value32(0x10f04) == 0 && value32(0x10f1c) == 0 && call(S::hmd_device_info, 0) == signed32(0x81110008U));
     }
+    // libSceNpCommon: libkernel's mutexes and conditions, NpId comparisons.
+    {
+        assert(resolve_libkernel("uEwag-0YZPc", "libSceNpCommon", "libSceNpCommon", 1) == S::np_mutex_init);
+        assert(resolve_libkernel("18j+qk6dRwk", "libSceNpCommon", "libSceNpCommon", 1) == S::mutex_lock);
+        assert(resolve_libkernel("fhJ5uKzcn0w", "libSceNpCommon", "libSceNpCommon", 1) == S::np_thread_create);
+        assert(resolve_libkernel("EjMsfO3GCIA", "libSceNpCommon", "libSceNpCommon", 1) == S::thread_join);
+        assert(general_only(S::np_thread_create) && general_only(S::np_cond_timedwait));
+        size_t count = 0, compat = 0;
+        const auto* exports = libkernel_exports(count);
+        for (size_t k = 0; k < count; ++k)
+            if (!std::strcmp(exports[k].library, "libSceNpCommonCompat")) {
+                ++compat;
+                assert(exports[k].module && !std::strcmp(exports[k].module, "libSceNpCommon"));
+            }
+        assert(compat == 22);
+        const uint64_t mutex = 0x10f00, recursive = 0x10f08, cond = 0x10f10;
+        assert(call(S::np_mutex_init, mutex, path("np", 0x10f80), 0) == 0);
+        assert(call(S::np_mutex_init, recursive, 0, 1) == 0);
+        assert(call(S::mutex_lock, recursive) == 0 && call(S::mutex_lock, recursive) == 0); // recursive
+        assert(call(S::mutex_unlock, recursive) == 0 && call(S::mutex_unlock, recursive) == 0);
+        assert(call(S::mutex_lock, mutex) == 0 && call(S::mutex_lock, mutex) == kernel_error(deadlk)); // error check
+        assert(call(S::np_cond_init, cond, 0, 0) == 0);
+        const auto started = std::chrono::steady_clock::now();
+        assert(call(S::np_cond_timedwait, cond, mutex, 20000) == signed32(0x8055800BU));
+        assert(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(15));
+        assert(call(S::mutex_unlock, mutex) == 0 && call(S::cond_destroy, cond) == 0 && call(S::mutex_destroy, mutex) == 0);
+        // SceNpId: text[16], terminator, padding[3], opt[8], reserved[8].
+        uint8_t a[36]{}, b[36]{};
+        std::memcpy(a, "player_one", 10); std::memcpy(b, "player_one", 10);
+        b[14] = 'x'; // after the terminator: not compared
+        assert(memory.write(0x11000, a, 36) && memory.write(0x11040, b, 36));
+        assert(call(S::np_cmp_npid, 0x11000, 0x11040) == 0 && call(S::np_cmp_online_id, 0x11000, 0x11040) == 0);
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 0);
+        b[30] = 1; // reserved
+        assert(memory.write(0x11040, b, 36) && call(S::np_cmp_npid, 0x11000, 0x11040) == signed32(0x80550609U));
+        assert(call(S::np_cmp_online_id, 0x11000, 0x11040) == 0);
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 0xffffffffu);
+        assert(call(S::np_cmp_npid_order, 0x11040, 0x11000, 0x11080) == 0 && value32(0x11080) == 1);
+        b[3] = 'Z'; // "plaZer_one" < "player_one"
+        assert(memory.write(0x11040, b, 36) && call(S::np_cmp_online_id, 0x11000, 0x11040) == signed32(0x80550609U));
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 1);
+        assert(call(S::np_cmp_npid, 0, 0x11040) == signed32(0x80550003U) && call(S::np_cmp_npid_order, 0x11000, 0x11040, 0) == signed32(0x80550003U));
+        // Platform from opt[4..7]; online IDs.
+        assert(call(S::np_platform_type, 0x11000) == 0);
+        std::memcpy(a + 24, "ps4", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == 3);
+        std::memcpy(a + 24, "psp2", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == 2);
+        std::memcpy(a + 24, "pc\0\0", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == signed32(0x80550004U));
+        assert(call(S::np_valid_online_id, 0x11000) == 1);
+        a[0] = '_';
+        assert(memory.write(0x11000, a, 36) && call(S::np_valid_online_id, 0x11000) == 0);
+        a[0] = 'p'; a[16] = 1; // unterminated
+        assert(memory.write(0x11000, a, 36) && call(S::np_valid_online_id, 0x11000) == 0);
+        assert(memory.write(0x11000, "ab\0", 3) && call(S::np_valid_online_id, 0x11000) == 0);
+        assert(call(S::np_sdk_version, 0x11000) == 0 && memory.read(0x11000, a, 5) && !std::memcmp(a, "9.00", 5));
+        assert(call(S::np_clock_usec, 0x11000) == 0 && call(S::np_clock_usec, 0) == kernel_error(fault));
+    }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {
         assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);

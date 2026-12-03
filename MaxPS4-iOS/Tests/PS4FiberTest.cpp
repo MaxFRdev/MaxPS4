@@ -162,7 +162,7 @@ int main() {
         assert(resolve_libkernel("0dy4JtMUcMQ", "libSceFiber", "libSceFiber", 1) == S::fiber_frame_pointer);
         for (const char* nid : {"asjUJJ+aa8s", "JeNX5F-NzQU", "p+zLIOg27zU", "uq2Y5BFz0PE", "Lcqty+QNWFc", "Kj4nXMpnM8Y", "JzyT91ucGDc"})
             assert(resolve_libkernel(nid, "libSceFiber", "libSceFiber", 1) != S::unresolved);
-        assert(PS4Libkernel::fiber_switches(S::fiber_run) && PS4Libkernel::fiber_switches(S::fiber_return) && !PS4Libkernel::fiber_switches(S::fiber_get_self));
+        assert(PS4Libkernel::changes_registers(S::fiber_run) && PS4Libkernel::changes_registers(S::fiber_return) && !PS4Libkernel::changes_registers(S::fiber_get_self));
         // _sceFiberInitializeWithInternalOptionImpl(..., optParam, flags 0x10, build): size-checked.
         const uint64_t frame = 0x30000, e = 0x10800, stackE = 0x18000;
         const uint64_t stack[4] = {0x401000, 0, PS4Fibers::flag_size_check, 0x3500000};
@@ -173,14 +173,63 @@ int main() {
         assert(kernel.invoke(S::fiber_initialize, {e + 0x100, name, entryD, 0xe0, 0, 0, frame}) == 0);
         assert(kernel.invoke(S::fiber_run, {e, 0, 0, 0, 0, 0, 0}) < 0);
         registers = thread1;
-        assert(kernel.fiber(S::fiber_run, {e, 0x58, out, 0, 0, 0, 0}, 9, registers, exitAt, switched) == 0 && switched);
+        assert(kernel.change_registers(S::fiber_run, {e, 0x58, out, 0, 0, 0, 0}, 9, registers, exitAt, switched) == 0 && switched);
         assert(registers.rsp == stackE + 0x1000 - 16 && registers.rsi == 0x58);
         assert(kernel.invoke(S::fiber_get_self, {out + 8, 0, 0, 0, 0, 0, 0}, 9) == 0 && read64(out + 8) == e);
         registers = PS4FiberRegisters{stackE + 0xf08, 0, 0, 0, 0, 0, 0, 0, 0};
-        assert(kernel.fiber(S::fiber_return, {0x66, 0, 0, 0, 0, 0, 0}, 9, registers, exitAt, switched) == 0 && switched);
+        assert(kernel.change_registers(S::fiber_return, {0x66, 0, 0, 0, 0, 0, 0}, 9, registers, exitAt, switched) == 0 && switched);
         assert(registers.rsp == thread1.rsp && read64(out) == 0x66);
         kernel.reset();
         assert(kernel.invoke(S::fiber_finalize, {e, 0, 0, 0, 0, 0, 0}) == PS4Fibers::error_invalid); // forgotten
     }
-    std::puts("PASS libSceFiber: checks and marks, run, switch, return to thread, resume on another thread, stackless, attach, size check, names, finalize, bindings");
+    // pthread_cleanup_push / pop: a stack per thread; pop(execute) points the
+    // thunk's RET at the handler with its argument in RDI, below the caller's
+    // return address, so the handler returns to the caller.
+    {
+        PS4Libkernel kernel(memory);
+        assert(resolve_libkernel("1xvtUVx1-Sg", "libkernel", "libkernel", 1) == S::cleanup_push);
+        assert(resolve_libkernel("iWsFlYMf3Kw", "libkernel", "libkernel", 1) == S::cleanup_pop);
+        assert(resolve_libkernel("4ZeZWcMsAV0", "libScePosix", "libScePosix", 1) == S::cleanup_push);
+        assert(resolve_libkernel("RVxb0Ssa5t0", "libScePosix", "libScePosix", 1) == S::cleanup_pop);
+        assert(resolve_libkernel("PkS44IGrDkM", "libkernel", "libkernel", 1) == S::thread_timedjoin);
+        assert(resolve_libkernel("U6SNV+RnyLQ", "libScePosix", "libScePosix", 1) == S::mutexattr_kind);
+        assert(PS4Libkernel::changes_registers(S::cleanup_pop) && !PS4Libkernel::changes_registers(S::cleanup_push));
+        assert(general_only(S::cleanup_push) && general_only(S::cleanup_pop) && general_only(S::thread_timedjoin));
+        const uint64_t top = 0x40100, back = 0x400777;
+        assert(memory.write(top, &back, 8));
+        PS4FiberRegisters registers{top, 1, 2, 3, 4, 5, 6, 0x99, 0x98};
+        bool switched = true;
+        auto pop = [&](uint64_t thread, uint64_t execute) {
+            registers = PS4FiberRegisters{top, 1, 2, 3, 4, 5, 6, 0x99, 0x98};
+            assert(kernel.change_registers(S::cleanup_pop, {execute, 0, 0, 0, 0, 0, 0}, thread, registers, exitAt, switched) == 0);
+            return switched;
+        };
+        assert(!pop(9, 1) && registers.rsp == top); // nothing pushed
+        assert(kernel.invoke(S::cleanup_push, {0x401000, 0x22, 0, 0, 0, 0, 0}, 9) == 0);
+        assert(kernel.invoke(S::cleanup_push, {0x401100, 0x33, 0x10800, 0, 0, 0, 0}, 9) == 0); // _imp's buffer
+        assert(kernel.invoke(S::cleanup_push, {0x401200, 0x44, 0, 0, 0, 0, 0}, 10) == 0);
+        assert(kernel.invoke(S::cleanup_push, {0, 0x55, 0, 0, 0, 0, 0}, 10) == 0); // no routine: ignored
+        assert(pop(9, 1) && registers.rsp == top - 8 && read64(top - 8) == 0x401100 && registers.rdi == 0x33);
+        assert(read64(top) == back && registers.rbx == 1 && registers.r15 == 6 && registers.rsi == 0x98);
+        assert(!pop(9, 0) && registers.rsp == top && registers.rdi == 0x99); // popped, not run
+        assert(!pop(9, 1));
+        assert(pop(10, 0x100000001ull) && read64(top - 8) == 0x401200 && registers.rdi == 0x44);
+        assert(!pop(10, 0x100000000ull)); // execute is an int
+        for (uint64_t k = 0; k < 300; ++k) assert(kernel.invoke(S::cleanup_push, {0x402000 + k, k, 0, 0, 0, 0, 0}, 11) == 0);
+        assert(pop(11, 1) && read64(top - 8) == 0x402000 + 299 && registers.rdi == 299);
+        for (int k = 0; k < 254; ++k) assert(pop(11, 1));
+        assert(pop(11, 1) && read64(top - 8) == 0x402000 + 44 && !pop(11, 1)); // the oldest 44 dropped
+        assert(kernel.invoke(S::cleanup_push, {0x401000, 0x22, 0, 0, 0, 0, 0}, 9) == 0);
+        kernel.reset();
+        assert(!pop(9, 1));
+        assert(kernel.invoke(S::cleanup_pop, {1, 0, 0, 0, 0, 0, 0}, 9) < 0); // needs the registers
+        // pthread_mutexattr_getkind_np(attr): the object, not its address.
+        const uint64_t attr = 0x10900;
+        assert(kernel.invoke(S::mutexattr_init, {attr, 0, 0, 0, 0, 0, 0}) == 0);
+        assert(kernel.invoke(S::mutexattr_settype, {attr, 2, 0, 0, 0, 0, 0}) == 0);
+        assert(kernel.invoke(S::mutexattr_kind, {read64(attr), 0, 0, 0, 0, 0, 0}) == 2);
+        assert(kernel.invoke(S::mutexattr_kind, {attr, 0, 0, 0, 0, 0, 0}) == ps4::kernel_error(ps4::inval));
+        assert(kernel.invoke(S::mutexattr_kind, {0, 0, 0, 0, 0, 0, 0}, 1, true) == -1);
+    }
+    std::puts("PASS libSceFiber: checks and marks, run, switch, return to thread, resume on another thread, stackless, attach, size check, names, finalize, bindings; pthread cleanup handlers, mutexattr kind");
 }

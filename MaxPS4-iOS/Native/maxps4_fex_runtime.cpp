@@ -257,16 +257,24 @@ public:
                 using S = maxps4::PS4KernelService;
                 if (orbis == S::mutex_init || orbis == S::cond_init || orbis == S::rwlock_init) call.rdx = 0;
                 if (orbis == S::thread_create) call.r8 = 0;
-                if (orbis == S::cond_timedwait) {
+                // pthread_timedjoin_np: no or an invalid deadline is EINVAL
+                // (UINT64_MAX, see guest_thread_service).
+                if (orbis == S::cond_timedwait || orbis == S::thread_timedjoin) {
                     uint8_t wire[16] {};
                     timespec now {};
                     ::clock_gettime(CLOCK_REALTIME, &now);
-                    if (!call.rdx || !memory->read(call.rdx, wire, sizeof(wire))) call.rdx = 0;
+                    const uint64_t invalid = orbis == S::thread_timedjoin ? UINT64_MAX : 0;
+                    if (!call.rdx || !memory->read(call.rdx, wire, sizeof(wire))) call.rdx = invalid;
                     else {
                         int64_t seconds = 0, nanoseconds = 0;
                         std::memcpy(&seconds, wire, 8); std::memcpy(&nanoseconds, wire + 8, 8);
+                        if (orbis == S::thread_timedjoin) {
+                            // At most 10^9 s ahead (and no overflow below).
+                            if (seconds < 0 || nanoseconds < 0 || nanoseconds >= 1000000000) seconds = -1;
+                            else seconds = std::min<int64_t>(seconds, int64_t(now.tv_sec) + 1000000000);
+                        }
                         const int64_t left = (seconds - int64_t(now.tv_sec)) * 1000000 + (nanoseconds - int64_t(now.tv_nsec)) / 1000;
-                        call.rdx = uint64_t(std::max<int64_t>(left, 0));
+                        call.rdx = seconds < 0 ? invalid : uint64_t(std::max<int64_t>(left, 0));
                     }
                 }
             }
@@ -341,16 +349,19 @@ public:
                 if (threads) guest_thread_service(*threads,maxps4::PS4KernelService::process_exit,call);
             } else if (orbis == maxps4::PS4KernelService::thread_create ||
                        orbis == maxps4::PS4KernelService::thread_join ||
+                       orbis == maxps4::PS4KernelService::thread_timedjoin ||
+                       orbis == maxps4::PS4KernelService::np_thread_create ||
                        orbis == maxps4::PS4KernelService::thread_exit ||
                        orbis == maxps4::PS4KernelService::thread_detach) {
                 // scePthreadExit's trampoline and the thread-return trampoline
                 // both end with HLT after their SYSCALL.
                 result = threads ? guest_thread_service(*threads,orbis,call) :
                     maxps4::ps4::kernel_error(maxps4::ps4::nosys);
-            } else if (maxps4::PS4Libkernel::fiber_switches(orbis)) {
+            } else if (maxps4::PS4Libkernel::changes_registers(orbis)) {
                 // libSceFiber's switches (maxps4_ps4_fiber.h): the caller's
                 // callee-saved registers and RSP (at the return address the
-                // thunk's RET pops) are kept and the other side's loaded. FEX
+                // thunk's RET pops) are kept and the other side's loaded;
+                // pthread_cleanup_pop points the RET at a handler. FEX
                 // spilled every guest register before this SYSCALL and reloads
                 // them from State after it. Identity-mapped images only: the
                 // values are guest addresses there.
@@ -361,7 +372,7 @@ public:
                         r[x86::REG_R13], r[x86::REG_R14], r[x86::REG_R15], r[x86::REG_RDI], r[x86::REG_RSI]};
                     bool switched = false;
                     // An entry that returns ends its thread, as a thread entry does.
-                    result = kernel->fiber(orbis, call, guest_thread, registers, image->thread_return(), switched);
+                    result = kernel->change_registers(orbis, call, guest_thread, registers, image->thread_return(), switched);
                     if (switched) {
                         r[x86::REG_RSP] = registers.rsp; r[x86::REG_RBX] = registers.rbx; r[x86::REG_RBP] = registers.rbp;
                         r[x86::REG_R12] = registers.r12; r[x86::REG_R13] = registers.r13; r[x86::REG_R14] = registers.r14;
@@ -1270,8 +1281,9 @@ public:
         slot->used = true;
         return 0;
     }
-    // scePthreadJoin(thread, void** value).
-    int64_t join(uint64_t id, uint64_t out) {
+    // scePthreadJoin(thread, void** value); pthread_timedjoin_np gives up
+    // after `micros` (ETIMEDOUT), the thread still joinable.
+    int64_t join(uint64_t id, uint64_t out, int64_t micros = -1) {
         using namespace maxps4::ps4;
         if (id == ProbeAddressSpace::guest_thread) return kernel_error(deadlk);
         std::unique_lock guard(lock);
@@ -1280,7 +1292,12 @@ public:
         if (target == threads.end()) return kernel_error(srch);
         if (target->joining || target->detached) return kernel_error(inval);
         target->joining = true;
-        changed.wait(guard, [&] { return target->finished || stopping; });
+        const auto done = [&] { return target->finished || stopping; };
+        if (micros < 0) changed.wait(guard, done);
+        else if (!changed.wait_for(guard, std::chrono::microseconds(micros), done)) {
+            target->joining = false;
+            return kernel_error(timedout);
+        }
         // Stopping (time limit or a child's fault): return to guest code, where
         // the stop signals land, and leave the thread to finish(). A faulting
         // child only exits once the main run is done, so joining it here would
@@ -1539,7 +1556,18 @@ int64_t guest_thread_service(GuestThreads& threads, maxps4::PS4KernelService ser
     using maxps4::PS4KernelService;
     switch (service) {
     case PS4KernelService::thread_create: return threads.create(call);
+    // sceNpCreateThread(thread*, entry, argument, priority, stack size,
+    // affinity, name): scePthreadCreate(thread*, default attributes, entry,
+    // argument). Every thread gets the same stack (see create).
+    case PS4KernelService::np_thread_create: {
+        maxps4::PS4KernelCall created = call;
+        created.rsi = 0; created.rdx = call.rsi; created.rcx = call.rdx;
+        return threads.create(created);
+    }
     case PS4KernelService::thread_join: return threads.join(call.rdi, call.rsi);
+    case PS4KernelService::thread_timedjoin:
+        if (call.rdx == UINT64_MAX) return maxps4::ps4::kernel_error(maxps4::ps4::inval);
+        return threads.join(call.rdi, call.rsi, int64_t(call.rdx));
     case PS4KernelService::thread_exit: threads.exit(call.rdi); return 0;
     case PS4KernelService::thread_detach: return threads.detach(call.rdi);
     case PS4KernelService::process_exit: threads.process_exit(); return 0;
