@@ -3,6 +3,7 @@
 // translator test (stage 1), its C++ harness (stage 2) and the Metal test.
 #include "../Native/GCNInterpreter.hpp"
 #include <cstring>
+#include <functional>
 #include <initializer_list>
 #include <vector>
 
@@ -448,8 +449,11 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         {0, 2, 1, 0}, {1, 2, 1, 0}, {2, 2, 1, 0}, {3, 2, 1, 0}, {4, 2, 1, 0}, {5, 2, 1, 0}, {6, 2, 1, 0}, {7, 2, 1, 0},
         {8, 2, 1, 0}, {9, 2, 1, 0}, {10, 2, 1, 0}, {11, 2, 1, 0}, {12, 2, 1, 0}, {13, 2, 1, 0}, {14, 2, 1, 0}, {15, 2, 1, 0}, {136, 2, 1, 0}};
     static const unsigned scalarOps[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 39, 40};
-    for (unsigned n = 0; n < limit; ++n) {
-        if (!floats && random.chance(12)) { // a scalar instruction on s16..s23, or a compare setting SCC
+    unsigned emitted = 0;
+    // One random instruction (scalar ones only where scalarOk: outside branches and loops).
+    auto alu = [&](bool scalarOk) {
+        ++emitted;
+        if (!floats && scalarOk && random.chance(12)) { // a scalar instruction on s16..s23, or a compare setting SCC
             auto ssrc = [&](bool& literal, std::uint32_t& value) -> unsigned {
                 const unsigned r = random.below(100);
                 if (r < 75) return 8 + random.below(16);
@@ -464,7 +468,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
                 sop2(op, 16 + random.below(8), a, b);
             }
             if (literal) code.push_back(value);
-            continue;
+            return;
         }
         const Op& o = floats ? floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]
                              : integerOps[random.below(sizeof integerOps / sizeof integerOps[0])];
@@ -478,7 +482,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
             const unsigned src0 = source(state, true, false);
             vop2(o.op - 256, dst, src0, vread(true));
             code.push_back(random.smallFloat());
-            continue;
+            return;
         }
         // v_mac_f32 has no VOP3 form here: dst += s0 * v1.
         const bool shortForm = o.op == 287 || (!wide && !pairs && o.op != 299 && o.op != 136 && (o.op < 320 || o.op >= 384) && random.chance(40));
@@ -491,7 +495,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
             else if (compare) vopc(o.op, src0, vread(in));
             else vop2(o.op - 256, dst, src0, vread(in));
             if (state.literal) code.push_back(state.value);
-            continue;
+            return;
         }
         if (carryIn || select) state.sgpr = true;
         unsigned src[3] = {0, 0, 0};
@@ -511,6 +515,67 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         if (compare) vop3(o.op, vcc, src[0], src[1], 0, abs, neg);
         else if (carry || wide) vop3(o.op, dst | vcc << 8, src[0], src[1], src[2]);
         else vop3(o.op, dst, src[0], src[1], src[2], abs, neg, clamp, omod);
+    };
+    // Control flow (programs 2 and 3 of every 4): if/else regions on a VCC
+    // compare (s_and_saveexec_b64, s_andn2_b64 for the else part, an optional
+    // s_cbranch_execz over each part, EXEC restored), nested once, and loops
+    // of one to four iterations per lane (v16 counts down; s_and_b64 drops
+    // the lanes done; s_cbranch_execnz). Inside them only vector instructions:
+    // a translated lane decides each branch alone, which stores the same
+    // vector results. VCC and SCC are not defined per lane after one (a
+    // skipped part leaves this lane's VCC as it was, where the wave's
+    // compares clear it), so a compare redefines VCC after each region, and
+    // an s_cmp SCC after each outermost one.
+    const bool branches = (program & 2) != 0;
+    auto branch = [&](unsigned op) { code.push_back(0xbf800000u | op << 16); return code.size() - 1; };
+    auto patch = [&](std::size_t at, std::size_t target) { code[at] |= std::uint16_t(std::int16_t(std::ptrdiff_t(target) - std::ptrdiff_t(at) - 1)); };
+    auto condition = [&] { // v_cmp_{lt,eq,le,gt,ne,ge} of two lane values into VCC
+        const unsigned cond = 1 + random.below(6);
+        const unsigned op = floats ? cond : (random.chance(50) ? 128 : 192) + cond;
+        const unsigned a = vread(true);
+        vopc(op, a, vread(true));
+    };
+    auto redefine = [&] { code.push_back(0xbf060000u | 17u << 8 | 16u); }; // s_cmp_eq_u32 s16, s17: SCC
+    std::function<void(unsigned)> region;
+    auto body = [&](unsigned level) {
+        const unsigned count = 2 + random.below(9);
+        for (unsigned k = 0; k < count && emitted < limit; ++k) {
+            if (level < 2 && random.chance(10)) region(level); else alu(false);
+        }
+    };
+    region = [&](unsigned level) {
+        const unsigned save = 26 + 2 * level;
+        condition();
+        code.push_back(0xbe800000u | save << 16 | 36u << 8 | vcc);        // s_and_saveexec_b64 s[save:save+1], vcc
+        const bool skip = random.chance(50);
+        std::size_t over = skip ? branch(8) : 0;                          // s_cbranch_execz
+        body(level + 1);
+        if (random.chance(40)) {
+            if (skip) patch(over, code.size());
+            code.push_back(0x80000000u | 21u << 23 | 126u << 16 | 126u << 8 | save); // s_andn2_b64 exec, s[save:save+1], exec
+            over = skip ? branch(8) : 0;
+            body(level + 1);
+        }
+        if (skip) patch(over, code.size());
+        code.push_back(0xbefe0400u | save);                               // s_mov_b64 exec, s[save:save+1]
+        condition();                                                      // VCC for what follows, inside a loop or region too
+    };
+    auto loop = [&] {
+        vop2(27, 16, 131, 256);                                           // v_and_b32 v16, 3, v0
+        code.push_back(0xbe9e047eu);                                      // s_mov_b64 s[30:31], exec
+        const std::size_t top = code.size();
+        body(1);
+        vop3(323, 16, 272, 129, 193);                                     // v_mad_u32_u24 v16, v16, 1, -1
+        vop3(134, 34, 272, 128, 0);                                       // v_cmp_ge_i32 s[34:35], v16, 0
+        code.push_back(0x80000000u | 15u << 23 | 126u << 16 | 34u << 8 | 126u); // s_and_b64 exec, exec, s[34:35]
+        patch(branch(9), top);                                            // s_cbranch_execnz
+        code.push_back(0xbefe041eu);                                      // s_mov_b64 exec, s[30:31]
+    };
+    while (emitted < limit) {
+        const unsigned r = branches ? random.below(100) : 100;
+        if (r < 3) { loop(); condition(); redefine(); }
+        else if (r < 9) { region(0); redefine(); }
+        else alu(true);
     }
     // Results: v1..v12, s16..s23, s24 = SCC, then this lane's VCC bit.
     unsigned offset = 0;
