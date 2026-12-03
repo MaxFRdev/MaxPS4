@@ -643,6 +643,55 @@ int main(int argc, char** argv) {
     }
     CHECK(suspend_test(true)==0); // stopped around HLE calls: also under the VIXL simulator
     {
+        // pthread_cleanup_pop(1) through FEX: the thunk's RET goes to the
+        // handler (argument in RDI), whose RET comes back after the call.
+        auto app = orbis_execution::make_general_cleanup_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        for (int repeat=0;repeat<2;++repeat) {
+            uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+            const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+            maxps4_fex_cpu_report report{};
+            CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+            std::printf("general cleanup handlers: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+            CHECK(ran==0 && report.exited==1 && report.exit_status==42);
+        }
+        std::puts("PASS general __pthread_cleanup_push_imp + pop(1) runs the handler and returns after the call; pop(0) does not -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
+    {
+        // libSceFiber through FEX: initialize (stack arguments), run, return
+        // to the thread, run again (the fiber resumes after its return), with
+        // the entry's callee-saved RBX kept across the switches.
+        auto app = orbis_execution::make_general_fiber_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        std::printf("general fibers: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==42);
+        std::puts("PASS general libSceFiber: initialize (stack arguments) -> run -> return to thread (35) -> run again -> resumed -> return (38), RBX kept -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
+    {
         // One thread: scePthreadCondTimedwait with nobody to signal times out
         // (no thread needed, so this also runs under the VIXL simulator).
         auto app = orbis_execution::make_general_timedwait_app();
