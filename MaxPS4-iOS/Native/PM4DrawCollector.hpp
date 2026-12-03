@@ -677,6 +677,11 @@ private:
             if (!split && triangles > (1u << 20) / 3) { stats_.fail("expanded draw count"); return; }
         }
         d.indices.resize(count);
+        // One pass over the indices: VGT_INDX_OFFSET added (fans and split
+        // strips add it as they expand) and the restart marker looked for in
+        // the raw values; a pass each was three over a large mesh's indices.
+        const std::uint32_t offset = indexed && !(fan || split) ? context_[0x102] : 0;
+        bool marked = false;
         if (indexed) {
             // Restart compares raw indices, before VGT_INDX_OFFSET. 32-bit ones
             // are read straight in; 16-bit ones through a buffer kept across
@@ -697,16 +702,20 @@ private:
                 }
                 from = to;
             }
-            if (indexBytes_ == 4) { if (from != reinterpret_cast<const std::uint8_t*>(d.indices.data())) std::memcpy(d.indices.data(), from, bytes); }
-            else for (std::uint32_t k = 0; k < count; ++k) {
+            if (indexBytes_ == 4) {
+                if (from != reinterpret_cast<const std::uint8_t*>(d.indices.data())) std::memcpy(d.indices.data(), from, bytes);
+                if (restart || offset)
+                    for (auto& value : d.indices) { marked |= value == marker; value += offset; }
+            } else for (std::uint32_t k = 0; k < count; ++k) {
                 std::uint16_t value;
                 std::memcpy(&value, from + 2 * std::size_t(k), 2);
-                d.indices[k] = value;
+                marked |= value == marker;
+                d.indices[k] = value + offset;
             }
         } else for (std::uint32_t k = 0; k < count; ++k) d.indices[k] = k;
         // A retained enable bit alone does not invalidate other topologies.
         // Refuse an actual restart there until their assembly rules are supported.
-        if (restart && !split && std::find(d.indices.begin(), d.indices.end(), marker) != d.indices.end()) {
+        if (restart && !split && marked) {
             stats_.fail("primitive restart topology"); return;
         }
         if (fan || split) {
@@ -729,7 +738,7 @@ private:
             if (triangles.empty()) { ++stats_.skipped; return; }
             d.indices = std::move(triangles);
             d.primitive = 4;
-        } else if (indexed) for (auto& value : d.indices) value += context_[0x102];
+        }
         if (topology == 0x13 || topology == 3 || topology == 2) {
             std::vector<std::uint32_t> list;
             if (topology == 0x13) {

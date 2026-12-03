@@ -403,6 +403,9 @@ int main() {
                0xc0016900, 0x102, 4, 0xc0042700, 4, 0x10000, 0, 4, 0});
         assert(f.stats.failed == 0 && f.primitives.back() == 4);
         assert((f.draws.back() == std::vector<std::uint32_t>{11,7,13,11,13,5}));
+        // A triangle list adds the offset as it reads the indices, both widths.
+        f.run({0xc0017900, 0x242, 4, 0xc0042700, 3, 0x10000, 0, 3, 0});
+        assert(f.stats.failed == 0 && (f.draws.back() == std::vector<std::uint32_t>{11,7,13}));
     }
     {
         Fixture f;
