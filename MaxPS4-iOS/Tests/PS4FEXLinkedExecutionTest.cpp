@@ -222,13 +222,14 @@ static int suspend_main_test(bool hle) {
         const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
         maxps4_fex_cpu_report report{};
         CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
-        uint8_t counts[16]{}, context[0x500]{};
+        uint8_t counts[16]{}, context[0x500]{}, count[8]{};
         CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_counts+relocation,counts,sizeof counts)==0);
         CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_context+relocation,context,sizeof context)==0);
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_count+relocation,count,sizeof count)==0);
         const uint64_t before=value(counts), after=value(counts+8);
         const uint64_t r14=value(context+0x40+112), rip=value(context+0x40+160), rsp=value(context+0x40+184);
-        std::printf("general suspend main (%s): run=%d status=%d count %llu/%llu r14=0x%llx rip=0x%llx (loop 0x%llx) rsp=0x%llx\n",
-            hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,
+        std::printf("general suspend main (%s): run=%d status=%d count %llu/%llu/%llu r14=0x%llx rip=0x%llx (loop 0x%llx) rsp=0x%llx\n",
+            hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,(unsigned long long)value(count),
             (unsigned long long)r14,(unsigned long long)rip,(unsigned long long)(loop+relocation),(unsigned long long)rsp);
         CHECK(ran==0 && report.exited==1 && report.exit_status==0);
         CHECK(before==after && r14==0x1122334455667788ull && rsp && rip);

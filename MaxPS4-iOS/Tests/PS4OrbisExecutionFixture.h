@@ -708,7 +708,10 @@ inline std::vector<uint8_t> make_general_suspend_main_app(bool hle, uint64_t* lo
     auto b=make_kernel_app();
     use_libkernel_imports(b,{"6UgtwV+0zb4","onNY9Byn-W8","cfjAjVTFG6A","QRdE7dBfNks","YkGOXpJEtO8","aI+OeCz8xrQ"});
     using orbis_fixture::put;
-    constexpr uint64_t main_id=data+0x40, handle=data+0x48, flag=data+0x50, done=data+0x54, result=data+0x70;
+    // flag and done clear of the 64-bit count (data+0x50): the entry's INC of
+    // it is a load and a store, and once lost the child's done = 1.
+    constexpr uint64_t main_id=data+0x40, handle=data+0x48, flag=data+0x58, done=data+0x5c, result=data+0x70;
+    static_assert(flag>=suspend_count+8 && done+4<=suspend_counts, "suspend main fixture layout");
     std::vector<uint8_t> code; std::vector<size_t> failures, child_failures;
     auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
     auto imm=[&](uint64_t v,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(v>>(8*n))); };
