@@ -162,8 +162,13 @@ inline void loadResinfoVS(Arena& arena) {
 // Scalar 64-bit and bit instructions, division and byte VALU, each result
 // stored as a dword of computeSgprs' destination (stride 4) from offset 0.
 constexpr std::uint64_t bitsCS = 0x12400, bitsGetpcNext = bitsCS + 52;
-inline const std::uint32_t bitsExpected[12] = {0x10, 0x38, 0x38000000, 0, 0xffffffffu, 4, 4, 30, std::uint32_t(bitsGetpcNext),
-                                               0x40600000, 3, 224};
+// Then byte and short buffer loads (the word 0x8081ff7f stored at offset
+// 200), 64-bit integer compares of 0xffffffff00000005 with 0 (signed: less,
+// unsigned: not) and s_movrels / s_movreld with M0 = 2.
+inline const std::uint32_t bitsExpected[21] = {0x10, 0x38, 0x38000000, 0, 0xffffffffu, 4, 4, 30, std::uint32_t(bitsGetpcNext),
+                                               0x40600000, 3, 224,
+                                               33, 22,
+                                               0xff, 0xffffffffu, 0x7f, 0x8081, 0xffff8081u, 1, 0};
 inline void loadBitsCS(Arena& arena) {
     std::vector<std::uint32_t> code = {
         0xbe9403ff, 0x80000001, // s_mov_b32 s20, 0x80000001
@@ -181,11 +186,32 @@ inline void loadBitsCS(Arena& arena) {
         0xd2be0004, 0x040a0702, // v_div_fixup_f32 v4, v2, v3, v2: 7 / 2
         0x7e0a7f02,             // v_frexp_exp_i32_f32 v5, v2: 7 = 0.875 * 2^3
         0xd2b40006, 0x02020702, // v_sad_u8 v6, v2, v3, 0: |0xe0 - 0| = 224
+        0xbefc0382,             // s_mov_b32 m0, 2
+        0xbea8038b, 0xbea90396, 0xbeaa03a1, // s_mov_b32 s40, 11; s41, 22; s42, 33
+        0xbeab2e28,             // s_movrels_b32 s43, s40: s43 = s42 = 33
+        0xbeac3029,             // s_movreld_b32 s44, s41: s46 = s41 = 22
+        0x7e0e02ff, 0x8081ff7f, // v_mov_b32 v7, 0x8081ff7f
+        0xe07000c8, 0x80010700, // buffer_store_dword v7, s[4:7] offset:200
+        0xe02000c9, 0x80010800, // buffer_load_ubyte v8, offset:201: 0xff
+        0xe02400c9, 0x80010900, // buffer_load_sbyte v9, offset:201: -1
+        0xe02400c8, 0x80010a00, // buffer_load_sbyte v10, offset:200: 0x7f
+        0xe02800ca, 0x80010b00, // buffer_load_ushort v11, offset:202: 0x8081
+        0xe02c00ca, 0x80010c00, // buffer_load_sshort v12, offset:202: 0xffff8081
+        0x7e1a0285, 0x7e1c02c1, // v_mov_b32 v13, 5; v14, -1: v[13:14] = 0xffffffff00000005
+        0x7e1e0280, 0x7e200280, // v[15:16] = 0
+        0x7e240281,             // v_mov_b32 v18, 1
+        0x7d421f0d,             // v_cmp_lt_i64 vcc, v[13:14], v[15:16]
+        0x00222480,             // v_cndmask_b32 v17, 0, v18, vcc
+        0x7dc21f0d,             // v_cmp_lt_u64 vcc, v[13:14], v[15:16]
+        0x00262480,             // v_cndmask_b32 v19, 0, v18, vcc
     };
-    const unsigned scalars[9] = {22, 23, 24, 25, 26, 27, 28, 29, 30};
+    const unsigned scalars[11] = {22, 23, 24, 25, 26, 27, 28, 29, 30, 43, 46};
     unsigned offset = 0;
-    for (unsigned n : scalars) { code.push_back(0x7e020200u | n); code.push_back(0xe0700000u | offset); code.push_back(0x80010100u); offset += 4; }
-    for (unsigned n = 4; n <= 6; ++n) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | n << 8); offset += 4; }
+    for (unsigned n : scalars) {
+        if (n == 43) for (unsigned v = 4; v <= 6; ++v) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | v << 8); offset += 4; }
+        code.push_back(0x7e020200u | n); code.push_back(0xe0700000u | offset); code.push_back(0x80010100u); offset += 4;
+    }
+    for (unsigned n : {8u, 9u, 10u, 11u, 12u, 17u, 19u}) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | n << 8); offset += 4; }
     code.push_back(0xbf810000); // s_endpgm
     std::uint64_t at = bitsCS;
     for (const auto w : code) { arena.put(at, w); at += 4; }

@@ -156,6 +156,20 @@ GCN_FN uint gcn_buffer_dword(GCNMemory M, GCNRes4 r, uint index, uint voffset, u
     if (!inside) return 0u;
     return gcn_ld32(M, base + soffset + inst + ulong(idx) * stride + off + 4u * n);
 }
+// buffer_load_ubyte / sbyte / ushort / sshort: one byte or short at the
+// dword path's address, zero- or sign-extended (0 outside the buffer).
+GCN_FN uint gcn_buffer_bytes(GCNMemory M, GCNRes4 r, uint index, uint voffset, uint soffset, uint inst, bool idxen, bool offen,
+                             uint bytes, bool sign) {
+    ulong base = ulong(r.d[0]) | (ulong(r.d[1] & 0xfffu) << 32); // 44 bits, then the memory type
+    uint stride = (r.d[1] >> 16) & 0x3fffu; uint records = r.d[2];
+    uint idx = idxen ? index : 0u; uint off = offen ? voffset : 0u;
+    bool inside = stride != 0u ? idx < records : ulong(inst) + off < ulong(records);
+    if (!inside) return 0u;
+    ulong at = base + soffset + inst + ulong(idx) * stride + off;
+    uint raw = bytes == 1u ? gcn_ld8(M, at) : gcn_ld16(M, at);
+    uint top = bytes == 1u ? 0x80u : 0x8000u;
+    return sign && (raw & top) != 0u ? raw | ~(top * 2u - 1u) : raw;
+}
 // The inverse of gcn_convert: a register value as `bits` bits of format nfmt.
 GCN_FN uint gcn_pack(uint value, uint bits, uint nfmt) {
     uint top = bits == 32u ? 0xffffffffu : (1u << bits) - 1u;

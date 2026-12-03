@@ -531,6 +531,27 @@ private:
         case 39: saveexec("X & ~E"); break;
         case 40: saveexec("X | ~E"); break;
         case 52: body_ += "{ int t = int(" + scalar(a, i) + "); uint r = uint(t < 0 ? -t : t); "; setScalar(d, "r"); body_ += "scc = r != 0u; }"; break;
+        // s_movrels (D = S[src + M0]) and s_movreld (S[D + M0] = src); 47 and
+        // 49 move a pair. Registers are variables, so M0 selects among the 32
+        // after the base (as v_movrels); outside, a read gives 0, a write is lost.
+        case 46: case 47: case 48: case 49: {
+            const bool pair = i.opcode & 1, reads = i.opcode <= 47;
+            const unsigned base = reads ? a : d, width = pair ? 2 : 1;
+            if (base > 103) return false;
+            const std::string value = reads ? std::string() : pair ? scalar64(a, i) : scalar(a, i);
+            body_ += "{ ";
+            if (!reads) body_ += pair ? "ulong r = " + value + "; " : "uint r = " + value + "; ";
+            else if (pair) setScalar64(d, "0ul"); else setScalar(d, "0u");
+            body_ += "switch (" + s(124) + ") { ";
+            for (unsigned k = 0; k < 32 && base + k + width - 1 <= 103; ++k) {
+                body_ += "case " + std::to_string(k) + "u: ";
+                if (reads) { if (pair) setScalar64(d, scalar64(a + k, i)); else setScalar(d, s(a + k)); }
+                else if (pair) setScalar64(d + k, "r"); else setScalar(d + k, "r");
+                body_ += "break; ";
+            }
+            body_ += "default: break; } }";
+            break;
+        }
         case 41: saveexec("~(X & E)"); break;
         case 42: saveexec("~(X | E)"); break;
         case 43: saveexec("~(X ^ E)"); break;
@@ -739,6 +760,14 @@ private:
                 const bool sign = family < 12;
                 if (cond == 0) r = "false"; else if (cond == 7) r = "true";
                 else r = sign ? "int(a) " + std::string(iops[cond]) + " int(b)" : "a " + std::string(iops[cond]) + " b";
+            } else if ((family == 10 || family == 11 || family == 14 || family == 15) && cond < 8) {
+                // 64-bit integers: VGPR pairs, SGPR pairs or constants.
+                auto wide = [&](unsigned n) {
+                    return src[n] >= 256 ? "gcn_u64(" + v(src[n] - 256) + ", " + v(src[n] - 255) + ")" : scalar64(src[n], i);
+                };
+                if (cond == 0) r = "false"; else if (cond == 7) r = "true";
+                else if (family < 14) r = "long(" + wide(0) + ") " + iops[cond] + " long(" + wide(1) + ")";
+                else r = "(" + wide(0) + ") " + iops[cond] + " (" + wide(1) + ")";
             } else return false;
             body_ += "{ bool cr = false; if (" + E + ") { " + load + "cr = " + r + "; } ";
             setScalar64(sdst, "cr ? 1ul : 0ul");
@@ -1050,7 +1079,7 @@ private:
         if (atomic >= 0) count = 1;
         else if (op <= 3) count = op + 1;
         else if (op >= 4 && op <= 7) count = op - 3;
-        else if (op == 12 || op == 24 || op == 26 || op == 28) count = 1;
+        else if ((op >= 8 && op <= 12) || op == 24 || op == 26 || op == 28) count = 1;
         else if (op == 13 || op == 29) count = 2; else if (op == 14 || op == 30) count = 4; else if (op == 15 || op == 31) count = 3;
         else return fail("unsupported buffer access");
         // Outside a compute kernel guest memory is read-only: a store or atomic
@@ -1101,6 +1130,8 @@ private:
         if (op <= 3) {
             body_ += "uint4 f = gcn_buffer_format(M, r, " + args + "); ";
             for (unsigned c = 0; c < count; ++c) body_ += v(vdata + c) + " = f[" + std::to_string(c) + "]; ";
+        } else if (op >= 8 && op <= 11) { // ubyte, sbyte, ushort, sshort
+            body_ += v(vdata) + " = gcn_buffer_bytes(M, r, " + args + ", " + (op <= 9 ? "1u" : "2u") + ", " + (op & 1 ? "true" : "false") + "); ";
         } else {
             for (unsigned c = 0; c < count; ++c)
                 body_ += v(vdata + c) + " = gcn_buffer_dword(M, r, " + args + ", " + std::to_string(c) + "u); ";

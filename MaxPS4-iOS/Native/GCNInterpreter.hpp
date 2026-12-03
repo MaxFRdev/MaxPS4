@@ -415,12 +415,40 @@ private:
             std::uint64_t r = 0;
             for (unsigned q = 0; q < 64; q += 4) if ((X >> q) & 15) r |= 15ull << q;
             setScalar64(d, r); scc = r != 0; return true; }
+        case 9: { // s_wqm_b32
+            std::uint32_t r = 0;
+            for (unsigned q = 0; q < 32; q += 4) if ((x >> q) & 15) r |= 15u << q;
+            setScalar(d, r); scc = r != 0; return true; }
+        case 44: case 45: { // s_quadmask_b32 / b64: a bit per quad of 4 bits with one on
+            std::uint64_t r = 0;
+            for (unsigned q = 0; q < (i.opcode == 44 ? 8u : 16u); ++q) if ((X >> (4 * q)) & 15) r |= 1ull << q;
+            if (i.opcode == 44) setScalar(d, std::uint32_t(r)); else setScalar64(d, r);
+            scc = r != 0; return true; }
+        // s_movrels (D = S[src + M0]) and s_movreld (S[D + M0] = src), M0
+        // counting SGPRs; 47 and 49 move a pair.
+        case 46: case 47: case 48: case 49: {
+            const unsigned pair = i.opcode & 1;
+            const std::uint64_t at = std::uint64_t(i.opcode <= 47 ? a : d) + s[124];
+            if ((i.opcode <= 47 && a > 103) || at + pair > 103) return fail("s_movrel outside the SGPRs");
+            if (i.opcode == 46) setScalar(d, s[at]);
+            else if (i.opcode == 47) setScalar64(d, std::uint64_t(s[at]) | std::uint64_t(s[at + 1]) << 32);
+            else if (i.opcode == 48) setScalar(unsigned(at), x);
+            else setScalar64(unsigned(at), X);
+            return true; }
         case 11: { std::uint32_t r = 0; for (unsigned b = 0; b < 32; ++b) r |= ((x >> b) & 1) << (31 - b); setScalar(d, r); return true; }
         case 15: { const unsigned n = gcn_detail::popcount64(x); setScalar(d, n); scc = n != 0; return true; }
         case 16: { const unsigned n = gcn_detail::popcount64(X); setScalar(d, n); scc = n != 0; return true; }
         case 19: { unsigned n = 0; while (n < 32 && !((x >> n) & 1)) ++n; setScalar(d, n == 32 ? ~0u : n); return true; }
         case 20: { unsigned n = 0; while (n < 64 && !((X >> n) & 1)) ++n; setScalar(d, n == 64 ? ~0u : n); return true; }
         case 21: { if (!x) { setScalar(d, ~0u); return true; } unsigned n = 0; while (!((x << n) & 0x80000000u)) ++n; setScalar(d, n); return true; }
+        // s_flbit_i32_b64: leading zeros of the pair (-1 for none set).
+        case 22: { if (!X) { setScalar(d, ~0u); return true; } unsigned n = 0; while (!((X << n) >> 63)) ++n; setScalar(d, n); return true; }
+        // s_brev_b64, s_bcnt0_i32_b32/b64, s_ff0_i32_b32/b64.
+        case 12: { std::uint64_t r = 0; for (unsigned b = 0; b < 64; ++b) r |= ((X >> b) & 1) << (63 - b); setScalar64(d, r); return true; }
+        case 13: { const unsigned n = 32 - gcn_detail::popcount64(x); setScalar(d, n); scc = n != 0; return true; }
+        case 14: { const unsigned n = 64 - gcn_detail::popcount64(X); setScalar(d, n); scc = n != 0; return true; }
+        case 17: { unsigned n = 0; while (n < 32 && ((x >> n) & 1)) ++n; setScalar(d, n == 32 ? ~0u : n); return true; }
+        case 18: { unsigned n = 0; while (n < 64 && ((X >> n) & 1)) ++n; setScalar(d, n == 64 ? ~0u : n); return true; }
         case 25: setScalar(d, std::uint32_t(std::int32_t(std::int8_t(x)))); return true;
         case 26: setScalar(d, std::uint32_t(std::int32_t(std::int16_t(x)))); return true;
         case 27: setScalar(d, s[d] & ~(1u << (x & 31))); return true;
@@ -562,6 +590,10 @@ private:
                 else if ((family == 8 || family == 9) && cond == 8) r = gcn_detail::floatClass(f32(a), b);
                 else if ((family == 8 || family == 9) && cond < 8) r = gcn_detail::compareI(cond, std::int32_t(a), std::int32_t(b));
                 else if ((family == 12 || family == 13) && cond < 8) r = gcn_detail::compareI(cond, a, b);
+                else if ((family == 10 || family == 11) && cond < 8)
+                    r = gcn_detail::compareI(cond, std::int64_t(scalarOr64(src[0], lane, i)), std::int64_t(scalarOr64(src[1], lane, i)));
+                else if ((family == 14 || family == 15) && cond < 8)
+                    r = gcn_detail::compareI(cond, scalarOr64(src[0], lane, i), scalarOr64(src[1], lane, i));
                 else return false;
                 if (r) result |= 1ull << lane;
             }
@@ -651,7 +683,16 @@ private:
             case 344: r = std::uint32_t(gcn_detail::med3i(std::int32_t(a), std::int32_t(b), std::int32_t(c))); break;
             case 345: r = gcn_detail::med3i(a, b, c); break;
             case 349: r = (a > b ? a - b : b - a) + c; break;
-            case 351: r = a; break;                 // v_div_fixup_f32: special cases not modelled
+            // v_sad_u8, v_sad_hi_u8, v_sad_u16: sums of absolute differences.
+            case 346: case 347: case 348: {
+                const unsigned step = op == 348 ? 16 : 8;
+                const std::uint32_t mask = op == 348 ? 0xffffu : 0xffu;
+                std::uint32_t sum = 0;
+                for (unsigned k = 0; k < 32; k += step) { const std::uint32_t x = (a >> k) & mask, y = (b >> k) & mask; sum += x > y ? x - y : y - x; }
+                r = (op == 347 ? sum << 16 : sum) + c; break; }
+            // v_div_fixup_f32 (quotient, denominator, numerator): the IEEE
+            // quotient, as the translator gives it (special cases included).
+            case 351: r = u32(fc / fb); break;
             case 361: case 363: r = a * b; break;
             case 362: r = std::uint32_t((std::uint64_t(a) * b) >> 32); break;
             case 364: r = std::uint32_t(std::uint64_t(std::int64_t(std::int32_t(a)) * std::int32_t(b)) >> 32); break;
@@ -878,8 +919,10 @@ private:
         const unsigned op = i.opcode;
         const bool format = op <= 7, store = (op >= 4 && op <= 7) || (op >= 24 && op <= 31);
         unsigned count;
+        // Bytes and shorts (8-11 loads, zero- or sign-extended; 24 and 26 stores).
+        const unsigned narrow = op == 8 || op == 9 || op == 24 ? 1 : op == 10 || op == 11 || op == 26 ? 2 : 0;
         if (format) count = (op & 3) + 1;
-        else if (op == 12 || op == 28) count = 1; else if (op == 13 || op == 29) count = 2;
+        else if (op == 12 || op == 28 || narrow) count = 1; else if (op == 13 || op == 29) count = 2;
         else if (op == 14 || op == 30) count = 4; else if (op == 15 || op == 31) count = 3;
         else return false;
         unsigned channels = 1, bits = 32;
@@ -904,7 +947,7 @@ private:
             const std::uint32_t voffset = offen ? v(vaddr + (idxen ? 1 : 0), lane) : 0;
             const std::uint64_t address = base + soffset + instOffset + std::uint64_t(index) * stride + voffset;
             const bool inside = stride ? index < records : std::uint64_t(instOffset) + voffset < records;
-            const unsigned bytes = packed ? 4 : format ? channels * bits / 8 : count * 4;
+            const unsigned bytes = narrow ? narrow : packed ? 4 : format ? channels * bits / 8 : count * 4;
             if (store) {
                 if (!inside) continue;
                 std::uint8_t data[16] = {};
@@ -921,6 +964,13 @@ private:
             }
             std::uint8_t data[16] = {};
             if (inside && !memory_.read(address, data, bytes)) return fail("unreadable buffer load");
+            if (narrow) {
+                std::uint32_t value = data[0] | (narrow == 2 ? std::uint32_t(data[1]) << 8 : 0u);
+                const std::uint32_t top = narrow == 1 ? 0x80u : 0x8000u;
+                if ((op & 1) && (value & top)) value |= ~(top * 2 - 1); // sbyte, sshort
+                v(vdata, lane) = value;
+                continue;
+            }
             if (!format) { for (unsigned c = 0; c < count; ++c) std::memcpy(&v(vdata + c, lane), data + 4 * c, 4); continue; }
             std::uint32_t component[4] = {0, 0, 0, 0};
             if (packed) {

@@ -301,16 +301,23 @@ int main() {
         rt::gcn_image_store(T, t, width, 0, rt::uint4(bits(1.0f), 0u, 0u, 0u), 15u);
         assert(image.bytes[(base - Arena::start) + width * 4] == 0);
     }
-    // cs_bits: each result against the value worked out by hand (bitsExpected).
+    // cs_bits: each result against the value worked out by hand (bitsExpected),
+    // translated and through the interpreter.
     {
-        Arena memory;
+        Arena memory, interpreted;
         const rt::GCNMemory T = window(memory);
         rt::GCNLane L;
         for (unsigned k = 0; k < 16; ++k) L.user[k] = computeSgprs[k];
         rt::cs_bits(L, T, unusedQuad);
-        for (unsigned n = 0; n < 12; ++n) {
-            std::uint32_t got; std::memcpy(&got, memory.bytes.data() + computeBuffer + 4 * n - Arena::start, 4);
+        loadBitsCS(interpreted);
+        GCNWave wave(interpreted.memory, 1);
+        for (unsigned k = 0; k < 16; ++k) wave.s[k] = computeSgprs[k];
+        if (!wave.run(bitsCS)) { std::printf("FAIL cs_bits interpreted: %s\n", wave.error.c_str()); return 1; }
+        for (unsigned n = 0; n < sizeof bitsExpected / sizeof bitsExpected[0]; ++n) {
+            std::uint32_t got, by; std::memcpy(&got, memory.bytes.data() + computeBuffer + 4 * n - Arena::start, 4);
+            std::memcpy(&by, interpreted.bytes.data() + computeBuffer + 4 * n - Arena::start, 4);
             if (got != bitsExpected[n]) { std::printf("FAIL cs_bits result %u: 0x%x, not 0x%x\n", n, got, bitsExpected[n]); return 1; }
+            if (by != bitsExpected[n]) { std::printf("FAIL cs_bits interpreted result %u: 0x%x, not 0x%x\n", n, by, bitsExpected[n]); return 1; }
         }
     }
     // A 3D image (TYPE 10) of two 4x4 slices, red then blue: the depth
