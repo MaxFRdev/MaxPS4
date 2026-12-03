@@ -3,9 +3,14 @@
 // GCNTranslatorHarness.cpp), which runs them against the interpreter.
 #include "../Native/GCNTranslator.hpp"
 #include "GCNTestPrograms.h"
+#include <algorithm>
 #include <cassert>
+#include <cctype>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
 using namespace maxps4::gpu;
 using namespace gcn_test;
 int main(int argc, char** argv) {
@@ -204,6 +209,36 @@ int main(int argc, char** argv) {
     // The Metal prelude carries the shared runtime text.
     const std::string prelude = gcnMetalPrelude();
     assert(prelude.find("#include <metal_stdlib>") != std::string::npos && prelude.find("GCN_FN float4 gcn_sample(") != std::string::npos);
+    { // The shared runtime also compiles as C++, which accepts Metal's type
+      // and address-space names as variables; Metal does not ("ulong a, half"
+      // broke the CI's Metal build). Such a name is only ever followed by what
+      // follows a type (a name, "(", "<", ">", "*", "&"), never by an operator,
+      // a separator or a closing parenthesis other than a cast's.
+        static const char* const metalOnly[] = {"half", "half2", "half3", "half4", "float2", "float3", "float4", "uint2", "uint3",
+            "uint4", "int2", "int3", "int4", "bool2", "bool3", "bool4", "uchar", "ushort", "device", "constant", "threadgroup",
+            "thread", "kernel", "vertex", "fragment", "sampler", "texture2d", "packed_float3"};
+        static const char* const after[] = {"=", ";", ",", "[", "?", ":", "|", "+", "-", "^", "/", "%", "!", "]", "}"};
+        auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+        const std::string text = prelude + gcnMetalPrelude(true); // with the native texture path
+        std::vector<std::string> tokens;
+        for (size_t i = 0; i < text.size();) {
+            if (text.compare(i, 2, "//") == 0) { i = text.find('\n', i); if (i == std::string::npos) break; continue; }
+            if (text.compare(i, 2, "/*") == 0) { i = text.find("*/", i); if (i == std::string::npos) break; i += 2; continue; }
+            if (word(text[i])) { size_t j = i; while (j < text.size() && word(text[j])) ++j; tokens.push_back(text.substr(i, j - i)); i = j; continue; }
+            if (!std::isspace(static_cast<unsigned char>(text[i]))) tokens.push_back(std::string(1, text[i]));
+            ++i;
+        }
+        size_t uses = 0;
+        for (size_t t = 1; t + 1 < tokens.size(); ++t) {
+            if (std::find(std::begin(metalOnly), std::end(metalOnly), tokens[t]) == std::end(metalOnly)) continue;
+            ++uses;
+            const std::string& next = tokens[t + 1];
+            const bool variable = std::find(std::begin(after), std::end(after), next) != std::end(after) || (next == ")" && tokens[t - 1] != "(");
+            if (variable) std::fprintf(stderr, "Metal name used as a variable in the prelude: %s %s %s\n", tokens[t - 1].c_str(), tokens[t].c_str(), next.c_str());
+            assert(!variable);
+        }
+        assert(uses > 50); // The scan sees the prelude's real types.
+    }
     // Pruning: only what the entry points reach, through others; overloads
     // together; comments and preprocessor lines do not count as uses.
     const std::string pruned = gcnPruneMetal(
