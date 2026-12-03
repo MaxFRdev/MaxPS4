@@ -65,9 +65,9 @@ GCN_FN ulong gcn_d_make(ulong n, int e, bool negative) {
     ulong m = n;
     if (top > 52) {
         uint shift = uint(top - 52);
-        ulong rest = n & ((1ul << shift) - 1ul), half = 1ul << (shift - 1u);
+        ulong rest = n & ((1ul << shift) - 1ul), mid = 1ul << (shift - 1u);
         m = n >> shift;
-        if (rest > half || (rest == half && (m & 1ul) != 0ul)) { m += 1ul; if (m == (1ul << 53)) { m >>= 1; exponent += 1; } }
+        if (rest > mid || (rest == mid && (m & 1ul) != 0ul)) { m += 1ul; if (m == (1ul << 53)) { m >>= 1; exponent += 1; } }
     } else m = n << uint(52 - top);
     if (exponent > 1023) return sign | 0x7ff0000000000000ul;
     if (exponent < -1022) return sign;
@@ -88,8 +88,8 @@ GCN_FN float gcn_d2f(ulong d) {
     if (fe >= 255) return gf(sign | 0x7f800000u);
     uint shift = fe > 0 ? 29u : uint(30 - fe);
     if (shift > 54u) return gf(sign);
-    ulong q = full >> shift, rest = full & ((1ul << shift) - 1ul), half = 1ul << (shift - 1u);
-    if (rest > half || (rest == half && (q & 1ul) != 0ul)) q += 1ul;
+    ulong q = full >> shift, rest = full & ((1ul << shift) - 1ul), mid = 1ul << (shift - 1u);
+    if (rest > mid || (rest == mid && (q & 1ul) != 0ul)) q += 1ul;
     uint bits = fe > 0 ? (uint(fe - 1) << 23) + uint(q) : uint(q);
     return gf(sign | (bits >= 0x7f800000u ? 0x7f800000u : bits));
 }
@@ -130,9 +130,9 @@ GCN_FN ulong gcn_d_round(ulong d, uint mode) {
     }
     ulong full = (d & 0xffffffffffffful) | (1ul << 52);
     uint drop = uint(52 - e);
-    ulong whole = full >> drop, part = full & ((1ul << drop) - 1ul), half = 1ul << (drop - 1u);
+    ulong whole = full >> drop, part = full & ((1ul << drop) - 1ul), mid = 1ul << (drop - 1u);
     bool up = mode == 1u ? negative && part != 0ul : mode == 2u ? !negative && part != 0ul :
-              mode == 3u ? part > half || (part == half && (whole & 1ul) != 0ul) : false;
+              mode == 3u ? part > mid || (part == mid && (whole & 1ul) != 0ul) : false;
     return gcn_d_make(whole + (up ? 1ul : 0ul), 0, negative);
 }
 // v_fract_f64: d - floor(d), exactly, below 1 (infinities give NaN).
@@ -151,8 +151,8 @@ GCN_FN ulong gcn_d_fract(ulong d) {
             // rounded to nearest even.
             uint shift = uint(-(e + 1));
             if (shift >= 64u) return 0x3feffffffffffffful;
-            ulong n = (1ul << 53) - (full >> shift), rest = full & ((1ul << shift) - 1ul), half = 1ul << (shift - 1u);
-            ulong m = rest == 0ul || rest < half ? n : rest > half ? n - 1ul : ((n & 1ul) == 0ul ? n : n - 1ul);
+            ulong n = (1ul << 53) - (full >> shift), rest = full & ((1ul << shift) - 1ul), mid = 1ul << (shift - 1u);
+            ulong m = rest == 0ul || rest < mid ? n : rest > mid ? n - 1ul : ((n & 1ul) == 0ul ? n : n - 1ul);
             r = gcn_d_make(m, -53, false);
         }
         return r >= 0x3ff0000000000000ul ? 0x3feffffffffffffful : r;
