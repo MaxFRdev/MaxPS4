@@ -2,6 +2,7 @@
 #include "GuestELFFixture.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -148,6 +149,30 @@ int main() {
     std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 512); });
     for (int i = 0; i < 200; ++i) { (void)audio.read(out.data(), 128); std::this_thread::yield(); }
     game.join();
+
+    // The host's pause (its menu, the app in the background): nothing reads
+    // the rings, and Output waits instead of filling them; it goes on once
+    // the pause ends, and a stopping run ends the wait. Nothing is dropped.
+    {
+        const auto before = audio.stats();
+        audio.set_paused(true);
+        std::atomic<bool> returned{false};
+        std::thread waiting([&] { assert(audio.output(paced, samples) == 512); returned = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        assert(!returned && audio.stats().written == before.written && audio.paused());
+        audio.set_paused(false);
+        waiting.join();
+        assert(returned && audio.stats().written > before.written && audio.stats().dropped == before.dropped);
+        audio.set_paused(true);
+        const auto stopping = Clock::now();
+        std::thread stopped([&] { assert(audio.output(paced, samples) == 512); }); // as any interrupted wait
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        threads.interrupt();
+        stopped.join();
+        assert(milliseconds(stopping) < 1000);
+        threads.resume();
+        audio.set_paused(false);
+    }
 
     audio.reset();
     assert(audio.output(paced, 0) == PS4AudioOut::error(0x03));

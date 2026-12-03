@@ -4,6 +4,7 @@
 #include "maxps4_ps4_threads.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -16,6 +17,8 @@ namespace maxps4 {
 // hardware does, so a game's audio thread runs at the real rate instead of
 // spinning. Each port keeps a stereo float ring that the host drains with
 // read(), mixing the ports; a full ring drops its oldest half at once.
+// While the host pauses the game (its menu, or the app in the background:
+// nothing reads the rings then), Output waits, as VideoOut's flips do.
 // 8-channel buffers are downmixed (front + half centre + half surround).
 // Volume, other port parameters and output time queries are not modelled.
 class PS4AudioOut final {
@@ -91,9 +94,18 @@ public:
     int64_t output_host(int32_t handle, const uint8_t* wire, size_t size) {
         return play(handle, wire, size);
     }
+    // The host's pause: kept across reset (the host's state, not the game's).
+    void set_paused(bool paused) { paused_.store(paused, std::memory_order_relaxed); }
+    bool paused() const { return paused_.load(std::memory_order_relaxed); }
 private:
     // Queues one buffer (`size` bytes; past them, silence) and waits for the previous one.
     int64_t play(int32_t handle, const uint8_t* wire, size_t size) {
+        // Paused, the rings would fill with nothing reading them and drop an
+        // eighth of a second per port every eighth of a second (CoD's report,
+        // made with the menu open: 3.3 million frames lost). The game's audio
+        // thread waits instead, in steps a stopping run interrupts.
+        while (paused_.load(std::memory_order_relaxed))
+            if (threads_.sleep(20000) != ps4::ok) return 0;
         uint32_t length = 0, format = 0;
         {
             std::lock_guard<std::mutex> lock(lock_);
@@ -225,5 +237,6 @@ private:
     bool initialized_ = false;
     std::array<Port, port_limit> ports_{};
     Stats stats_{};
+    std::atomic<bool> paused_{false};
 };
 }
