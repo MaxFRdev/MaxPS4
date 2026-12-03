@@ -67,6 +67,29 @@ public:
 };
 } // namespace
 
+namespace {
+#include "maxps4_ps4_font_data.inc"
+std::vector<uint8_t> decode_base64(const char* const* lines, size_t count) {
+    std::vector<uint8_t> out;
+    uint32_t bits = 0;
+    int held = 0;
+    for (size_t k = 0; k < count; ++k)
+        for (const char* c = lines[k]; *c; ++c) {
+            const char* digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const char* at = std::strchr(digits, *c);
+            if (*c == '=' || !at) continue;
+            bits = bits << 6 | uint32_t(at - digits);
+            held += 6;
+            if (held >= 8) { held -= 8; out.push_back(uint8_t(bits >> held)); }
+        }
+    return out;
+}
+} // namespace
+const std::vector<uint8_t>& builtin_font_data(bool bold) {
+    static const std::vector<uint8_t> regular = decode_base64(dejavu_sans, sizeof(dejavu_sans) / sizeof(*dejavu_sans));
+    static const std::vector<uint8_t> heavy = decode_base64(dejavu_sans_bold, sizeof(dejavu_sans_bold) / sizeof(*dejavu_sans_bold));
+    return bold ? heavy : regular;
+}
 std::unique_ptr<PS4At9Decoder> PS4At9Decoder::create(const uint8_t config[4]) {
     auto decoder = std::make_unique<At9Decoder>();
     uint8_t bytes[4];
@@ -331,6 +354,79 @@ constexpr Binding bindings[] = {
     {"sceUserServiceUnregisterEventCallback", "spW--yoLQ9o", PS4KernelService::succeed, "libSceUserServiceForNpToolkit", false, false, 0, nullptr, 0, "libSceUserService"},
     {"sceCoredumpUnregisterCoredumpHandler", "fFkhOgztiCA", PS4KernelService::succeed, "libSceCoredump", false, false, 0, nullptr, 0, "libkernel"},
     {"sceImeParamInit", "WmYDzdC4EHI", PS4KernelService::ime_param_init, "libSceIme"},
+    // libSceFont and libSceFontFt (maxps4_ps4_font.h).
+    {"sceFontMemoryInit", "whrS4oksXc4", PS4KernelService::font_memory_init, "libSceFont"},
+    {"sceFontMemoryTerm", "h6hIgxXEiEc", PS4KernelService::font_memory_term, "libSceFont"},
+    {"sceFontCreateLibrary", "nWrfPI4Okmg", PS4KernelService::font_create_library, "libSceFont"},
+    {"sceFontCreateLibraryWithEdition", "n590hj5Oe-k", PS4KernelService::font_create_library_edition, "libSceFont"},
+    {"sceFontDestroyLibrary", "FXP359ygujs", PS4KernelService::font_destroy_library, "libSceFont"},
+    {"sceFontCreateRenderer", "u5fZd3KZcs0", PS4KernelService::font_create_renderer, "libSceFont"},
+    {"sceFontCreateRendererWithEdition", "WaSFJoRWXaI", PS4KernelService::font_create_renderer_edition, "libSceFont"},
+    {"sceFontDestroyRenderer", "exAxkyVLt0s", PS4KernelService::font_destroy_renderer, "libSceFont"},
+    {"sceFontSupportSystemFonts", "SsRbbCiWoGw", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontSupportExternalFonts", "mz2iTY0MK4A", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontAttachDeviceCacheBuffer", "CUKn5pX-NVY", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontDettachDeviceCacheBuffer", "UuY-OJF+f0k", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontClearDeviceCache", "I9R5VC6eZWo", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontSetFontsOpenMode", "kihFGYJee7o", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontOpenFontSet", "cKYtVmeSTcw", PS4KernelService::font_open_set, "libSceFont"},
+    {"sceFontOpenFontFile", "RvXyHMUiLhE", PS4KernelService::font_open_file, "libSceFont"},
+    {"sceFontOpenFontMemory", "KXUpebrFk1U", PS4KernelService::font_open_memory, "libSceFont"},
+    {"sceFontOpenFontInstance", "JzCH3SCFnAU", PS4KernelService::font_open_instance, "libSceFont"},
+    {"sceFontCloseFont", "vzHs3C8lWJk", PS4KernelService::font_close, "libSceFont"},
+    {"sceFontGetLibrary", "LzmHDnlcwfQ", PS4KernelService::font_get_library, "libSceFont"},
+    {"sceFontSetScalePixel", "N1EBMeGhf7E", PS4KernelService::font_set_scale_pixel, "libSceFont"},
+    {"sceFontSetScalePoint", "sw65+7wXCKE", PS4KernelService::font_set_scale_point, "libSceFont"},
+    {"sceFontGetScalePixel", "CkVmLoCNN-8", PS4KernelService::font_get_scale_pixel, "libSceFont"},
+    {"sceFontGetScalePoint", "GoF2bhB7LYk", PS4KernelService::font_get_scale_point, "libSceFont"},
+    {"sceFontSetResolutionDpi", "I1acwR7Qp8E", PS4KernelService::font_set_dpi, "libSceFont"},
+    {"sceFontSetupRenderScalePixel", "6vGCkkQJOcI", PS4KernelService::font_render_scale_pixel, "libSceFont"},
+    {"sceFontSetupRenderScalePoint", "nMZid4oDfi4", PS4KernelService::font_render_scale_point, "libSceFont"},
+    {"sceFontGetRenderScalePixel", "EY38A01lq2k", PS4KernelService::font_get_render_scale_pixel, "libSceFont"},
+    {"sceFontGetRenderScalePoint", "FEafYUcxEGo", PS4KernelService::font_get_render_scale_point, "libSceFont"},
+    {"sceFontSetEffectSlant", "TMtqoFQjjbA", PS4KernelService::font_set_slant, "libSceFont"},
+    {"sceFontGetEffectSlant", "ynSqYL8VpoA", PS4KernelService::font_get_slant, "libSceFont"},
+    {"sceFontSetEffectWeight", "v0phZwa4R5o", PS4KernelService::font_set_weight, "libSceFont"},
+    {"sceFontGetEffectWeight", "d7dDgRY+Bzw", PS4KernelService::font_get_weight, "libSceFont"},
+    {"sceFontSetupRenderEffectSlant", "lz9y9UFO2UU", PS4KernelService::font_render_slant, "libSceFont"},
+    {"sceFontGetRenderEffectSlant", "Gqa5Pp7y4MU", PS4KernelService::font_get_render_slant, "libSceFont"},
+    {"sceFontSetupRenderEffectWeight", "XIGorvLusDQ", PS4KernelService::font_render_weight, "libSceFont"},
+    {"sceFontGetRenderEffectWeight", "woOjHrkjIYg", PS4KernelService::font_get_render_weight, "libSceFont"},
+    {"sceFontBindRenderer", "3OdRkSjOcog", PS4KernelService::font_bind, "libSceFont"},
+    {"sceFontUnbindRenderer", "1QjhKxrsOB8", PS4KernelService::font_unbind, "libSceFont"},
+    {"sceFontRebindRenderer", "Z2cdsqJH+5k", PS4KernelService::font_call, "libSceFont"},
+    {"sceFontGetHorizontalLayout", "imxVx8lm+KM", PS4KernelService::font_horizontal_layout, "libSceFont"},
+    {"sceFontGetVerticalLayout", "3BrWWFU+4ts", PS4KernelService::font_vertical_layout, "libSceFont"},
+    {"sceFontGetCharGlyphMetrics", "L97d+3OgMlE", PS4KernelService::font_glyph_metrics, "libSceFont"},
+    {"sceFontGetRenderCharGlyphMetrics", "IQtleGLL5pQ", PS4KernelService::font_render_glyph_metrics, "libSceFont"},
+    {"sceFontGetKerning", "sDuhHGNhHvE", PS4KernelService::font_kerning, "libSceFont"},
+    {"sceFontRenderSurfaceInit", "gdUCnU0gHdI", PS4KernelService::font_surface_init, "libSceFont"},
+    {"sceFontRenderSurfaceSetScissor", "vRxf4d0ulPs", PS4KernelService::font_surface_scissor, "libSceFont"},
+    {"sceFontRenderSurfaceSetStyleFrame", "0hr-w30SjiI", PS4KernelService::font_surface_style, "libSceFont"},
+    {"sceFontRenderCharGlyphImage", "3G4zhgKuxE8", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontRenderCharGlyphImageHorizontal", "kAenWy1Zw5o", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontRenderCharGlyphImageVertical", "i6UNdSig1uE", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontStyleFrameInit", "la2AOWnHEAc", PS4KernelService::font_style_init, "libSceFont"},
+    {"sceFontStyleFrameSetScalePixel", "da4rQ4-+p-4", PS4KernelService::font_style_scale_pixel, "libSceFont"},
+    {"sceFontStyleFrameSetScalePoint", "O997laxY-Ys", PS4KernelService::font_style_scale_point, "libSceFont"},
+    {"sceFontStyleFrameUnsetScale", "bePC0L0vQWY", PS4KernelService::font_style_unset_scale, "libSceFont"},
+    {"sceFontStyleFrameUnsetEffectSlant", "dUmABkAnVgk", PS4KernelService::font_style_unset_slant, "libSceFont"},
+    {"sceFontStyleFrameUnsetEffectWeight", "hwsuXgmKdaw", PS4KernelService::font_style_unset_weight, "libSceFont"},
+    {"sceFontStyleFrameSetResolutionDpi", "dB4-3Wdwls8", PS4KernelService::font_style_dpi, "libSceFont"},
+    {"sceFontStyleFrameSetEffectSlant", "394sckksiCU", PS4KernelService::font_style_slant, "libSceFont"},
+    {"sceFontStyleFrameSetEffectWeight", "faw77-pEBmU", PS4KernelService::font_style_weight, "libSceFont"},
+    {"sceFontStyleFrameGetScalePixel", "2QfqfeLblbg", PS4KernelService::font_style_get_scale_pixel, "libSceFont"},
+    {"sceFontSelectLibraryFt", "oM+XCzVG3oM", PS4KernelService::font_select_library, "libSceFontFt"},
+    {"sceFontSelectRendererFt", "Xx974EW-QFY", PS4KernelService::font_select_renderer, "libSceFontFt"},
+    {"sceFontSelectGlyphsFt", "ojW+VKl4Ehs", PS4KernelService::font_select_glyphs, "libSceFontFt"},
+    {"sceFontFtSupportTrueType", "4BAhDLdrzUI", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenType", "oakL15-mBtc", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenTypeOtf", "dcQeaDr8UJc", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenTypeTtf", "2KXS-HkZT3c", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportSystemFonts", "+ehNXJPUyhk", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportFontFormats", "+jqQjsancTs", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtInitAliases", "e60aorDdpB8", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtTermAliases", "w5sfH9r8ZJ4", PS4KernelService::succeed, "libSceFontFt"},
     {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
@@ -1690,7 +1786,40 @@ PS4KernelService resolve_libkernel(std::string_view symbol, std::string_view lib
     return PS4KernelService::unresolved;
 }
 PS4Libkernel::PS4Libkernel(PS4GuestMemory& memory, PS4VirtualMemory* dynamic)
-    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), fibers_(memory), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
+    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), fibers_(memory), font_(memory), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {
+    // libSceFont's handles live in pages of the process; its font files are
+    // the game's (sceFontOpenFontFile), read whole.
+    font_.set_mapper([this](uint64_t size) {
+        std::lock_guard<std::mutex> guard(lock_);
+        uint64_t at = 0;
+        return dynamic_ && !dynamic_->place(0, size, 0, 3, false, at) ? at : 0;
+    });
+    font_.set_reader([this](uint64_t path, std::vector<uint8_t>& data) { return read_file(path, data, 64u << 20); });
+}
+// A whole game file at a guest path, at most `limit` bytes.
+bool PS4Libkernel::read_file(uint64_t path, std::vector<uint8_t>& data, size_t limit) {
+    std::lock_guard<std::mutex> guard(lock_);
+    size_t mount = 0;
+    char relative[PS4KernelPath::max_path], leaf[PS4KernelPath::max_path];
+    Error e = resolve(path, mount, relative);
+    if (e) return false;
+    HostFD directory(parent(mount, relative, leaf, e));
+    if (directory.fd < 0) return false;
+    HostFD file(::openat(directory.fd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct ::stat info{};
+    if (file.fd < 0 || ::fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+        uint64_t(info.st_size) > limit)
+        return false;
+    data.resize(size_t(info.st_size));
+    size_t done = 0;
+    while (done < data.size()) {
+        const ssize_t got = ::pread(file.fd, data.data() + done, data.size() - done, off_t(done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += size_t(got);
+    }
+    return true;
+}
 PS4Libkernel::~PS4Libkernel() {
     reset();
 }
@@ -1727,6 +1856,7 @@ void PS4Libkernel::reset() {
     audio3d_.reset();
     fibers_.reset();
     { std::lock_guard<std::mutex> cleanups(cleanups_lock_); cleanups_.clear(); }
+    font_.reset();
     audio_.reset();
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
@@ -3444,6 +3574,70 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             if (!std::isalnum(id[k]) && id[k] != '_' && id[k] != '-') return 0;
         return 1;
     }
+    // libSceFont (maxps4_ps4_font.h). Float arguments: c.xmm, in order.
+    case S::font_memory_init: {
+        uint8_t seventh[8]{};
+        if (c.rsp) (void)memory_.read(c.rsp + 8, seventh, sizeof seventh);
+        return font_.memory_init(c.rdi, c.rsi, c.rdx, c.rcx, c.r8, c.r9, get_le(seventh, 8));
+    }
+    case S::font_memory_term: return font_.memory_term(c.rdi);
+    case S::font_select_library: return int64_t(font_.select(0));
+    case S::font_select_renderer: return int64_t(font_.select(1));
+    case S::font_select_glyphs: return int64_t(font_.select(2));
+    case S::font_create_library: return font_.create_library(c.rdi, c.rdx);
+    case S::font_create_library_edition: return font_.create_library(c.rdi, c.rcx);
+    case S::font_create_renderer: return font_.create_renderer(c.rdi, c.rdx);
+    case S::font_create_renderer_edition: return font_.create_renderer(c.rdi, c.rcx);
+    case S::font_destroy_library: return font_.destroy_library(c.rdi);
+    case S::font_destroy_renderer: return font_.destroy_renderer(c.rdi);
+    case S::font_library_call: return font_.library_call(c.rdi);
+    case S::font_open_set: return font_.open_set(c.rdi, uint32_t(c.rsi), c.r8);
+    case S::font_open_file: return font_.open_file(c.rdi, c.rsi, c.r8);
+    case S::font_open_memory: return font_.open_memory(c.rdi, c.rsi, uint32_t(c.rdx), c.r8);
+    case S::font_open_instance: return font_.open_instance(c.rdi, c.rsi, c.rdx);
+    case S::font_close: return font_.close(c.rdi);
+    case S::font_get_library: return font_.get_library(c.rdi, c.rsi);
+    case S::font_set_scale_pixel: case S::font_set_scale_point:
+    case S::font_render_scale_pixel: case S::font_render_scale_point:
+        return font_.set_scale(c.rdi, c.xmm[0], c.xmm[1], service == S::font_set_scale_point || service == S::font_render_scale_point,
+                               service == S::font_render_scale_pixel || service == S::font_render_scale_point);
+    case S::font_get_scale_pixel: case S::font_get_scale_point:
+    case S::font_get_render_scale_pixel: case S::font_get_render_scale_point:
+        return font_.get_scale(c.rdi, c.rsi, c.rdx, service == S::font_get_scale_point || service == S::font_get_render_scale_point,
+                               service == S::font_get_render_scale_pixel || service == S::font_get_render_scale_point);
+    case S::font_set_dpi: return font_.set_dpi(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx));
+    case S::font_set_slant: case S::font_render_slant: return font_.set_slant(c.rdi, c.xmm[0], service == S::font_render_slant);
+    case S::font_get_slant: case S::font_get_render_slant: return font_.get_slant(c.rdi, c.rsi, service == S::font_get_render_slant);
+    case S::font_set_weight: case S::font_render_weight:
+        return font_.set_weight(c.rdi, c.xmm[0], c.xmm[1], uint32_t(c.rsi), service == S::font_render_weight);
+    case S::font_get_weight: case S::font_get_render_weight:
+        return font_.get_weight(c.rdi, c.rsi, c.rdx, c.rcx, service == S::font_get_render_weight);
+    case S::font_bind: return font_.bind(c.rdi, c.rsi);
+    case S::font_unbind: return font_.unbind(c.rdi);
+    case S::font_call: return font_.font_call(c.rdi);
+    case S::font_horizontal_layout: case S::font_vertical_layout:
+        return font_.layout(c.rdi, c.rsi, service == S::font_vertical_layout);
+    case S::font_glyph_metrics: case S::font_render_glyph_metrics:
+        return font_.glyph_metrics(c.rdi, uint32_t(c.rsi), c.rdx, service == S::font_render_glyph_metrics);
+    case S::font_kerning: return font_.kerning(c.rdi, c.rcx);
+    case S::font_surface_init:
+        font_.surface_init(c.rdi, c.rsi, int32_t(c.rdx), int32_t(c.rcx), int32_t(c.r8), int32_t(c.r9));
+        return 0;
+    case S::font_surface_scissor:
+        font_.surface_scissor(c.rdi, int32_t(c.rsi), int32_t(c.rdx), int32_t(c.rcx), int32_t(c.r8));
+        return 0;
+    case S::font_surface_style: return font_.surface_style(c.rdi, c.rsi);
+    case S::font_render_glyph: return font_.render(c.rdi, uint32_t(c.rsi), c.rdx, c.xmm[0], c.xmm[1], c.rcx, c.r8);
+    case S::font_style_init: return font_.style_init(c.rdi);
+    case S::font_style_scale_pixel: case S::font_style_scale_point:
+        return font_.style_scale(c.rdi, c.xmm[0], c.xmm[1], service == S::font_style_scale_point);
+    case S::font_style_unset_scale: return font_.style_unset(c.rdi, 1);
+    case S::font_style_unset_slant: return font_.style_unset(c.rdi, 2);
+    case S::font_style_unset_weight: return font_.style_unset(c.rdi, 4);
+    case S::font_style_dpi: return font_.style_dpi(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx));
+    case S::font_style_slant: return font_.style_slant(c.rdi, c.xmm[0]);
+    case S::font_style_weight: return font_.style_weight(c.rdi, c.xmm[0], c.xmm[1], uint32_t(c.rsi));
+    case S::font_style_get_scale_pixel: return font_.style_get_scale(c.rdi, c.rsi, c.rdx);
     case S::ime_param_init: {
         if (!c.rdi) return 0;
         uint8_t param[96]{};

@@ -9,6 +9,7 @@
 #include "maxps4_ps4_ajm.h"
 #include "maxps4_ps4_audio3d.h"
 #include "maxps4_ps4_fiber.h"
+#include "maxps4_ps4_font.h"
 #include "maxps4_ps4_gnm.h"
 #include "maxps4_ps4_gnm_queue.h"
 #include <algorithm>
@@ -28,7 +29,8 @@
 namespace maxps4 {
 // Entry snapshot for PS4 x86-64 System V calls. Host function addresses must
 // never be installed directly into guest GOT/PLT slots on ARM64.
-struct PS4KernelCall { uint64_t rdi = 0, rsi = 0, rdx = 0, rcx = 0, r8 = 0, r9 = 0, rsp = 0; };
+// `xmm`: the low floats of XMM0-XMM3, the first float arguments (libSceFont's scales).
+struct PS4KernelCall { uint64_t rdi = 0, rsi = 0, rdx = 0, rcx = 0, r8 = 0, r9 = 0, rsp = 0; float xmm[4] = {}; };
 enum class PS4KernelService : uint32_t {
     unresolved, open, read, close, lseek, stat, fstat,
     mmap, munmap, mprotect, clock_gettime, clock_getres, gettimeofday, process_time,
@@ -262,7 +264,21 @@ enum class PS4KernelService : uint32_t {
     np_cmp_npid, np_cmp_npid_order, np_cmp_online_id, np_platform_type,
     np_sdk_version, np_clock_usec, np_valid_online_id,
     // sceImeParamInit(SceImeParam*): 96 zero bytes, no user (-1).
-    ime_param_init
+    ime_param_init,
+    // libSceFont (PS4Font): float arguments arrive in PS4KernelCall::xmm.
+    font_memory_init, font_memory_term, font_create_library, font_create_library_edition,
+    font_destroy_library, font_create_renderer, font_create_renderer_edition, font_destroy_renderer,
+    font_library_call, font_open_set, font_open_file, font_open_memory, font_open_instance, font_close,
+    font_get_library, font_set_scale_pixel, font_set_scale_point, font_get_scale_pixel, font_get_scale_point,
+    font_set_dpi, font_render_scale_pixel, font_render_scale_point, font_get_render_scale_pixel,
+    font_get_render_scale_point, font_set_slant, font_get_slant, font_set_weight, font_get_weight,
+    font_render_slant, font_get_render_slant, font_render_weight, font_get_render_weight, font_bind,
+    font_unbind, font_call, font_horizontal_layout, font_vertical_layout, font_glyph_metrics,
+    font_render_glyph_metrics, font_kerning, font_surface_init, font_surface_scissor, font_surface_style,
+    font_render_glyph, font_style_init, font_style_scale_pixel, font_style_scale_point,
+    font_style_unset_scale, font_style_unset_slant, font_style_unset_weight, font_style_dpi, font_style_slant,
+    font_style_weight, font_style_get_scale_pixel, font_select_library, font_select_renderer,
+    font_select_glyphs
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -376,6 +392,7 @@ public:
     int64_t change_registers(PS4KernelService service, const PS4KernelCall& call, uint64_t thread,
                              PS4FiberRegisters& registers, uint64_t exit, bool& switched);
     PS4Fibers& fibers() { return fibers_; }
+    PS4Font& font() { return font_; }
     // Fills a linked data object (stack_chk_guard, progname, errno_table) at
     // its guest address. Returns false for an unknown service or bad memory.
     bool initialize_data(PS4KernelService service, uint64_t address, uint64_t size);
@@ -416,6 +433,7 @@ private:
     PS4AudioOut audio_;
     PS4Audio3d audio3d_;
     PS4Fibers fibers_;
+    PS4Font font_;
     // pthread_cleanup_push's handlers {routine, argument} per guest thread,
     // the last pushed at the back. At most cleanup_limit per thread: a
     // longjmp out of a push's scope leaves its handler behind for good.
@@ -510,6 +528,7 @@ private:
     File* file(int32_t descriptor);
     // A validated guest path: its mount and the path inside it ("" for the root).
     ps4::Error resolve(uint64_t address, size_t& mount, char* relative) const;
+    bool read_file(uint64_t path, std::vector<uint8_t>& data, size_t limit);
     // The directory holding `relative`'s last component (a new host
     // descriptor) and that component ("." for the mount root). Every
     // component is opened without following symbolic links.

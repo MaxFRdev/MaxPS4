@@ -99,6 +99,8 @@ const char* service_name(maxps4::PS4KernelService service) {
 class ProbeAddressSpace final : public FEXCore::HLE::SyscallHandler {
 public:
     ProbeAddressSpace() { OSABI = FEXCore::HLE::SyscallOSABI::OS_GENERIC; }
+    // XMM registers in the AVX layout (hosts with SVE256), see HandleSyscall.
+    bool converged_xmm = false;
     maxps4::GuestELF* image = nullptr;
     maxps4::PS4DynamicLinker* linker = nullptr;
     maxps4::PS4Libkernel* kernel = nullptr;
@@ -251,6 +253,12 @@ public:
                 // seventh, at RSP+8 past the trampoline's return address) are
                 // readable. Bounded images keep 0, which makes them fault.
                 image->general() ? r[x86::REG_RSP] : 0};
+            // Float arguments (libSceFont's scales): the low lane of XMM0-3.
+            // FEX spilled every vector register before this SYSCALL; without
+            // SVE256 (every iPhone) the low halves are the SSE array.
+            for (int k = 0; k < 4; ++k)
+                std::memcpy(&call.xmm[k], converged_xmm ? static_cast<const void*>(&state.xmm.avx.data[k][0])
+                                                        : static_cast<const void*>(&state.xmm.sse.data[k][0]), sizeof(float));
             // POSIX pthread_* (see pthread_token): no name arguments, and an
             // absolute CLOCK_REALTIME deadline turned into the microseconds left.
             if (pthread) {
@@ -1712,6 +1720,11 @@ extern "C" int32_t maxps4_fex_engine_open(maxps4_fex_engine **out) {
 #endif
     // Real Darwin sysctl-based feature discovery; never fabricated features.
     const auto features = FEX::FetchHostFeatures();
+#if defined(VIXL_SIMULATOR)
+    engine->probe.converged_xmm = false; // DISABLESVE above.
+#else
+    engine->probe.converged_xmm = features.SupportsAVX && features.SupportsSVE256;
+#endif
     engine->context = FEXCore::Context::Context::CreateNewContext(features);
     if (!engine->context) {
         delete engine;
