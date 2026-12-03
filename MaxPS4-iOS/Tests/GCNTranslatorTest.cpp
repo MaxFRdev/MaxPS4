@@ -258,6 +258,11 @@ int main(int argc, char** argv) {
     const auto bits = translateGCN(arena.memory, bitsCS, bitsOptions);
     if (!bits) std::printf("%s\n", bits.error.c_str());
     assert(bits && bits.stores);
+    loadF64CS(arena);
+    GCNTranslateOptions f64Options = cs; f64Options.name = "cs_f64";
+    const auto doubles = translateGCN(arena.memory, f64CS, f64Options);
+    if (!doubles) std::printf("%s\n", doubles.error.c_str());
+    assert(doubles && doubles.stores && doubles.source.find("gcn_cmpd(1u") != std::string::npos);
     loadGatherPS(arena);
     GCNTranslateOptions gatherOptions = ps; gatherOptions.name = "ps_gather";
     const auto gather = translateGCN(arena.memory, gatherPS, gatherOptions);
@@ -276,6 +281,6 @@ int main(int argc, char** argv) {
     const auto integerLoad = translateGCN(arena.memory, imageLoadCS, loadOptions);
     assert(integerLoad && integerLoad.stores && integerLoad.source.find("uint4 c = gcn_image_load_words(") != std::string::npos);
     std::ofstream out(argv[1]);
-    out << integerLoad.source << gather.source << bits.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
+    out << integerLoad.source << gather.source << bits.source << doubles.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");
 }

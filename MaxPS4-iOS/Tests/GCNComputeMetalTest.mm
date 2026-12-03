@@ -290,20 +290,24 @@ int main() {
             }
             std::puts("PASS GCN image_load preserves unpacked UINT and SINT register bits on Metal");
         }
-        // 64-bit scalar and bit instructions, division and byte VALU: one
-        // thread stores each result (bitsExpected, worked out by hand).
-        {
+        // 64-bit scalar and bit instructions, division, byte VALU, byte and
+        // short loads, 64-bit integer compares, s_movrels/d (cs_bits), then
+        // 64-bit floats (cs_f64): one thread stores each result, worked out by hand.
+        struct Program { const char* name; std::uint64_t at; void (*load)(Arena&); const std::uint32_t* expected; unsigned count; };
+        const Program programs[] = {{"cs_bits", bitsCS, loadBitsCS, bitsExpected, unsigned(sizeof bitsExpected / sizeof bitsExpected[0])},
+                                    {"cs_f64", f64CS, loadF64CS, f64Expected, unsigned(sizeof f64Expected / sizeof f64Expected[0])}};
+        for (const Program& program : programs) {
             Arena actual;
-            loadBitsCS(actual);
+            program.load(actual);
             GCNTranslateOptions options;
-            options.stage = GCNStage::compute; options.name = "cs_bits"; options.userCount = 16;
-            const auto cs = translateGCN(actual.memory, bitsCS, options);
-            if (!cs) { std::printf("FAIL bits translation: %s\n", cs.error.c_str()); return 1; }
-            const std::string text = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_bits");
+            options.stage = GCNStage::compute; options.name = program.name; options.userCount = 16;
+            const auto cs = translateGCN(actual.memory, program.at, options);
+            if (!cs) { std::printf("FAIL %s translation: %s\n", program.name, cs.error.c_str()); return 1; }
+            const std::string text = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry(program.name);
             id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:nil error:&error];
-            if (!kernels) { std::printf("FAIL bits MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
+            if (!kernels) { std::printf("FAIL %s MSL: %s\n", program.name, error.localizedDescription.UTF8String); return 1; }
             id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
-            if (!pipeline) { std::printf("FAIL bits pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
+            if (!pipeline) { std::printf("FAIL %s pipeline: %s\n", program.name, error.localizedDescription.UTF8String); return 1; }
             id<MTLBuffer> output = [device newBufferWithBytes:actual.bytes.data() length:actual.bytes.size() options:MTLResourceStorageModeShared];
             DispatchState state{};
             state.base = Arena::start; state.size = actual.bytes.size();
@@ -318,14 +322,14 @@ int main() {
             [stage endEncoding];
             [run commit];
             [run waitUntilCompleted];
-            if (run.error) { std::printf("FAIL bits GPU: %s\n", run.error.localizedDescription.UTF8String); return 1; }
-            for (unsigned n = 0; n < 12; ++n) {
+            if (run.error) { std::printf("FAIL %s GPU: %s\n", program.name, run.error.localizedDescription.UTF8String); return 1; }
+            for (unsigned n = 0; n < program.count; ++n) {
                 std::uint32_t got;
                 std::memcpy(&got, static_cast<const std::uint8_t*>(output.contents) + computeBuffer + 4 * n - Arena::start, 4);
-                if (got != bitsExpected[n]) { std::printf("FAIL bits result %u: 0x%x, not 0x%x\n", n, got, bitsExpected[n]); return 1; }
+                if (got != program.expected[n]) { std::printf("FAIL %s result %u: 0x%x, not 0x%x\n", program.name, n, got, program.expected[n]); return 1; }
             }
-            std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division and byte VALU");
         }
+        std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division, byte VALU and loads, 64-bit compares, s_movrels/d, 64-bit floats");
     }
     return 0;
 }

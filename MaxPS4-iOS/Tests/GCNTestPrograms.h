@@ -164,11 +164,13 @@ inline void loadResinfoVS(Arena& arena) {
 constexpr std::uint64_t bitsCS = 0x12400, bitsGetpcNext = bitsCS + 52;
 // Then byte and short buffer loads (the word 0x8081ff7f stored at offset
 // 200), 64-bit integer compares of 0xffffffff00000005 with 0 (signed: less,
-// unsigned: not) and s_movrels / s_movreld with M0 = 2.
-inline const std::uint32_t bitsExpected[21] = {0x10, 0x38, 0x38000000, 0, 0xffffffffu, 4, 4, 30, std::uint32_t(bitsGetpcNext),
+// unsigned: not), s_movrels / s_movreld with M0 = 2, and an s_movrels
+// whose source is its destination.
+inline const std::uint32_t bitsExpected[22] = {0x10, 0x38, 0x38000000, 0, 0xffffffffu, 4, 4, 30, std::uint32_t(bitsGetpcNext),
                                                0x40600000, 3, 224,
                                                33, 22,
-                                               0xff, 0xffffffffu, 0x7f, 0x8081, 0xffff8081u, 1, 0};
+                                               0xff, 0xffffffffu, 0x7f, 0x8081, 0xffff8081u, 1, 0,
+                                               50};
 inline void loadBitsCS(Arena& arena) {
     std::vector<std::uint32_t> code = {
         0xbe9403ff, 0x80000001, // s_mov_b32 s20, 0x80000001
@@ -212,8 +214,59 @@ inline void loadBitsCS(Arena& arena) {
         code.push_back(0x7e020200u | n); code.push_back(0xe0700000u | offset); code.push_back(0x80010100u); offset += 4;
     }
     for (unsigned n : {8u, 9u, 10u, 11u, 12u, 17u, 19u}) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | n << 8); offset += 4; }
+    // s_mov_b32 s50, 50; s_movrels_b32 s50, s48 with M0 = 2: s50 reads itself (50).
+    for (const std::uint32_t w : {0xbeb203b2u, 0xbeb22e30u, 0x7e020232u, 0xe0700000u | offset, 0x80010100u}) code.push_back(w);
+    offset += 4;
     code.push_back(0xbf810000); // s_endpgm
     std::uint64_t at = bitsCS;
+    for (const auto w : code) { arena.put(at, w); at += 4; }
+}
+// 64-bit floats: conversions, arithmetic, rounding, compares, class,
+// ldexp/frexp, min/max with a negated source, division's fixup. The values
+// are exact in float too (the translator computes arithmetic in float);
+// each result word is stored as a dword of computeSgprs' destination.
+constexpr std::uint64_t f64CS = 0x1c000;
+inline const std::uint32_t f64Expected[26] = {0x0u, 0x3ff80000u, 0xc01c0000u, 0xc0160000u, 0x40260000u, 0xc00a0000u, 0xc0180000u, 0xc0140000u, 0xc0140000u, 0xc0180000u, 0x3fe00000u, 0xc0b00000u, 0xfffffffbu, 0xbu, 0x1u, 0x1u, 0x40280000u, 0x3fe60000u, 0x4u, 0xc0160000u, 0x3fd00000u, 0x40100000u, 0xffe00000u, 0x41efffffu, 0x40060000u, 0xbff80000u};
+inline void loadF64CS(Arena& arena) {
+    std::vector<std::uint32_t> code = {
+        0x7e0002ff, 0x3fc00000, // v_mov_b32 v0, 1.5
+        0x7e0202c7, // v_mov_b32 v1, -7
+        0x7e5c0281, // v_mov_b32 v46, 1
+        0x7e5e0288, // v_mov_b32 v47, 8 (class mask: -normal)
+        0x7e042100, // v_cvt_f64_f32 v[2:3], v0: 1.5
+        0x7e080901, // v_cvt_f64_i32 v[4:5], v1: -7
+        0xd2c80006, 0x00020902, // v_add_f64 v[6:7], v[2:3], v[4:5]: -5.5
+        0xd2ca0008, 0x0001eb06, // v_mul_f64 v[8:9], v[6:7], -2.0: 11
+        0xd298000a, 0x041a0502, // v_fma_f64 v[10:11], v[2:3], v[2:3], v[6:7]: -3.25
+        0x7e183506, // v_floor_f64 v[12:13], v[6:7]: -6
+        0x7e1c3106, // v_ceil_f64 v[14:15], v[6:7]: -5
+        0x7e202f06, // v_trunc_f64 v[16:17], v[6:7]: -5
+        0x7e243306, // v_rndne_f64 v[18:19], v[6:7]: -6
+        0x7e287d06, // v_fract_f64 v[20:21], v[6:7]: 0.5
+        0x7e2c1f06, // v_cvt_f32_f64 v22, v[6:7]: -5.5f
+        0x7e2e0706, // v_cvt_i32_f64 v23, v[6:7]: -5
+        0x7e302b08, // v_cvt_u32_f64 v24, v[8:9]: 11
+        0x7c420506, // v_cmp_lt_f64 vcc, v[6:7], v[2:3]: true
+        0x00325c80, // v_cndmask_b32 v25, 0, v46, vcc
+        0x7d505f06, // v_cmp_class_f64 vcc, v[6:7], v47 (-normal)
+        0x00345c80, // v_cndmask_b32 v26, 0, v46, vcc
+        0xd2d0001b, 0x00010702, // v_ldexp_f64 v[27:28], v[2:3], 3: 12
+        0x7e3a7b08, // v_frexp_mant_f64 v[29:30], v[8:9]: 0.6875
+        0x7e3e7908, // v_frexp_exp_i32_f64 v31, v[8:9]: 4
+        0xd2cc0020, 0x00020d02, // v_min_f64 v[32:33], v[2:3], v[6:7]: -5.5
+        0x7e445ef6, // v_rcp_f64 v[34:35], 4.0: 0.25
+        0x7e4c0890, // v_cvt_f64_i32 v[38:39], 16
+        0x7e486926, // v_sqrt_f64 v[36:37], v[38:39]: 4
+        0x7e5402c1, // v_mov_b32 v42, -1
+        0x7e502d2a, // v_cvt_f64_u32 v[40:41], v42: 4294967295
+        0xd2c0002c, 0x0419eb02, // v_div_fixup_f64 v[44:45], v[2:3], -2.0, v[6:7]: 2.75
+        0xd2ce0030, 0x20020d02, // v_max_f64 v[48:49], -v[2:3], v[6:7]: -1.5
+    };
+    const unsigned stored[26] = {2, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 22, 23, 24, 25, 26, 28, 30, 31, 33, 35, 37, 40, 41, 45, 49};
+    unsigned offset = 0;
+    for (unsigned n : stored) { code.push_back(0xe0700000u | offset); code.push_back(0x80010000u | n << 8); offset += 4; }
+    code.push_back(0xbf810000); // s_endpgm
+    std::uint64_t at = f64CS;
     for (const auto w : code) { arena.put(at, w); at += 4; }
 }
 constexpr std::uint64_t gatherPS = 0x1e000, gatherTexture = 0x1e100;

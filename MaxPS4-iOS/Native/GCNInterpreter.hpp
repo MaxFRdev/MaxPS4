@@ -135,7 +135,7 @@ inline std::int32_t cvtI32(float f) {
 inline float med3(float a, float b, float c) { return std::fmax(std::fmin(a, b), std::fmin(std::fmax(a, b), c)); }
 template <class T> T med3i(T a, T b, T c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); }
 inline unsigned popcount64(std::uint64_t v) { unsigned n = 0; for (; v; v &= v - 1) ++n; return n; }
-inline bool compareF(unsigned cond, float a, float b) {
+template <class F> bool compareF(unsigned cond, F a, F b) {
     switch (cond) {
     case 0: return false;            case 1: return a < b;
     case 2: return a == b;           case 3: return a <= b;
@@ -167,6 +167,21 @@ inline bool floatClass(float f, std::uint32_t mask) {
     else c = neg ? 3 : 8;
     return (mask >> c) & 1;
 }
+// v_cmp_class_f64, on the bits.
+inline bool doubleClass(std::uint64_t x, std::uint32_t mask) {
+    const bool neg = x >> 63;
+    const unsigned e = unsigned(x >> 52) & 0x7ff;
+    const std::uint64_t m = x & 0xfffffffffffffull;
+    unsigned c;
+    if (e == 0x7ff && m) c = (m & 0x8000000000000ull) ? 1 : 0;
+    else if (e == 0x7ff) c = neg ? 2 : 9;
+    else if (!e && !m) c = neg ? 5 : 6;
+    else if (!e) c = neg ? 4 : 7;
+    else c = neg ? 3 : 8;
+    return (mask >> c) & 1;
+}
+inline double f64(std::uint64_t x) { double d; std::memcpy(&d, &x, 8); return d; }
+inline std::uint64_t u64(double d) { std::uint64_t x; std::memcpy(&x, &d, 8); return x; }
 } // namespace gcn_detail
 
 class GCNWave {
@@ -636,11 +651,67 @@ private:
                     r = gcn_detail::compareI(cond, std::int64_t(scalarOr64(src[0], lane, i)), std::int64_t(scalarOr64(src[1], lane, i)));
                 else if ((family == 14 || family == 15) && cond < 8)
                     r = gcn_detail::compareI(cond, scalarOr64(src[0], lane, i), scalarOr64(src[1], lane, i));
+                else if (family == 2 || family == 3 || family == 6 || family == 7)
+                    r = gcn_detail::compareF(cond, gcn_detail::f64(f64Source(src[0], lane, i, 0, abs, neg)),
+                                             gcn_detail::f64(f64Source(src[1], lane, i, 1, abs, neg)));
+                else if ((family == 10 || family == 11) && cond == 8)
+                    r = gcn_detail::doubleClass(f64Source(src[0], lane, i, 0, abs, neg), b);
                 else return false;
                 if (r) result |= 1ull << lane;
             }
             setScalar64(sdst, result);
             if (family & 1) setExec(result);
+            return true;
+        }
+        if (const int kind = f64Kind(op)) {
+            // 64-bit floats in host doubles: a pair result (kind 1) or a dword (2).
+            using gcn_detail::f64; using gcn_detail::u64;
+            for (unsigned lane = 0; lane < lanes_; ++lane) {
+                if (!active(lane)) continue;
+                auto d = [&](unsigned n) { return f64(f64Source(src[n], lane, i, n, abs, neg)); };
+                auto fsrc = [&]() { std::uint32_t x = source(src[0], lane, i); if (abs & 1) x &= 0x7fffffffu; if (neg & 1) x ^= 0x80000000u; return x; };
+                double r = 0;
+                std::uint32_t word = 0;
+                switch (op) {
+                case 384 + 3: { const double x = d(0); word = std::isnan(x) ? 0 : x >= 2147483647.0 ? 0x7fffffffu : x <= -2147483648.0 ? 0x80000000u : std::uint32_t(std::int32_t(x)); break; }
+                case 384 + 4: r = double(std::int32_t(source(src[0], lane, i))); break;
+                case 384 + 15: {
+                    float x = float(d(0));
+                    if (omod == 1) x *= 2; else if (omod == 2) x *= 4; else if (omod == 3) x *= 0.5f;
+                    if (clamp) x = std::fmin(std::fmax(x, 0.0f), 1.0f);
+                    word = u32(x); break; }
+                case 384 + 16: r = double(f32(fsrc())); break;
+                case 384 + 21: { const double x = d(0); word = std::isnan(x) || x <= 0 ? 0 : x >= 4294967295.0 ? 0xffffffffu : std::uint32_t(x); break; }
+                case 384 + 22: r = double(source(src[0], lane, i)); break;
+                case 384 + 23: r = std::trunc(d(0)); break;
+                case 384 + 24: r = std::ceil(d(0)); break;
+                case 384 + 25: r = std::nearbyint(d(0)); break;
+                case 384 + 26: r = std::floor(d(0)); break;
+                case 384 + 47: case 384 + 48: r = 1.0 / d(0); break;
+                case 384 + 49: case 384 + 50: r = 1.0 / std::sqrt(d(0)); break;
+                case 384 + 52: r = std::sqrt(d(0)); break;
+                case 384 + 60: { int e = 0; const double x = d(0); std::frexp(x, &e); word = x == 0 || !std::isfinite(x) ? 0 : std::uint32_t(e); break; }
+                case 384 + 61: { int e = 0; const double x = d(0); r = std::isfinite(x) ? std::frexp(x, &e) : x; break; }
+                case 384 + 62: { const double x = d(0); r = std::isinf(x) ? std::nan("") : std::fmin(x - std::floor(x), 0x1.fffffffffffffp-1); break; }
+                case 332: case 368: r = std::fma(d(0), d(1), d(2)); break;
+                case 352: r = d(2) / d(1); break; // div_fixup: numerator / denominator, as the translator
+                case 356: r = d(0) + d(1); break;
+                case 357: r = d(0) * d(1); break;
+                case 358: r = std::fmin(d(0), d(1)); break;
+                case 359: r = std::fmax(d(0), d(1)); break;
+                case 360: r = std::ldexp(d(0), std::int32_t(source(src[1], lane, i))); break;
+                case 366: r = d(0); break; // div_scale: no scaling, VCC 0
+                default: return false;
+                }
+                if (kind == 2) { v(dst, lane) = word; continue; }
+                if (op != 366 && op != 384 + 16 && op != 384 + 4 && op != 384 + 22) {
+                    if (omod == 1) r *= 2; else if (omod == 2) r *= 4; else if (omod == 3) r *= 0.5;
+                    if (clamp) r = std::fmin(std::fmax(r, 0.0), 1.0);
+                }
+                const std::uint64_t bits = u64(r);
+                v(dst, lane) = std::uint32_t(bits); v(dst + 1, lane) = std::uint32_t(bits >> 32);
+            }
+            if (op == 366) setScalar64(sdst, 0);
             return true;
         }
         if (op == 384 + 2) { // v_readfirstlane_b32
@@ -787,6 +858,31 @@ private:
         if ((op >= 293 && op <= 298)) setScalar64(sdst, carry);
         if (op == 365 || op == 374 || op == 375) setScalar64(sdst, 0);
         return true;
+    }
+    // 1: a 64-bit float instruction with a pair result, 2: one with a dword
+    // result (conversions to 32 bits, frexp's exponent), 0: neither.
+    static int f64Kind(unsigned op) {
+        switch (op) {
+        case 384 + 3: case 384 + 15: case 384 + 21: case 384 + 60: return 2;
+        case 384 + 4: case 384 + 16: case 384 + 22: case 384 + 23: case 384 + 24: case 384 + 25: case 384 + 26:
+        case 384 + 47: case 384 + 48: case 384 + 49: case 384 + 50: case 384 + 52: case 384 + 61: case 384 + 62:
+        case 332: case 352: case 356: case 357: case 358: case 359: case 360: case 366: case 368: return 1;
+        default: return 0;
+        }
+    }
+    // A 64-bit float source: a VGPR or SGPR pair, or a constant (the float
+    // constants as doubles, a literal as the high word), with abs and neg.
+    std::uint64_t f64Source(unsigned code, unsigned lane, const GCNInstruction& i, unsigned n, unsigned abs, unsigned neg) {
+        static const std::uint64_t doubles[8] = {0x3fe0000000000000ull, 0xbfe0000000000000ull, 0x3ff0000000000000ull, 0xbff0000000000000ull,
+                                                 0x4000000000000000ull, 0xc000000000000000ull, 0x4010000000000000ull, 0xc010000000000000ull};
+        std::uint64_t x;
+        if (code >= 256) x = std::uint64_t(v(code - 256, lane)) | std::uint64_t(v(code - 255, lane)) << 32;
+        else if (code >= 240 && code <= 247) x = doubles[code - 240];
+        else if (code == 255) x = std::uint64_t(i.literal) << 32;
+        else x = scalar64(code, i);
+        if ((abs >> n) & 1) x &= 0x7fffffffffffffffull;
+        if ((neg >> n) & 1) x ^= 0x8000000000000000ull;
+        return x;
     }
     std::uint64_t scalarOr64(unsigned code, unsigned lane, const GCNInstruction& i) {
         if (code >= 256) return std::uint64_t(v(code - 256, lane)) | std::uint64_t(v(code - 255, lane)) << 32;

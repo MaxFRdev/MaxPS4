@@ -538,18 +538,18 @@ private:
             const bool pair = i.opcode & 1, reads = i.opcode <= 47;
             const unsigned base = reads ? a : d, width = pair ? 2 : 1;
             if (base > 103) return false;
-            const std::string value = reads ? std::string() : pair ? scalar64(a, i) : scalar(a, i);
-            body_ += "{ ";
-            if (!reads) body_ += pair ? "ulong r = " + value + "; " : "uint r = " + value + "; ";
-            else if (pair) setScalar64(d, "0ul"); else setScalar(d, "0u");
-            body_ += "switch (" + s(124) + ") { ";
+            // A read goes through r (the source may be the destination itself).
+            const std::string value = reads ? (pair ? "0ul" : "0u") : pair ? scalar64(a, i) : scalar(a, i);
+            body_ += std::string("{ ") + (pair ? "ulong r = " : "uint r = ") + value + "; switch (" + s(124) + ") { ";
             for (unsigned k = 0; k < 32 && base + k + width - 1 <= 103; ++k) {
                 body_ += "case " + std::to_string(k) + "u: ";
-                if (reads) { if (pair) setScalar64(d, scalar64(a + k, i)); else setScalar(d, s(a + k)); }
+                if (reads) body_ += "r = " + (pair ? scalar64(a + k, i) : s(a + k)) + "; ";
                 else if (pair) setScalar64(d + k, "r"); else setScalar(d + k, "r");
                 body_ += "break; ";
             }
-            body_ += "default: break; } }";
+            body_ += "default: break; } ";
+            if (reads) { if (pair) setScalar64(d, "r"); else setScalar(d, "r"); }
+            body_ += "}";
             break;
         }
         case 41: saveexec("~(X & E)"); break;
@@ -750,6 +750,23 @@ private:
         } compact{body_, body_.size(), load, {operand(0), sources >= 2 ? operand(1) : std::string("0u"), sources >= 3 ? operand(2) : std::string("0u")}};
         const std::string E = ex();
         sregs_.insert(126);
+        // A 64-bit float source (gcn_d_make): a VGPR pair, an SGPR pair or a
+        // constant (the float constants as doubles, a literal as the high word),
+        // with VOP3's abs and neg on the sign bit.
+        auto f64 = [&](unsigned n) {
+            const unsigned code = src[n];
+            std::string x;
+            if (code >= 256) x = "gcn_u64(" + v(code - 256) + ", " + v(code - 255) + ")";
+            else if (code >= 240 && code <= 247) {
+                static const char* const doubles[8] = {"0x3fe0000000000000ul", "0xbfe0000000000000ul", "0x3ff0000000000000ul", "0xbff0000000000000ul",
+                                                       "0x4000000000000000ul", "0xc000000000000000ul", "0x4010000000000000ul", "0xc010000000000000ul"};
+                x = doubles[code - 240];
+            } else if (code == 255) x = "(ulong(" + scalar(code, i) + ") << 32)";
+            else x = scalar64(code, i);
+            if ((abs >> n) & 1) x = "(" + x + " & 0x7ffffffffffffffful)";
+            if ((neg >> n) & 1) x = "(" + x + " ^ 0x8000000000000000ul)";
+            return x;
+        };
         if (op < 256) { // compares
             const unsigned family = op >> 4, cond = op & 15;
             static const char* const iops[] = {"false", "<", "==", "<=", ">", "!=", ">=", "true"};
@@ -768,12 +785,67 @@ private:
                 if (cond == 0) r = "false"; else if (cond == 7) r = "true";
                 else if (family < 14) r = "long(" + wide(0) + ") " + iops[cond] + " long(" + wide(1) + ")";
                 else r = "(" + wide(0) + ") " + iops[cond] + " (" + wide(1) + ")";
+            } else if (family == 2 || family == 3 || family == 6 || family == 7) {
+                r = "gcn_cmpd(" + std::to_string(cond) + "u, " + f64(0) + ", " + f64(1) + ")";
+            } else if ((family == 10 || family == 11) && cond == 8) {
+                r = "gcn_classd(" + f64(0) + ", " + source(src[1], i) + ")";
             } else return false;
             body_ += "{ bool cr = false; if (" + E + ") { " + load + "cr = " + r + "; } ";
             setScalar64(sdst, "cr ? 1ul : 0ul");
             if (family & 1) { execMayKill_=true; body_ += "s126 = cr ? 1u : 0u; " + s(127) + " = 0u; "; }
             body_ += "}";
             return out_.error.empty();
+        }
+        // 64-bit floats: a pair result (d64) or a dword (d32).
+        {
+            std::string d64, d32;
+            auto f = [&](unsigned n) { return "gcn_d2f(" + f64(n) + ")"; };
+            switch (op) {
+            case 384 + 3: d32 = "gcn_d2i(" + f64(0) + ")"; break;
+            case 384 + 4: d64 = "gcn_i2d(int(" + source(src[0], i) + "))"; break;
+            case 384 + 15: {
+                std::string x = f(0);
+                if (omod) x = "(" + x + (omod == 1 ? " * 2.0f)" : omod == 2 ? " * 4.0f)" : " * 0.5f)");
+                if (clamp) x = "gcn_fmin(gcn_fmax(" + x + ", 0.0f), 1.0f)";
+                d32 = "gu(" + x + ")";
+                break;
+            }
+            case 384 + 16: d64 = "gcn_f2d(gf(" + operand(0) + "))"; break;
+            case 384 + 21: d32 = "gcn_d2u(" + f64(0) + ")"; break;
+            case 384 + 22: d64 = "gcn_u2d(" + source(src[0], i) + ")"; break;
+            case 384 + 23: d64 = "gcn_d_round(" + f64(0) + ", 0u)"; break;
+            case 384 + 24: d64 = "gcn_d_round(" + f64(0) + ", 2u)"; break;
+            case 384 + 25: d64 = "gcn_d_round(" + f64(0) + ", 3u)"; break;
+            case 384 + 26: d64 = "gcn_d_round(" + f64(0) + ", 1u)"; break;
+            case 384 + 47: case 384 + 48: d64 = "gcn_f2d(1.0f / " + f(0) + ")"; break;
+            case 384 + 49: case 384 + 50: d64 = "gcn_f2d(1.0f / gcn_sqrt(" + f(0) + "))"; break;
+            case 384 + 52: d64 = "gcn_f2d(gcn_sqrt(" + f(0) + "))"; break;
+            case 384 + 60: d32 = "gcn_d_frexp_exp(" + f64(0) + ")"; break;
+            case 384 + 61: d64 = "gcn_d_frexp_mant(" + f64(0) + ")"; break;
+            case 384 + 62: d64 = "gcn_d_fract(" + f64(0) + ")"; break;
+            case 332: case 368: d64 = "gcn_f2d(gcn_fma(" + f(0) + ", " + f(1) + ", " + f(2) + "))"; break; // fma, div_fmas
+            case 352: d64 = "gcn_f2d(" + f(2) + " / " + f(1) + ")"; break; // div_fixup: numerator / denominator
+            case 356: d64 = "gcn_f2d(" + f(0) + " + " + f(1) + ")"; break;
+            case 357: d64 = "gcn_f2d(" + f(0) + " * " + f(1) + ")"; break;
+            case 358: d64 = "gcn_d_min(" + f64(0) + ", " + f64(1) + ")"; break;
+            case 359: d64 = "gcn_d_max(" + f64(0) + ", " + f64(1) + ")"; break;
+            case 360: d64 = "gcn_d_ldexp(" + f64(0) + ", int(" + source(src[1], i) + "))"; break;
+            case 366: d64 = f64(0); break; // div_scale: no scaling, VCC 0
+            default: break;
+            }
+            if (!d64.empty()) {
+                if (op != 366 && op != 384 + 16 && op != 384 + 4 && op != 384 + 22) {
+                    if (omod) d64 = "gcn_d_ldexp(" + d64 + ", " + (omod == 1 ? "1" : omod == 2 ? "2" : "-1") + ")";
+                    if (clamp) d64 = "gcn_d_max(gcn_d_min(" + d64 + ", 0x3ff0000000000000ul), 0ul)";
+                }
+                body_ += "if (" + E + ") { ulong r = " + d64 + "; " + v(dst) + " = uint(r); " + v(dst + 1) + " = uint(r >> 32); }";
+                if (op == 366) setScalar64(sdst, "0ul");
+                return out_.error.empty();
+            }
+            if (!d32.empty()) {
+                body_ += "if (" + E + ") { " + v(dst) + " = " + d32 + "; }";
+                return out_.error.empty();
+            }
         }
         if (op == 384 + 2) { setScalar(dst, source(src[0], i)); return out_.error.empty(); } // per-lane approximation
         // v_readlane_b32 (an SGPR from one lane's VGPR): this lane's, like
