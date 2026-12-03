@@ -848,8 +848,17 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     if (guest_) return fail("compute with a guest memory window");
     // A fill writes guest memory at once: stores still pending go back first.
     if (!pendingGuestWrites_.empty() && fillProgram(c.program)) { flushWanted_ = true; ++flushesWanted; return false; }
-    if (fillDispatch(c, commands)) return true;
+    struct Timed {
+        double& ms; std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
+        ~Timed() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(); }
+    };
+    {
+        Timed timed{dispatchFillMs};
+        if (fillDispatch(c, commands)) return true;
+    }
+    const auto scanStarted = std::chrono::steady_clock::now();
     const auto& scanned = scanner_.scan(c);
+    dispatchScanMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - scanStarted).count();
     if (!scanner_.dispatchError().empty())
         return fail("compute resource scan stopped: " + scanner_.dispatchError());
     // A kernel that addresses no memory (LDS only, or registers alone) has
@@ -936,7 +945,11 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         return true;
     }
     lastDispatchNote_ = "écriture vers une image visible détectée";
-    id<MTLComputePipelineState> state = kernel(c);
+    id<MTLComputePipelineState> state = nil;
+    {
+        Timed timed{dispatchKernelMs};
+        state = kernel(c);
+    }
     if (!state) return false;
     if (tx * ty * tz > state.maxTotalThreadsPerThreadgroup) return fail("threads per group");
     // Large ranges in place (hostRanges_), unless a colour target or an image
@@ -953,9 +966,12 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     Shared placed[16] = {};
     id<MTLBuffer> slotBuffers[slotCount] = {};
     unsigned slotsUsed = 0;
-    for (std::size_t k = 0; k < ranges.size() && k < 16 && hostView; ++k)
-        if (ranges[k].size >= sharedRangeBytes && slotsUsed < slotCount && !holdsImage(ranges[k]))
-            if ((placed[k] = hostRange(ranges[k].base, ranges[k].size, commands)).buffer) slotBuffers[slotsUsed++] = placed[k].buffer;
+    {
+        Timed timed{dispatchPlaceMs};
+        for (std::size_t k = 0; k < ranges.size() && k < 16 && hostView; ++k)
+            if (ranges[k].size >= sharedRangeBytes && slotsUsed < slotCount && !holdsImage(ranges[k]))
+                if ((placed[k] = hostRange(ranges[k].base, ranges[k].size, commands)).buffer) slotBuffers[slotsUsed++] = placed[k].buffer;
+    }
     // Memory an earlier kernel stored, its results not back yet (takeFlushWanted),
     // unless it was stored in place and this kernel binds it in place too, after it.
     for (std::size_t k = 0; k < ranges.size(); ++k) {

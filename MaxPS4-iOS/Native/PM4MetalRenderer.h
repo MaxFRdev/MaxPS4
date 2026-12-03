@@ -75,6 +75,10 @@ public:
     // Compute traffic with guest memory, cumulated: copied in while encoding,
     // written back after the GPU.
     double dispatchCopyMs = 0, writebackMs = 0;
+    // Where dispatch() spends the rest: the resource scan, fills done without
+    // their kernel, the kernel's lookup or compile, and the large ranges
+    // placed in shared buffers.
+    double dispatchScanMs = 0, dispatchFillMs = 0, dispatchKernelMs = 0, dispatchPlaceMs = 0;
     std::uint64_t dispatchCopyBytes = 0, writebackBytes = 0;
     unsigned fillsDone = 0; // Fill dispatches done without their kernel.
     unsigned fillsRefused = 0; // Recognised fills sent to their kernel, the last with its reason.
