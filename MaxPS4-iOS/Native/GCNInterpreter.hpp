@@ -65,9 +65,10 @@ public:
         recent = {pc, &found->second};
         return recent.instruction;
     }
-    void insert(std::uint64_t pc, const GCNInstruction& instruction) {
+    const GCNInstruction* insert(std::uint64_t pc, const GCNInstruction& instruction) {
         const auto found = instructions_.emplace(pc, instruction).first;
         recent_[slot(pc)] = {pc, &found->second};
+        return &found->second;
     }
     void clear() {
         recent_.fill({});
@@ -238,8 +239,10 @@ public:
             return true;
         };
         for (std::size_t steps = 0; steps < maxInstructions; ++steps) {
-            GCNInstruction i;
-            if (!fetch(pc, i)) return false;
+            GCNInstruction decoded;
+            const GCNInstruction* fetched = fetch(pc, decoded);
+            if (!fetched) return false;
+            const GCNInstruction& i = *fetched;
             std::uint64_t next = pc + 4ull * i.size;
             bool ended = false;
             if (!execute(i, pc, next, ended)) {
@@ -283,19 +286,22 @@ private:
 
     bool fail(const std::string& message) { error = message; return false; }
     bool active(unsigned lane) const { return lane < lanes_ && ((exec() >> lane) & 1); }
-    bool fetch(std::uint64_t pc, GCNInstruction& i) {
+    // The instruction at pc: the cache's own copy (stable until it is cleared,
+    // never during a run), or `i` decoded here. Null on failure.
+    const GCNInstruction* fetch(std::uint64_t pc, GCNInstruction& i) {
         if (cache_) {
-            if (const auto* found = cache_->find(pc)) { i = *found; return true; }
+            if (const auto* found = cache_->find(pc)) return found;
         }
         std::uint32_t words[3] = {};
         const auto available = readGCNWords(memory_, pc, words);
-        if (!available) return fail("unreadable code");
+        if (!available) { fail("unreadable code"); return nullptr; }
         if (decodeGCNInstruction(words, available, std::size_t(pc / 4), i) != GCNError::none) {
             char text[48]; std::snprintf(text, sizeof text, "undecodable 0x%08x at 0x%llx", words[0], (unsigned long long)pc);
-            return fail(text);
+            fail(text);
+            return nullptr;
         }
-        if (cache_) cache_->insert(pc, i);
-        return true;
+        if (cache_) return cache_->insert(pc, i);
+        return &i;
     }
 
     // ---- operands ----
