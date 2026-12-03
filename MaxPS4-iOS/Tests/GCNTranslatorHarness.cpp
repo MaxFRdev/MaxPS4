@@ -15,6 +15,8 @@ namespace maxps4::gpu::gcnrt {
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #pragma GCC diagnostic ignored "-Wunused-but-set-variable"
 #pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wtautological-compare" // random programs compare a register with itself
+#pragma GCC diagnostic ignored "-Wtype-limits"          // or an unsigned one with 0
 #endif
 #include GCN_GENERATED
 #if defined(__GNUC__)
@@ -339,6 +341,34 @@ int main() {
             if (by != f64Expected[n]) { std::printf("FAIL cs_f64 interpreted result %u: 0x%x, not 0x%x\n", n, by, f64Expected[n]); return 1; }
         }
     }
+    // Random ALU programs: 64 lanes, translated and interpreted, every result
+    // word equal (two NaNs count as equal).
+    for (unsigned n = 0; n < randomPrograms; ++n) {
+        Arena memory, interpreted;
+        loadRandomCS(interpreted, n);
+        GCNWave wave(interpreted.memory, 64);
+        for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
+        for (unsigned lane = 0; lane < 64; ++lane) wave.v(0, lane) = lane;
+        if (!wave.run(randomCS)) { std::printf("FAIL random program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
+        const rt::GCNMemory T = window(memory);
+        for (unsigned lane = 0; lane < 64; ++lane) {
+            rt::GCNLane L;
+            for (unsigned k = 0; k < 16; ++k) L.user[k] = randomSgprs[k];
+            L.vinit[0] = lane;
+            GCN_RANDOM_CALL(n, L, T, unusedQuad);
+        }
+        for (unsigned lane = 0; lane < 64; ++lane)
+            for (unsigned k = 0; k < randomWords; ++k) {
+                const std::uint64_t at = randomResults + randomRecord * lane + 4 * k - Arena::start;
+                std::uint32_t got, by; std::memcpy(&got, memory.bytes.data() + at, 4); std::memcpy(&by, interpreted.bytes.data() + at, 4);
+                float fg, fb; std::memcpy(&fg, &got, 4); std::memcpy(&fb, &by, 4);
+                if (got != by && !(std::isnan(fg) && std::isnan(fb))) {
+                    std::printf("FAIL random program %u (%s), lane %u, word %u: translated 0x%08x, interpreted 0x%08x\n",
+                                n, randomFloats(n) ? "floats" : "integers", lane, k, got, by);
+                    return 1;
+                }
+            }
+    }
     // The f64 bit helpers against host doubles on random bits and edge values
     // (denormal doubles read as zero: those are left out where it matters).
     {
@@ -409,5 +439,5 @@ int main() {
         const rt::float4 flat = rt::gcn_sample(T, t, s, false, 0.5f, 0.5f, 0.75f);
         assert(flat[0] == 1.0f && flat[2] == 0.0f);
     }
-    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions, 64-bit floats, 3D images)");
+    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions, 64-bit floats, 3D images, random ALU programs)");
 }

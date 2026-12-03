@@ -330,6 +330,68 @@ int main() {
             }
         }
         std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division, byte VALU and loads, 64-bit compares, s_movrels/d, 64-bit floats");
+        // Random ALU programs (GCNTestPrograms.h), compiled as the app compiles
+        // (safe math), 32 threads against an interpreter wave. Integer results
+        // are exact; float ones also equal when both are NaN, or both zero or
+        // denormal (the GPU may flush denormals; the zero sign of an equal
+        // min/max is the GPU's own). Every program runs; failures are listed.
+        MTLCompileOptions* safe = [MTLCompileOptions new];
+        if (@available(macOS 15.0, iOS 18.0, *)) safe.mathMode = MTLMathModeSafe;
+        else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            safe.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+        }
+        unsigned failed = 0;
+        for (unsigned n = 0; n < randomPrograms; ++n) {
+            Arena expected, actual;
+            loadRandomCS(expected, n); loadRandomCS(actual, n);
+            GCNWave wave(expected.memory, 32);
+            for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
+            for (unsigned lane = 0; lane < 32; ++lane) wave.v(0, lane) = lane;
+            if (!wave.run(randomCS)) { std::printf("FAIL random program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
+            GCNTranslateOptions options;
+            options.stage = GCNStage::compute; options.name = "cs_random"; options.userCount = 16;
+            const auto cs = translateGCN(actual.memory, randomCS, options);
+            if (!cs) { std::printf("FAIL random program %u translation: %s\n", n, cs.error.c_str()); return 1; }
+            const std::string text = gcnPruneMetal(gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_random"));
+            id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:safe error:&error];
+            if (!kernels) { std::printf("FAIL random program %u MSL: %s\n", n, error.localizedDescription.UTF8String); return 1; }
+            id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
+            if (!pipeline) { std::printf("FAIL random program %u pipeline: %s\n", n, error.localizedDescription.UTF8String); return 1; }
+            id<MTLBuffer> output = [device newBufferWithBytes:actual.bytes.data() length:actual.bytes.size() options:MTLResourceStorageModeShared];
+            DispatchState state{};
+            state.base = Arena::start; state.size = actual.bytes.size();
+            for (unsigned k = 0; k < 16; ++k) state.user[k] = randomSgprs[k];
+            state.userCount = 16;
+            id<MTLCommandBuffer> run = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+            [stage setComputePipelineState:pipeline];
+            [stage setBuffer:output offset:0 atIndex:0];
+            [stage setBytes:&state length:sizeof state atIndex:1];
+            [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            [stage endEncoding];
+            [run commit];
+            [run waitUntilCompleted];
+            if (run.error) { std::printf("FAIL random program %u GPU: %s\n", n, run.error.localizedDescription.UTF8String); return 1; }
+            auto isTiny = [](std::uint32_t x) { return (x & 0x7f800000u) == 0; }; // zero or denormal
+            auto isNan = [](std::uint32_t x) { return (x & 0x7f800000u) == 0x7f800000u && (x & 0x7fffffu); };
+            unsigned different = 0;
+            for (unsigned lane = 0; lane < 32; ++lane)
+                for (unsigned k = 0; k < randomWords; ++k) {
+                    const std::uint64_t at = randomResults + randomRecord * lane + 4 * k - Arena::start;
+                    std::uint32_t got, want;
+                    std::memcpy(&got, static_cast<const std::uint8_t*>(output.contents) + at, 4);
+                    std::memcpy(&want, expected.bytes.data() + at, 4);
+                    if (got == want || (randomFloats(n) && ((isNan(got) && isNan(want)) || (isTiny(got) && isTiny(want))))) continue;
+                    if (!different++) std::printf("FAIL random program %u (%s), lane %u, word %u: GPU 0x%08x, interpreter 0x%08x\n",
+                                                  n, randomFloats(n) ? "floats" : "integers", lane, k, got, want);
+                }
+            if (different) { std::printf("     %u words differ in program %u\n", different, n); ++failed; }
+        }
+        if (failed) { std::printf("FAIL GCN random ALU programs on Metal: %u of %u differ\n", failed, randomPrograms); return 1; }
+        std::printf("PASS GCN compute on Metal: %u random ALU programs match the interpreter\n", randomPrograms);
     }
     return 0;
 }

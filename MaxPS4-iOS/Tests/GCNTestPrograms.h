@@ -344,4 +344,184 @@ inline std::array<std::uint32_t, 8> loadIntegerImageCS(Arena& arena, IntegerImag
     return expected;
 }
 
+// Random ALU programs, the same for every stage of the test and every
+// compiler (a fixed seed per program, one draw per statement): each lane hashes its id (v0) into v1..v12 and s16..s23 get
+// fixed values, then randomCount instructions drawn from the integer (even
+// programs) or the float set (odd ones, with integer conversions and
+// compares) run over them, in VOP2/VOP1/VOPC and VOP3 forms (modifiers,
+// constants, literals, VCC as carry and select), scalar ones in between.
+// Float programs keep floats in v1..v8 and integers in v9..v12, so that no
+// integer is read as a (denormal) float: GPUs may flush those. v13..v15
+// keep per-lane values to read (integer programs: two hashes and the lane
+// id; float ones: a hash, then two floats), so that the lanes stay apart.
+// Each lane stores v1..v12, s16..s24 and its VCC bit to its record.
+constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000;
+#ifndef GCN_RANDOM_PROGRAMS
+#define GCN_RANDOM_PROGRAMS 16 // more for a longer search: -DGCN_RANDOM_PROGRAMS=1000 on both stages
+#endif
+constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 22;
+inline bool randomFloats(unsigned program) { return program & 1; }
+inline const std::uint32_t randomSgprs[16] = {
+    0, 0, 0, 0, std::uint32_t(randomResults), randomRecord << 16, 64, 0x50fac, // V#: one record per lane
+    0x9e3779b1, 0x85ebca6b, 0xc2b2ae35, 0x27d4eb2f, 0x165667b1, 0xd3a2646c, 0xfd7046c5, 0xb55a4f09};
+struct RandomBits {
+    std::uint64_t state;
+    std::uint32_t next() {
+        std::uint64_t z = (state += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull; z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        return std::uint32_t((z ^ (z >> 31)) >> 16);
+    }
+    unsigned below(unsigned n) { return next() % n; }
+    bool chance(unsigned percent) { return below(100) < percent; }
+    // A float in [-32, 32) in steps of 1/64: exact sums and products for a while.
+    std::uint32_t smallFloat() { return bits(float(std::int32_t(next()) >> 20) / 64.0f); }
+};
+// limit: the first instructions only (to find the one a mismatch starts at).
+inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount) {
+    const bool floats = randomFloats(program);
+    RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull};
+    std::vector<std::uint32_t> code;
+    constexpr unsigned vcc = 106, lit = 255;
+    auto vop2 = [&](unsigned op, unsigned dst, unsigned src0, unsigned vsrc1) { code.push_back(op << 25 | dst << 17 | (vsrc1 - 256) << 9 | src0); };
+    auto vop1 = [&](unsigned op, unsigned dst, unsigned src0) { code.push_back(0x7e000000u | dst << 17 | op << 9 | src0); };
+    auto vopc = [&](unsigned op, unsigned src0, unsigned vsrc1) { code.push_back(0x7c000000u | op << 17 | (vsrc1 - 256) << 9 | src0); };
+    auto vop3 = [&](unsigned op, unsigned dst, unsigned src0, unsigned src1, unsigned src2, unsigned abs = 0, unsigned neg = 0,
+                    unsigned clamp = 0, unsigned omod = 0) {
+        code.push_back(0xd0000000u | op << 17 | clamp << 11 | abs << 8 | dst);
+        code.push_back(src0 | src1 << 9 | src2 << 18 | omod << 27 | neg << 29);
+    };
+    auto sop2 = [&](unsigned op, unsigned dst, unsigned src0, unsigned src1) { code.push_back(0x80000000u | op << 23 | dst << 16 | src1 << 8 | src0); };
+    // Destinations v1..v12; float programs: v1..v8 for floats, v9..v12 for
+    // integers. Sources add v13..v15 (integer programs; float ones: v13 an
+    // integer, v14 and v15 floats).
+    auto vgpr = [&](bool floatValue = true) { return !floats ? 257 + random.below(12) : floatValue ? 257 + random.below(8) : 265 + random.below(4); };
+    auto vread = [&](bool floatValue = true) {
+        if (!floats) return 257 + random.below(15);
+        if (floatValue) { const unsigned k = random.below(10); return k < 8 ? 257 + k : 262 + k; }
+        return 265 + random.below(5);
+    };
+    auto vpair = [&] { return 257 + random.below(11); };      // v[n:n+1], n in 1..11
+    // v1..v8 = (v0 + 1) * s[8..15]; v9..v12 = v[1..4] ^ v[5..8] >> 7.
+    vop2(37, 13, 129, 256);                                    // v_add_i32 v13, vcc, 1, v0
+    for (unsigned k = 1; k <= 8; ++k) vop3(361, k, 269, 7 + k, 0); // v_mul_lo_u32 v[k], v13, s[7+k]
+    for (unsigned k = 9; k <= 12; ++k) { vop2(22, 14, 135, 256 + k - 4); vop2(29, k, 256 + k - 8, 270); } // v_lshrrev_b32 v14, 7, v[k-4]; v_xor_b32
+    vop2(37, 13, 258, 267); vop2(29, 14, 259, 268); vop1(1, 15, 256); // v13 = v2 + v11, v14 = v3 ^ v12, v15 = v0
+    if (floats) {
+        for (unsigned k : {1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 14u}) { // float(int(v[k]) >> 20) / 64
+            vop2(24, k, 148, 256 + k); vop1(5, k, 256 + k); vop2(8, k, lit, 256 + k); code.push_back(bits(1.0f / 64.0f));
+        }
+        vop1(6, 15, 256);                                      // v_cvt_f32_u32 v15, v0
+    }
+    for (unsigned k = 16; k <= 23; ++k) { code.push_back(0xbe800000u | k << 16 | 3u << 8 | lit); code.push_back(floats ? random.smallFloat() : random.next()); }
+    // A source: mostly a VGPR, else one SGPR per instruction (s8..s23, the
+    // float set s16..s23), an inline constant or (when allowed) a literal.
+    struct Source { bool sgpr = false, literal = false; std::uint32_t value = 0; };
+    auto source = [&](Source& state, bool floatIn, bool literalOk) -> unsigned {
+        const unsigned r = random.below(100);
+        if (r < 80) return vread(floatIn);
+        if (r < 88 && !state.sgpr && (floatIn || !floats)) { state.sgpr = true; return floats ? 16 + random.below(8) : 8 + random.below(16); }
+        if (r < 96 || !literalOk || state.literal) {
+            if (floats && floatIn) return 240 + random.below(8);          // 0.5, -0.5, 1, -1, 2, -2, 4, -4
+            return random.chance(80) ? 128 + random.below(65) : 193 + random.below(16); // 0..64, -1..-16
+        }
+        state.literal = true; state.value = floats && floatIn ? random.smallFloat() : random.next();
+        return lit;
+    };
+    struct Op { unsigned op, arity; bool floatIn, floatOut; };
+    static const Op integerOps[] = {
+        {265, 2, 0, 0}, {266, 2, 0, 0}, {267, 2, 0, 0}, {268, 2, 0, 0}, {273, 2, 0, 0}, {274, 2, 0, 0}, {275, 2, 0, 0}, {276, 2, 0, 0},
+        {277, 2, 0, 0}, {278, 2, 0, 0}, {279, 2, 0, 0}, {280, 2, 0, 0}, {281, 2, 0, 0}, {282, 2, 0, 0}, {283, 2, 0, 0}, {284, 2, 0, 0},
+        {285, 2, 0, 0}, {286, 2, 0, 0}, {290, 2, 0, 0}, {293, 2, 0, 0}, {294, 2, 0, 0}, {295, 2, 0, 0}, {296, 2, 0, 0}, {297, 2, 0, 0},
+        {298, 2, 0, 0}, {256, 2, 0, 0}, {322, 3, 0, 0}, {323, 3, 0, 0}, {328, 3, 0, 0}, {329, 3, 0, 0}, {330, 3, 0, 0}, {334, 3, 0, 0},
+        {335, 3, 0, 0}, {338, 3, 0, 0}, {339, 3, 0, 0}, {341, 3, 0, 0}, {342, 3, 0, 0}, {344, 3, 0, 0}, {345, 3, 0, 0}, {346, 3, 0, 0},
+        {347, 3, 0, 0}, {348, 3, 0, 0}, {349, 3, 0, 0}, {361, 2, 0, 0}, {362, 2, 0, 0}, {363, 2, 0, 0}, {364, 2, 0, 0}, {374, 3, 0, 0},
+        {375, 3, 0, 0}, {385, 1, 0, 0}, {439, 1, 0, 0}, {440, 1, 0, 0}, {441, 1, 0, 0}, {442, 1, 0, 0},
+        {128, 2, 0, 0}, {129, 2, 0, 0}, {130, 2, 0, 0}, {131, 2, 0, 0}, {132, 2, 0, 0}, {133, 2, 0, 0}, {134, 2, 0, 0}, {135, 2, 0, 0},
+        {192, 2, 0, 0}, {193, 2, 0, 0}, {194, 2, 0, 0}, {195, 2, 0, 0}, {196, 2, 0, 0}, {197, 2, 0, 0}, {198, 2, 0, 0}, {199, 2, 0, 0},
+        {161, 2, 0, 0}, {164, 2, 0, 0}, {225, 2, 0, 0}, {226, 2, 0, 0}, {230, 2, 0, 0}};
+    static const Op floatOps[] = {
+        {259, 2, 1, 1}, {260, 2, 1, 1}, {261, 2, 1, 1}, {263, 2, 1, 1}, {264, 2, 1, 1}, {271, 2, 1, 1}, {272, 2, 1, 1}, {299, 2, 1, 1},
+        {287, 2, 1, 1}, {288, 2, 1, 1}, {289, 2, 1, 1}, {303, 2, 1, 0}, {256, 2, 0, 0}, {320, 3, 1, 1}, {321, 3, 1, 1}, {331, 3, 1, 1},
+        {337, 3, 1, 1}, {340, 3, 1, 1}, {343, 3, 1, 1}, {385, 1, 0, 0}, {389, 1, 0, 1}, {390, 1, 0, 1}, {391, 1, 1, 0}, {392, 1, 1, 0},
+        {394, 1, 1, 0}, {395, 1, 0, 1}, {396, 1, 1, 0}, {397, 1, 1, 0}, {401, 1, 0, 1}, {402, 1, 0, 1}, {403, 1, 0, 1}, {404, 1, 0, 1},
+        {416, 1, 1, 1}, {417, 1, 1, 1}, {418, 1, 1, 1}, {419, 1, 1, 1}, {420, 1, 1, 1}, {447, 1, 1, 0}, {448, 1, 1, 1},
+        {0, 2, 1, 0}, {1, 2, 1, 0}, {2, 2, 1, 0}, {3, 2, 1, 0}, {4, 2, 1, 0}, {5, 2, 1, 0}, {6, 2, 1, 0}, {7, 2, 1, 0},
+        {8, 2, 1, 0}, {9, 2, 1, 0}, {10, 2, 1, 0}, {11, 2, 1, 0}, {12, 2, 1, 0}, {13, 2, 1, 0}, {14, 2, 1, 0}, {15, 2, 1, 0}, {136, 2, 1, 0}};
+    static const unsigned scalarOps[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 39, 40};
+    for (unsigned n = 0; n < limit; ++n) {
+        if (!floats && random.chance(12)) { // a scalar instruction on s16..s23, or a compare setting SCC
+            auto ssrc = [&](bool& literal, std::uint32_t& value) -> unsigned {
+                const unsigned r = random.below(100);
+                if (r < 75) return 8 + random.below(16);
+                if (r < 95 || literal) return 128 + random.below(81);
+                literal = true; value = random.next(); return lit;
+            };
+            bool literal = false; std::uint32_t value = 0;
+            const unsigned a = ssrc(literal, value), b = ssrc(literal, value);
+            if (random.chance(25)) code.push_back(0xbf000000u | random.below(12) << 16 | b << 8 | a); // s_cmp_*_i32/u32
+            else { // one draw per statement: the order of a call's arguments is the compiler's
+                const unsigned op = scalarOps[random.below(sizeof scalarOps / sizeof scalarOps[0])];
+                sop2(op, 16 + random.below(8), a, b);
+            }
+            if (literal) code.push_back(value);
+            continue;
+        }
+        const Op& o = floats ? floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]
+                             : integerOps[random.below(sizeof integerOps / sizeof integerOps[0])];
+        const bool compare = o.op < 256, wide = o.op == 374 || o.op == 375, pairs = compare && o.op >= 160;
+        const bool carryIn = o.op >= 296 && o.op <= 298, carry = o.op >= 293 && o.op <= 298, select = o.op == 256;
+        const bool floatValues = o.floatOut || (o.floatIn && o.op < 256) || o.op == 256 || o.op == 385; // select and move: floats
+        const unsigned dst = wide ? vpair() - 256 : vgpr(!floats || floatValues) - 256;
+        // Literal forms: v_madmk_f32 (dst = s0 * K + v1), v_madak_f32 (dst = s0 * v1 + K).
+        if (o.op == 288 || o.op == 289) {
+            Source state;
+            const unsigned src0 = source(state, true, false);
+            vop2(o.op - 256, dst, src0, vread(true));
+            code.push_back(random.smallFloat());
+            continue;
+        }
+        // v_mac_f32 has no VOP3 form here: dst += s0 * v1.
+        const bool shortForm = o.op == 287 || (!wide && !pairs && o.op != 299 && o.op != 136 && (o.op < 320 || o.op >= 384) && random.chance(40));
+        Source state;
+        if (shortForm) {
+            if (carryIn || select) state.sgpr = true; // VCC is read
+            const bool in = o.floatIn || o.op == 256 || o.op == 385;
+            const unsigned src0 = pairs ? vpair() : source(state, in, true);
+            if (o.op >= 384) vop1(o.op - 384, dst, src0);
+            else if (compare) vopc(o.op, src0, vread(in));
+            else vop2(o.op - 256, dst, src0, vread(in));
+            if (state.literal) code.push_back(state.value);
+            continue;
+        }
+        if (carryIn || select) state.sgpr = true;
+        unsigned src[3] = {0, 0, 0};
+        for (unsigned k = 0; k < o.arity; ++k) {
+            if (pairs || (wide && k == 2)) {
+                const unsigned r = random.below(10);
+                src[k] = r < 8 || state.sgpr ? vpair() : (state.sgpr = true, 16 + 2 * random.below(4));
+            } else if (o.op == 299 && k == 1) src[k] = random.chance(50) ? 129 + random.below(8) : 193 + random.below(8);
+            else if (o.op == 136 && k == 1) { src[k] = state.sgpr ? vread(false) : 16 + random.below(8); state.sgpr = true; }
+            else src[k] = source(state, o.floatIn || o.op == 256 || o.op == 385, false);
+        }
+        if (carryIn || select) src[2] = vcc;
+        unsigned abs = 0, neg = 0, clamp = 0, omod = 0;
+        if (o.floatIn && random.chance(30)) { abs = random.below(8) & ((1u << o.arity) - 1); neg = random.below(8) & ((1u << o.arity) - 1); }
+        if (o.floatOut && random.chance(15)) clamp = 1;
+        if (o.floatOut && random.chance(15)) omod = 1 + random.below(3);
+        if (compare) vop3(o.op, vcc, src[0], src[1], 0, abs, neg);
+        else if (carry || wide) vop3(o.op, dst | vcc << 8, src[0], src[1], src[2]);
+        else vop3(o.op, dst, src[0], src[1], src[2], abs, neg, clamp, omod);
+    }
+    // Results: v1..v12, s16..s23, s24 = SCC, then this lane's VCC bit.
+    unsigned offset = 0;
+    auto store = [&](unsigned reg) { code.push_back(0xe0702000u | offset); code.push_back(0x80010000u | reg << 8); offset += 4; };
+    for (unsigned k = 1; k <= 12; ++k) store(k);
+    code.push_back(0x85188081u);                               // s_cselect_b32 s24, 1, 0
+    for (unsigned k = 16; k <= 24; ++k) { vop1(1, 13, k); store(13); }
+    vop3(256, 13, 128, 129, vcc); store(13);                   // v_cndmask_b32 v13, 0, 1, vcc
+    code.push_back(0xbf810000);                                // s_endpgm
+    std::uint64_t at = randomCS;
+    for (const auto w : code) { arena.put(at, w); at += 4; }
+}
+
 } // namespace gcn_test

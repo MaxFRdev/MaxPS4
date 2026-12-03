@@ -132,7 +132,12 @@ inline std::int32_t cvtI32(float f) {
     if (f >= 2147483647.0f) return std::numeric_limits<std::int32_t>::max();
     return std::int32_t(f);
 }
-inline float med3(float a, float b, float c) { return std::fmax(std::fmin(a, b), std::fmin(std::fmax(a, b), c)); }
+// v_min/v_max: IEEE minNum/maxNum (a NaN loses), with -0 below +0 as the
+// ISA defines it; std::fmin leaves the sign of two equal zeros open (the
+// same build gave either, depending on the call site's optimization).
+inline float fmin(float a, float b) { return a == b ? f32(u32(a) | u32(b)) : std::fmin(a, b); }
+inline float fmax(float a, float b) { return a == b ? f32(u32(a) & u32(b)) : std::fmax(a, b); }
+inline float med3(float a, float b, float c) { return fmax(fmin(a, b), fmin(fmax(a, b), c)); }
 template <class T> T med3i(T a, T b, T c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); }
 inline unsigned popcount64(std::uint64_t v) { unsigned n = 0; for (; v; v &= v - 1) ++n; return n; }
 template <class F> bool compareF(unsigned cond, F a, F b) {
@@ -631,7 +636,7 @@ private:
             if (!floatOut || (!clamp && !omod)) return x;
             float f = gcn_detail::f32(x);
             if (omod == 1) f *= 2; else if (omod == 2) f *= 4; else if (omod == 3) f *= 0.5f;
-            if (clamp) f = std::fmin(std::fmax(f, 0.0f), 1.0f);
+            if (clamp) f = gcn_detail::fmin(gcn_detail::fmax(f, 0.0f), 1.0f);
             return gcn_detail::u32(f);
         };
         using gcn_detail::f32; using gcn_detail::u32;
@@ -745,8 +750,8 @@ private:
             case 267: r = (a & 0xffffff) * (b & 0xffffff); break;
             case 266: r = std::uint32_t(std::uint64_t(std::int64_t(std::int32_t(a << 8) / 256) * (std::int32_t(b << 8) / 256)) >> 32); break;
             case 268: r = std::uint32_t((std::uint64_t(a & 0xffffff) * (b & 0xffffff)) >> 32); break;
-            case 271: r = u32(std::fmin(fa, fb)); break;
-            case 272: r = u32(std::fmax(fa, fb)); break;
+            case 271: r = u32(gcn_detail::fmin(fa, fb)); break;
+            case 272: r = u32(gcn_detail::fmax(fa, fb)); break;
             case 273: r = std::uint32_t(std::min(std::int32_t(a), std::int32_t(b))); break;
             case 274: r = std::uint32_t(std::max(std::int32_t(a), std::int32_t(b))); break;
             case 275: r = std::min(a, b); break;
@@ -788,10 +793,10 @@ private:
             case 331: r = u32(std::fma(fa, fb, fc)); break;
             case 334: r = std::uint32_t(((std::uint64_t(a) << 32) | b) >> (c & 31)); break;
             case 335: r = std::uint32_t(((std::uint64_t(a) << 32) | b) >> (8 * (c & 3))); break;
-            case 337: r = u32(std::fmin(std::fmin(fa, fb), fc)); break;
+            case 337: r = u32(gcn_detail::fmin(gcn_detail::fmin(fa, fb), fc)); break;
             case 338: r = std::uint32_t(std::min({std::int32_t(a), std::int32_t(b), std::int32_t(c)})); break;
             case 339: r = std::min({a, b, c}); break;
-            case 340: r = u32(std::fmax(std::fmax(fa, fb), fc)); break;
+            case 340: r = u32(gcn_detail::fmax(gcn_detail::fmax(fa, fb), fc)); break;
             case 341: r = std::uint32_t(std::max({std::int32_t(a), std::int32_t(b), std::int32_t(c)})); break;
             case 342: r = std::max({a, b, c}); break;
             case 343: r = u32(gcn_detail::med3(fa, fb, fc)); break;

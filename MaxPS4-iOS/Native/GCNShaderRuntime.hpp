@@ -83,8 +83,10 @@ GCN_FN float gcn_log2(float x) { return std::log2(x); }
 GCN_FN float gcn_sqrt(float x) { return std::sqrt(x); }
 GCN_FN float gcn_sin(float x) { return std::sin(x); }
 GCN_FN float gcn_cos(float x) { return std::cos(x); }
-GCN_FN float gcn_fmin(float a, float b) { return std::fmin(a, b); }
-GCN_FN float gcn_fmax(float a, float b) { return std::fmax(a, b); }
+// -0 below +0, as the ISA and the interpreter (std::fmin leaves the sign of
+// equal zeros open). Metal's fmin is left to the GPU.
+GCN_FN float gcn_fmin(float a, float b) { return a == b ? gf(gu(a) | gu(b)) : std::fmin(a, b); }
+GCN_FN float gcn_fmax(float a, float b) { return a == b ? gf(gu(a) & gu(b)) : std::fmax(a, b); }
 GCN_FN float gcn_fma(float a, float b, float c) { return std::fma(a, b, c); }
 GCN_FN float gcn_ldexp(float a, int e) { return std::ldexp(a, e); }
 GCN_FN bool gcn_isnan(float a) { return std::isnan(a); }

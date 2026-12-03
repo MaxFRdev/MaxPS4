@@ -315,7 +315,21 @@ int main(int argc, char** argv) {
     GCNTranslateOptions loadOptions = cs; loadOptions.name = "cs_image_load"; loadOptions.userCount = 12;
     const auto integerLoad = translateGCN(arena.memory, imageLoadCS, loadOptions);
     assert(integerLoad && integerLoad.stores && integerLoad.source.find("uint4 c = gcn_image_load_words(") != std::string::npos);
+    // Random ALU programs (stage 2 runs each against the interpreter), and
+    // the call of program n by number.
+    std::string randomSource, randomCall = "#define GCN_RANDOM_CALL(n, L, T, Q) switch (n) {";
+    for (unsigned n = 0; n < randomPrograms; ++n) {
+        Arena random;
+        loadRandomCS(random, n);
+        GCNTranslateOptions options = cs; options.name = "cs_random_" + std::to_string(n);
+        const auto program = translateGCN(random.memory, randomCS, options);
+        if (!program) { std::printf("FAIL random program %u: %s\n", n, program.error.c_str()); return 1; }
+        assert(program.stores);
+        randomSource += program.source;
+        randomCall += " case " + std::to_string(n) + ": " + options.name + "(L, T, Q); break;";
+    }
+    randomCall += " default: break; }\n";
     std::ofstream out(argv[1]);
-    out << integerLoad.source << gather.source << bits.source << doubles.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
+    out << randomSource << randomCall << integerLoad.source << gather.source << bits.source << doubles.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");
 }
