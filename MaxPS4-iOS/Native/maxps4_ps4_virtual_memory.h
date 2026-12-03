@@ -3,6 +3,7 @@
 #include "maxps4_guest_elf.h"
 #include "maxps4_ps4_abi.h"
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -89,12 +90,31 @@ private:
         // Host pages at their own address outside the window (a fixed PS4
         // address the host granted): returned to the host when released.
         bool outside = false;
+        // The permissions every page has, or 0xfe when they differ (or some
+        // are unmapped): translate() then keeps the whole region at once.
+        uint8_t uniform = 0xfe;
     };
+    static uint8_t uniform_of(const std::vector<uint8_t>& pages) {
+        if (pages.empty() || pages[0] == 0xff) return 0xfe;
+        for (const uint8_t p : pages) if (p != pages[0]) return 0xfe;
+        return pages[0];
+    }
     const GuestELF& image_;
     // Guest threads read guest memory (HLE services) while another maps it:
     // an insert reallocates regions_, so every public call holds this.
     mutable std::recursive_mutex lock_;
     std::vector<Region> regions_;
+    // Bumped (to a value no instance had before) whenever regions or page
+    // permissions change, under lock_: translate()'s per-thread cache of
+    // page runs is valid while it holds. The GPU thread's resource scans and
+    // copies read guest memory a few dozen times a draw; each translate took
+    // this lock, searched the regions and walked their pages.
+    std::atomic<uint64_t> generation_{next_generation()};
+    static uint64_t next_generation() {
+        static std::atomic<uint64_t> counter{0};
+        return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    void changed() { generation_.store(next_generation(), std::memory_order_release); }
     size_t used_ = 0;
     uint64_t placement_end_ = 0;
     // Read by the session report while the game maps memory.
