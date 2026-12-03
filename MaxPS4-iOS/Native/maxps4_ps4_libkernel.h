@@ -265,6 +265,11 @@ enum class PS4KernelService : uint32_t {
     np_sdk_version, np_clock_usec, np_valid_online_id,
     // sceImeParamInit(SceImeParam*): 96 zero bytes, no user (-1).
     ime_param_init,
+    // Audio3d speaker arrays: memory size, create / delete (a handle), mix
+    // coefficients (equal power on every speaker).
+    audio3d_speaker_size, audio3d_speaker_create, audio3d_speaker_delete, audio3d_speaker_mix,
+    // Retail firmware's answer to a debug-only query: SCE_GNM_ERROR_FAILURE.
+    gnm_debug_failure,
     // pthread_suspend_user_context_np / resume / get_user_context_np: guest
     // thread services (the FEX runtime's GuestControls), like thread_join.
     thread_suspend, thread_resume, thread_get_context,
@@ -445,6 +450,9 @@ private:
     static constexpr size_t cleanup_limit = 256;
     std::mutex cleanups_lock_;
     std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> cleanups_;
+    std::mutex speaker_arrays_lock_;
+    std::map<uint64_t, uint32_t> speaker_arrays_; // handle -> speaker count
+    uint64_t speaker_array_next_ = 0;
     PS4Ajm ajm_;
     PS4Gnm gnm_;
     PS4GnmQueue graphics_;

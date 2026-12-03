@@ -693,10 +693,10 @@ constexpr Binding bindings[] = {
     {"sceAudio3dAudioOutOutputs", "HbxYY27lK6E", PS4KernelService::audio3d_out_outputs, "libSceAudio3d"},
     {"sceAudio3dAudioOutClose", "pZlOm1aF3aA", PS4KernelService::audio3d_out_close, "libSceAudio3d"},
     // Speaker arrays, reports, port state queries and the GPU renderer: nothing to do.
-    {"sceAudio3dCreateSpeakerArray", "lvWMW6vEqFU", PS4KernelService::succeed, "libSceAudio3d"},
-    {"sceAudio3dDeleteSpeakerArray", "8hm6YdoQgwg", PS4KernelService::succeed, "libSceAudio3d"},
-    {"sceAudio3dGetSpeakerArrayMemorySize", "kEqqyDkmgdI", PS4KernelService::succeed, "libSceAudio3d"},
-    {"sceAudio3dGetSpeakerArrayMixCoefficients", "-R1DukFq7Dk", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dCreateSpeakerArray", "lvWMW6vEqFU", PS4KernelService::audio3d_speaker_create, "libSceAudio3d"},
+    {"sceAudio3dDeleteSpeakerArray", "8hm6YdoQgwg", PS4KernelService::audio3d_speaker_delete, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMemorySize", "kEqqyDkmgdI", PS4KernelService::audio3d_speaker_size, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMixCoefficients", "-R1DukFq7Dk", PS4KernelService::audio3d_speaker_mix, "libSceAudio3d"},
     {"sceAudio3dGetSpeakerArrayMixCoefficients2", "-Re+pCWvwjQ", PS4KernelService::succeed, "libSceAudio3d"},
     {"sceAudio3dPortDestroy", "Mw9mRQtWepY", PS4KernelService::succeed, "libSceAudio3d"},
     {"sceAudio3dPortFreeState", "uJ0VhGcxCTQ", PS4KernelService::succeed, "libSceAudio3d"},
@@ -1712,7 +1712,7 @@ constexpr Binding bindings[] = {
     {"sceRazorCaptureImmediate", "u9YKpRRHe-M", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceRazorIsLoaded", "f33OrruQYbM", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmSetResourceRegistrationUserMemory", "q-qhDxP67Hg", PS4KernelService::succeed, "libSceGnmDriver"},
-    {"sceGnmQueryResourceRegistrationUserMemoryRequirements", "6IMbpR7nTzA", PS4KernelService::succeed, "libSceGnmDriver"},
+    {"sceGnmQueryResourceRegistrationUserMemoryRequirements", "6IMbpR7nTzA", PS4KernelService::gnm_debug_failure, "libSceGnmDriver"},
     {"sceGnmSetResourceUserData", "K3BKBBYKUSE", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmGetGpuBlockStatus", "oL4hGI1PMpw", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmGetLastWaitedAddress", "iFirFzgYsvw", PS4KernelService::succeed, "libSceGnmDriver"},
@@ -1863,6 +1863,7 @@ void PS4Libkernel::reset() {
     audio3d_.reset();
     fibers_.reset();
     { std::lock_guard<std::mutex> cleanups(cleanups_lock_); cleanups_.clear(); }
+    { std::lock_guard<std::mutex> speakers(speaker_arrays_lock_); speaker_arrays_.clear(); }
     font_.reset();
     audio_.reset();
     graphics_.reset();
@@ -3645,6 +3646,41 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::font_style_slant: return font_.style_slant(c.rdi, c.xmm[0]);
     case S::font_style_weight: return font_.style_weight(c.rdi, c.xmm[0], c.xmm[1], uint32_t(c.rsi));
     case S::font_style_get_scale_pixel: return font_.style_get_scale(c.rdi, c.rsi, c.rdx);
+    // sceAudio3dGetSpeakerArrayMemorySize(speakers, is 3D): shadPS4's sizes.
+    case S::audio3d_speaker_size: return int64_t(32 + uint64_t(uint32_t(c.rdi)) * ((c.rsi & 0xff) ? 64 : 32));
+    // CreateSpeakerArray(Handle*, {positions*, u32 count (1-16), bool 3D,
+    // buffer*, size}*), DeleteSpeakerArray(handle).
+    case S::audio3d_speaker_create: {
+        uint8_t parameters[32]{};
+        if (!c.rdi || !c.rsi || !memory_.read(c.rsi, parameters, sizeof parameters)) return signed32(0x80EA0004U);
+        const uint32_t speakers = uint32_t(get_le(parameters + 8, 4));
+        if (!get_le(parameters, 8) || !speakers || speakers > 16) return signed32(0x80EA0004U);
+        std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+        const uint64_t handle = 0x5350000000ull + ++speaker_array_next_;
+        if (!write(c.rdi, handle, 8)) return signed32(0x80EA0004U);
+        speaker_arrays_[handle] = speakers;
+        return 0;
+    }
+    case S::audio3d_speaker_delete: {
+        std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+        return speaker_arrays_.erase(c.rdi) ? 0 : signed32(0x80EA0004U);
+    }
+    // GetSpeakerArrayMixCoefficients(handle, position (XMM0-1), spread (XMM2),
+    // float* out, count = the array's speakers): 1/sqrt(count) each.
+    case S::audio3d_speaker_mix: {
+        uint32_t speakers = 0;
+        {
+            std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+            const auto found = speaker_arrays_.find(c.rdi);
+            if (found != speaker_arrays_.end()) speakers = found->second;
+        }
+        if (!c.rsi || !speakers || uint32_t(c.rdx) != speakers) return signed32(0x80EA0004U);
+        const float gain = 1.f / std::sqrt(float(speakers));
+        uint8_t out[16 * 4]{};
+        for (uint32_t k = 0; k < speakers; ++k) std::memcpy(out + 4 * k, &gain, 4);
+        return memory_.write(c.rsi, out, 4 * size_t(speakers)) ? 0 : signed32(0x80EA0004U);
+    }
+    case S::gnm_debug_failure: return signed32(0x8EEE00FFU);
     case S::ime_param_init: {
         if (!c.rdi) return 0;
         uint8_t param[96]{};

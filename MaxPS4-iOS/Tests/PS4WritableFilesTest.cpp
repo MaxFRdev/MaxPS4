@@ -932,6 +932,25 @@ int main() {
         assert(memory.read(0x11000, param.data(), param.size()) && get_le(param.data(), 4) == 0xffffffffu);
         assert(param[4] == 0 && param[95] == 0 && param[96] == 0x5a && call(S::ime_param_init, 0) == 0);
     }
+    // Audio3d speaker arrays and a debug-only GNM query.
+    {
+        assert(resolve_libkernel("kEqqyDkmgdI", "libSceAudio3d", "libSceAudio3d", 1) == S::audio3d_speaker_size);
+        assert(call(S::audio3d_speaker_size, 8, 1) == 32 + 8 * 64 && call(S::audio3d_speaker_size, 2, 0) == 32 + 2 * 32);
+        uint8_t parameters[32]{};
+        put_le(parameters, 0, 0x11400, 8); put_le(parameters, 8, 4, 4);
+        assert(memory.write(0x11300, parameters, sizeof parameters));
+        assert(call(S::audio3d_speaker_create, 0x11380, 0x11300) == 0);
+        const uint64_t array = uint64_t(value32(0x11380)) | uint64_t(value32(0x11384)) << 32;
+        assert(array && call(S::audio3d_speaker_mix, array, 0x11390, 4) == 0);
+        float gains[4]{};
+        assert(memory.read(0x11390, gains, sizeof gains) && gains[0] == 0.5f && gains[3] == 0.5f);
+        assert(call(S::audio3d_speaker_mix, array, 0x11390, 3) == signed32(0x80EA0004U)); // count must match
+        assert(call(S::audio3d_speaker_delete, array) == 0 && call(S::audio3d_speaker_delete, array) == signed32(0x80EA0004U));
+        assert(call(S::audio3d_speaker_mix, array, 0x11390, 4) == signed32(0x80EA0004U));
+        put_le(parameters, 8, 17, 4);
+        assert(memory.write(0x11300, parameters, sizeof parameters) && call(S::audio3d_speaker_create, 0x11380, 0x11300) == signed32(0x80EA0004U));
+        assert(call(S::gnm_debug_failure) == signed32(0x8EEE00FFU));
+    }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {
         assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);
