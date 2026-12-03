@@ -286,7 +286,10 @@ enum class PS4KernelService : uint32_t {
     font_render_glyph, font_style_init, font_style_scale_pixel, font_style_scale_point,
     font_style_unset_scale, font_style_unset_slant, font_style_unset_weight, font_style_dpi, font_style_slant,
     font_style_weight, font_style_get_scale_pixel, font_select_library, font_select_renderer,
-    font_select_glyphs
+    font_select_glyphs,
+    // libSceHttp's URI and response helpers (maxps4_ps4_http_uri.h).
+    http_uri_parse, http_uri_build, http_uri_copy, http_uri_merge, http_uri_escape, http_uri_unescape,
+    http_uri_sweep, http_parse_status, http_parse_header
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -542,6 +545,9 @@ private:
     // A validated guest path: its mount and the path inside it ("" for the root).
     ps4::Error resolve(uint64_t address, size_t& mount, char* relative) const;
     bool read_file(uint64_t path, std::vector<uint8_t>& data, size_t limit);
+    // A guest C string of at most `limit` bytes (its NUL not counted).
+    bool read_text(uint64_t address, size_t limit, std::string& text) const;
+    int64_t http(PS4KernelService service, const PS4KernelCall& call);
     // The directory holding `relative`'s last component (a new host
     // descriptor) and that component ("." for the mount root). Every
     // component is opened without following symbolic links.

@@ -1,4 +1,5 @@
 #include "../Native/maxps4_ps4_libkernel.h"
+#include "../Native/maxps4_ps4_http_uri.h"
 #include "GuestELFFixture.h"
 #include <cassert>
 #include <cstdio>
@@ -950,6 +951,104 @@ int main() {
         put_le(parameters, 8, 17, 4);
         assert(memory.write(0x11300, parameters, sizeof parameters) && call(S::audio3d_speaker_create, 0x11380, 0x11300) == signed32(0x80EA0004U));
         assert(call(S::gnm_debug_failure) == signed32(0x8EEE00FFU));
+    }
+    // libSceHttp's URI and response helpers (maxps4_ps4_http_uri.h).
+    {
+        assert(resolve_libkernel("IWalAn-guFs", "libSceHttp", "libSceHttp", 1) == S::http_uri_parse);
+        assert(resolve_libkernel("Qq8SfuJJJqE", "libSceHttp", "libSceHttp", 1) == S::http_parse_status);
+        assert(resolve_libkernel("hPTXo3bICzI", "libSceHttp", "libSceHttp", 1) == S::http_parse_header);
+        auto invoke = [&](S service, PS4KernelCall c) { return kernel.invoke(service, c); };
+        auto text = [&](uint64_t at) { char t[512]{}; assert(memory.read_cstring(at, t, sizeof t)); return std::string(t); };
+        auto u64 = [&](uint64_t at) { uint8_t b[8]{}; assert(memory.read(at, b, 8)); return get_le(b, 8); };
+        uint8_t element[80]{};
+        auto field = [&](size_t k) { return text(get_le(element + 8 + 8 * k, 8)); };
+        // Its size first, then into a pool: the path swept, the query and fragment with their marks.
+        const uint64_t uri = path("https://user:pw@Example.com:8443/a/./b/../c?x=1#top", 0x11400);
+        assert(invoke(S::http_uri_parse, {0, uri, 0, 0x11500, 0}) == 0 && u64(0x11500) == 6 + 5 + 3 + 12 + 5 + 5 + 5);
+        assert(invoke(S::http_uri_parse, {0, uri, 0, 0, 0}) == http::invalid_value);
+        assert(invoke(S::http_uri_parse, {0x11600, uri, 0x11700, 0, 40}) == http::out_of_memory);
+        assert(invoke(S::http_uri_parse, {0x11600, uri, 0x11700, 0, 41}) == 0 && memory.read(0x11600, element, 80));
+        assert(element[0] == 0 && get_le(element + 64, 2) == 8443 && get_le(element + 8, 8) == 0x11700);
+        assert(field(0) == "https" && field(1) == "user" && field(2) == "pw" && field(3) == "Example.com");
+        assert(field(4) == "/a/c" && field(5) == "?x=1" && field(6) == "#top");
+        // Built back, whole or in part; the scheme's own port is left out.
+        assert(invoke(S::http_uri_build, {0x11800, 0x11500, 256, 0x11600, http::with_all}) == 0);
+        assert(text(0x11800) == "https://user:pw@Example.com:8443/a/c?x=1#top" && u64(0x11500) == 45);
+        assert(invoke(S::http_uri_build, {0x11800, 0, 44, 0x11600, http::with_all}) == http::out_of_memory);
+        uint8_t port[2] = {0xbb, 0x01}; // 443
+        assert(memory.write(0x11600 + 64, port, 2));
+        assert(invoke(S::http_uri_build, {0x11800, 0, 256, 0x11600, http::with_scheme | http::with_hostname | http::with_port | http::with_path}) == 0);
+        assert(text(0x11800) == "https://Example.com/a/c");
+        // A copy into another pool.
+        assert(invoke(S::http_uri_copy, {0x11a00, 0x11600, 0x11b00, 0x11500, 256}) == 0 && u64(0x11500) == 41);
+        assert(memory.read(0x11a00, element, 80) && get_le(element + 8, 8) == 0x11b00 && field(3) == "Example.com");
+        assert(field(4) == "/a/c" && get_le(element + 64, 2) == 443);
+        // Default ports, mailto (opaque), IPv6, bad ports.
+        assert(invoke(S::http_uri_parse, {0x11600, path("HTTP://h/", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && get_le(element + 64, 2) == 80 && field(4) == "/");
+        assert(invoke(S::http_uri_parse, {0x11600, path("mailto:a@b.c", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && element[0] == 1 && field(1) == "a" && field(3) == "b.c");
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://[::1]:8080/p", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && field(3) == "::1" && get_le(element + 64, 2) == 8080);
+        assert(invoke(S::http_uri_build, {0x11800, 0, 256, 0x11600, http::with_all}) == 0 && text(0x11800) == "http://[::1]:8080/p");
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://h:99999/", 0x11400), 0x11700, 0, 256}) == http::invalid_url);
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://h:80x", 0x11400), 0x11700, 0, 256}) == http::invalid_url);
+        assert(invoke(S::http_uri_parse, {0x11600, 0, 0x11700, 0, 256}) == http::invalid_url);
+        // Escapes, sizes asked with no output.
+        const uint64_t raw = path("a b/\xc3\xbc~", 0x11400);
+        assert(invoke(S::http_uri_escape, {0, 0x11500, 0, raw}) == 0 && u64(0x11500) == 16);
+        assert(invoke(S::http_uri_escape, {0x11800, 0, 15, raw}) == http::out_of_memory);
+        assert(invoke(S::http_uri_escape, {0x11800, 0, 16, raw}) == 0 && text(0x11800) == "a%20b%2F%C3%BC~");
+        assert(invoke(S::http_uri_unescape, {0x11800, 0x11500, 64, path("a%20b%2f%zz%4", 0x11400)}) == 0);
+        assert(text(0x11800) == "a b/%zz%4" && u64(0x11500) == 10 && invoke(S::http_uri_unescape, {0x11800, 0, 64, 0}) == http::invalid_value);
+        // Dot segments of an absolute path; any other path as is.
+        assert(invoke(S::http_uri_sweep, {0x11800, path("/a/b/../../../c/./d/.", 0x11400), 22}) == 0 && text(0x11800) == "/c/d/");
+        assert(invoke(S::http_uri_sweep, {0x11800, path("x/../y", 0x11400), 7}) == 0 && text(0x11800) == "x/../y");
+        assert(invoke(S::http_uri_sweep, {0x11800, path("/a/b", 0x11400), 3}) == 0 && text(0x11800) == "/a"); // size bounds the source
+        assert(invoke(S::http_uri_sweep, {0, 0x11400, 3}) == http::invalid_value && invoke(S::http_uri_sweep, {0, 0, 0}) == 0);
+        // References resolved against a base (RFC 3986 section 5.2).
+        const uint64_t base = path("http://h.com/dir/page.html?q", 0x11300);
+        auto merged = [&](const char* relative) {
+            const int64_t r = invoke(S::http_uri_merge, {0x11800, base, path(relative, 0x11400), 0x11500, 256, 0});
+            assert(r == 0 && u64(0x11500) == text(0x11800).size() + 1);
+            return text(0x11800);
+        };
+        assert(merged("../img/a.png") == "http://h.com/img/a.png" && merged("other.html") == "http://h.com/dir/other.html");
+        assert(merged("//cdn.net/x") == "http://cdn.net/x" && merged("https://z.org/") == "https://z.org/");
+        assert(merged("?k=v") == "http://h.com/dir/page.html?k=v" && merged("#f") == "http://h.com/dir/page.html?q#f");
+        assert(merged("/top/./x") == "http://h.com/top/x");
+        assert(invoke(S::http_uri_merge, {0x11800, base, path("x", 0x11400), 0x11500, 4, 0}) == http::out_of_memory);
+        assert(invoke(S::http_uri_merge, {0, base, path("x", 0x11400), 0, 0, 0}) == http::invalid_value);
+        // A status line: the bytes up to its '\n', the reason as the firmware gives it.
+        const char status[] = "HTTP/1.1 404 Not Found\r\nServer: x\r\n";
+        assert(memory.write(0x11400, status, sizeof status - 1));
+        uint8_t stack[16]{};
+        put_le(stack, 8, 0x11e40, 8);
+        assert(memory.write(0x11e00, stack, sizeof stack));
+        PS4KernelCall line{0x11400, sizeof status - 1, 0x11e10, 0x11e14, 0x11e18, 0x11e20, 0x11e00};
+        assert(invoke(S::http_parse_status, line) == 24);
+        uint8_t got[64]{};
+        assert(memory.read(0x11e10, got, sizeof got) && get_le(got, 4) == 1 && get_le(got + 4, 4) == 1 && get_le(got + 8, 4) == 404);
+        assert(get_le(got + 16, 8) == 0x11400 + 12 && get_le(got + 48, 8) == 10);
+        line.rsi = 12; // no '\n'
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_response);
+        assert(memory.write(0x11400, "HTTX/1.1 200 OK\n", 16));
+        line.rsi = 16;
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_response);
+        line.r9 = 0;
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_value);
+        // Header fields: any case, at a line's start, folded lines kept, "\r" left out.
+        const char header[] = "Content-Type: text/html\r\nX-Long:  a\r\n b\r\ncontent-length: 42\r\nEmpty:\r\nTail: end";
+        assert(memory.write(0x11400, header, sizeof header - 1));
+        auto look = [&](const char* name) {
+            return invoke(S::http_parse_header, {0x11400, sizeof header - 1, path(name, 0x11300), 0x11e20, 0x11e28});
+        };
+        assert(look("Content-Length") == 61 && u64(0x11e20) == 0x11400 + 57 && u64(0x11e28) == 2);
+        assert(look("x-long") == 41 && u64(0x11e20) == 0x11400 + 34 && u64(0x11e28) == 5);
+        assert(look("Empty") == 0 && u64(0x11e20) == 0 && u64(0x11e28) == 0);
+        assert(look("Tail") == int64_t(sizeof header - 1) && u64(0x11e28) == 3);
+        assert(look("Type") == http::parse_not_found && look("Missing") == http::parse_not_found);
+        assert(invoke(S::http_parse_header, {0x11400, sizeof header - 1, 0, 0x11e20, 0x11e28}) == http::parse_invalid_value);
     }
     // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
     {

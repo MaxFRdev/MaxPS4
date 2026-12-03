@@ -5,6 +5,7 @@
 // and its ATRAC9 decoder (LibAtrac9, maxps4_atrac9.h).
 #include "maxps4_atrac9.h"
 #include "maxps4_ps4_libkernel.h"
+#include "maxps4_ps4_http_uri.h"
 #include "maxps4_fex_runtime.h"
 #include "maxps4_ps4_kernel_path.h"
 #include "maxps4_png_decode.h"
@@ -1459,6 +1460,15 @@ constexpr Binding bindings[] = {
     {"sceHttpTerm", "Ik-KpLTlf7Q", PS4KernelService::succeed, "libSceHttp"},
     // Memory pool statistics, read at start by Call of Duty: Modern Warfare Remastered.
     {"sceHttpGetMemoryPoolStats", "16sMmVuOvgU", PS4KernelService::pool_stats, "libSceHttp"},
+    {"sceHttpUriParse", "IWalAn-guFs", PS4KernelService::http_uri_parse, "libSceHttp"},
+    {"sceHttpUriBuild", "5LZA+KPISVA", PS4KernelService::http_uri_build, "libSceHttp"},
+    {"sceHttpUriCopy", "CR-l-yI-o7o", PS4KernelService::http_uri_copy, "libSceHttp"},
+    {"sceHttpUriMerge", "3lgQ5Qk42ok", PS4KernelService::http_uri_merge, "libSceHttp"},
+    {"sceHttpUriEscape", "YuOW3dDAKYc", PS4KernelService::http_uri_escape, "libSceHttp"},
+    {"sceHttpUriUnescape", "thTS+57zoLM", PS4KernelService::http_uri_unescape, "libSceHttp"},
+    {"sceHttpUriSweepPath", "mUU363n4yc0", PS4KernelService::http_uri_sweep, "libSceHttp"},
+    {"sceHttpParseStatusLine", "Qq8SfuJJJqE", PS4KernelService::http_parse_status, "libSceHttp"},
+    {"sceHttpParseResponseHeader", "hPTXo3bICzI", PS4KernelService::http_parse_header, "libSceHttp"},
     {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
     {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
     // Called once each at start by Call of Duty: Modern Warfare Remastered, left
@@ -1826,6 +1836,157 @@ bool PS4Libkernel::read_file(uint64_t path, std::vector<uint8_t>& data, size_t l
         done += size_t(got);
     }
     return true;
+}
+bool PS4Libkernel::read_text(uint64_t address, size_t limit, std::string& text) const {
+    text.clear();
+    char chunk[256];
+    while (text.size() <= limit && address <= UINT64_MAX - text.size() - sizeof chunk) {
+        // Whole chunks, byte by byte where one would cross the end of a mapping.
+        if (memory_.read(address + text.size(), chunk, sizeof chunk)) {
+            const auto* end = static_cast<const char*>(std::memchr(chunk, 0, sizeof chunk));
+            text.append(chunk, end ? size_t(end - chunk) : sizeof chunk);
+            if (end) return text.size() <= limit;
+            continue;
+        }
+        char one = 0;
+        if (!memory_.read(address + text.size(), &one, 1)) return false;
+        if (!one) return true;
+        text.push_back(one);
+    }
+    return false;
+}
+// libSceHttp's URI and response helpers: the parsing in maxps4_ps4_http_uri.h,
+// guest strings read in, results written out. A parsed element's strings
+// live in the caller's pool, one after the other with their NULs.
+int64_t PS4Libkernel::http(PS4KernelService service, const PS4KernelCall& c) {
+    using S = PS4KernelService;
+    namespace h = maxps4::http;
+    constexpr size_t limit = 0x10000;
+    auto put64 = [&](uint64_t at, uint64_t value) { uint8_t b[8]; put_le(b, 0, value, 8); return memory_.write(at, b, 8); };
+    auto put32 = [&](uint64_t at, uint32_t value) { uint8_t b[4]; put_le(b, 0, value, 4); return memory_.write(at, b, 4); };
+    auto store = [&](const h::Uri& uri, uint64_t out, uint64_t pool, uint64_t prepare) -> int64_t {
+        if (prepare < h::pool_size(uri)) return h::out_of_memory;
+        std::vector<uint8_t> bytes;
+        uint8_t element[h::element_size]{};
+        element[0] = uri.opaque ? 1 : 0;
+        const std::string* fields[7] = {&uri.scheme, &uri.username, &uri.password, &uri.hostname, &uri.path, &uri.query, &uri.fragment};
+        for (size_t k = 0; k < 7; ++k) {
+            put_le(element, 8 + 8 * k, pool + bytes.size(), 8);
+            bytes.insert(bytes.end(), fields[k]->begin(), fields[k]->end());
+            bytes.push_back(0);
+        }
+        put_le(element, 64, uri.port, 2);
+        return memory_.write(pool, bytes.data(), bytes.size()) && memory_.write(out, element, sizeof element) ? 0 : kernel_error(fault);
+    };
+    auto load = [&](uint64_t at, h::Uri& uri) {
+        uint8_t element[h::element_size];
+        if (!memory_.read(at, element, sizeof element)) return false;
+        uri.opaque = element[0] != 0;
+        std::string* fields[7] = {&uri.scheme, &uri.username, &uri.password, &uri.hostname, &uri.path, &uri.query, &uri.fragment};
+        for (size_t k = 0; k < 7; ++k) {
+            const uint64_t text = get_le(element + 8 + 8 * k, 8);
+            if (text && !read_text(text, limit, *fields[k])) return false;
+        }
+        uri.port = uint16_t(get_le(element + 64, 2));
+        return true;
+    };
+    // A result string and its NUL: its size to `require`, the bytes to `out` if given.
+    auto answer = [&](const std::string& text, uint64_t out, uint64_t require, uint64_t prepare) -> int64_t {
+        if (require && !put64(require, text.size() + 1)) return kernel_error(fault);
+        if (!out) return 0;
+        if (prepare < text.size() + 1) return h::out_of_memory;
+        return memory_.write(out, text.c_str(), text.size() + 1) ? 0 : kernel_error(fault);
+    };
+    std::string first, second;
+    switch (service) {
+    // sceHttpUriParse(out, uri, pool, require, prepare): with no out or pool,
+    // the pool's size only.
+    case S::http_uri_parse: {
+        if (!c.rsi) return h::invalid_url;
+        const bool write = c.rdi && c.rdx;
+        if (!write && !c.rcx) return h::invalid_value;
+        if (!read_text(c.rsi, limit, first)) return h::invalid_url;
+        h::Uri uri;
+        if (const int32_t e = h::parse(first, uri)) return e;
+        if (c.rcx && !put64(c.rcx, h::pool_size(uri))) return kernel_error(fault);
+        return write ? store(uri, c.rdi, c.rdx, c.r8) : 0;
+    }
+    // sceHttpUriCopy(out, element, pool, require, prepare).
+    case S::http_uri_copy: {
+        if (!c.rsi) return h::invalid_url;
+        const bool write = c.rdi && c.rdx;
+        if (!write && !c.rcx) return h::invalid_value;
+        h::Uri uri;
+        if (!load(c.rsi, uri)) return kernel_error(fault);
+        if (c.rcx && !put64(c.rcx, h::pool_size(uri))) return kernel_error(fault);
+        return write ? store(uri, c.rdi, c.rdx, c.r8) : 0;
+    }
+    // sceHttpUriBuild(out, require, prepare, element, option).
+    case S::http_uri_build: {
+        if (!c.rcx) return h::invalid_url;
+        if (!c.rdi && !c.rsi) return h::invalid_value;
+        h::Uri uri;
+        if (!load(c.rcx, uri)) return kernel_error(fault);
+        return answer(h::build(uri, uint32_t(c.r8)), c.rdi, c.rsi, c.rdx);
+    }
+    // sceHttpUriMerge(out, url, relative, require, prepare, option).
+    case S::http_uri_merge: {
+        if (!c.rsi || !c.rdx) return h::invalid_url;
+        if (!c.rdi && !c.rcx) return h::invalid_value;
+        if (!read_text(c.rsi, limit, first) || !read_text(c.rdx, limit, second)) return h::invalid_url;
+        std::string merged;
+        if (const int32_t e = h::merge(first, second, merged)) return e;
+        return answer(merged, c.rdi, c.rcx, c.r8);
+    }
+    // sceHttpUriEscape / Unescape(out, require, prepare, in).
+    case S::http_uri_escape:
+    case S::http_uri_unescape:
+        if (!c.rcx) return h::invalid_value;
+        if (!read_text(c.rcx, limit, first)) return kernel_error(fault);
+        return answer(service == S::http_uri_escape ? h::escape(first) : h::unescape(first), c.rdi, c.rsi, c.rdx);
+    // sceHttpUriSweepPath(out, path, size): `size` counts the path's NUL.
+    case S::http_uri_sweep: {
+        if (!c.rdx) return 0;
+        if (!c.rdi || !c.rsi || c.rdx > limit) return h::invalid_value;
+        first.assign(size_t(c.rdx - 1), '\0');
+        if (!first.empty() && !memory_.read(c.rsi, first.data(), first.size())) return kernel_error(fault);
+        first.resize(std::strlen(first.c_str()));
+        const std::string swept = h::sweep_path(first);
+        return memory_.write(c.rdi, swept.c_str(), swept.size() + 1) ? 0 : kernel_error(fault);
+    }
+    // sceHttpParseStatusLine(line, length, major*, minor*, code*, reason**,
+    // reason length* on the stack): the bytes of the line, its '\n' included.
+    case S::http_parse_status: {
+        if (!c.rdi) return h::parse_invalid_response;
+        uint8_t seventh[8]{};
+        const uint64_t reason_length = c.rsp && memory_.read(c.rsp + 8, seventh, sizeof seventh) ? get_le(seventh, 8) : 0;
+        if (!c.rdx || !c.rcx || !c.r8 || !c.r9 || !reason_length) return h::parse_invalid_value;
+        first.assign(size_t(std::min<uint64_t>(c.rsi, limit)), '\0');
+        if (!first.empty() && !memory_.read(c.rdi, first.data(), first.size())) return kernel_error(fault);
+        h::StatusLine line;
+        const int64_t consumed = h::parse_status_line(first, line);
+        if (!put32(c.rdx, uint32_t(consumed < 0 ? 0 : line.major)) || !put32(c.rcx, uint32_t(consumed < 0 ? 0 : line.minor)))
+            return kernel_error(fault);
+        if (consumed < 0) return consumed;
+        if (!put32(c.r8, uint32_t(line.code)) || !put64(c.r9, c.rdi + line.reason) || !put64(reason_length, line.reason_length))
+            return kernel_error(fault);
+        return consumed;
+    }
+    // sceHttpParseResponseHeader(header, length, field, value**, value length*).
+    case S::http_parse_header: {
+        if (!c.rdi) return h::parse_invalid_response;
+        if (!c.rdx || !c.rcx || !c.r8) return h::parse_invalid_value;
+        if (!read_text(c.rdx, 0xfff, second)) return h::parse_invalid_value;
+        first.assign(size_t(std::min<uint64_t>(c.rsi, limit)), '\0');
+        if (!first.empty() && !memory_.read(c.rdi, first.data(), first.size())) return kernel_error(fault);
+        h::HeaderValue value;
+        const int64_t end = h::parse_response_header(first, second, value);
+        if (end < 0) return end;
+        if (!put64(c.rcx, value.present ? c.rdi + value.at : 0) || !put64(c.r8, value.length)) return kernel_error(fault);
+        return end;
+    }
+    default: return kernel_error(nosys);
+    }
 }
 PS4Libkernel::~PS4Libkernel() {
     reset();
@@ -3681,6 +3842,10 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return memory_.write(c.rsi, out, 4 * size_t(speakers)) ? 0 : signed32(0x80EA0004U);
     }
     case S::gnm_debug_failure: return signed32(0x8EEE00FFU);
+    case S::http_uri_parse: case S::http_uri_build: case S::http_uri_copy: case S::http_uri_merge:
+    case S::http_uri_escape: case S::http_uri_unescape: case S::http_uri_sweep: case S::http_parse_status:
+    case S::http_parse_header:
+        return http(service, c);
     case S::ime_param_init: {
         if (!c.rdi) return 0;
         uint8_t param[96]{};
