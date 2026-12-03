@@ -195,6 +195,14 @@ int main() {
         assert(resolve_libkernel("U6SNV+RnyLQ", "libScePosix", "libScePosix", 1) == S::mutexattr_kind);
         assert(PS4Libkernel::changes_registers(S::cleanup_pop) && !PS4Libkernel::changes_registers(S::cleanup_push));
         assert(general_only(S::cleanup_push) && general_only(S::cleanup_pop) && general_only(S::thread_timedjoin));
+        // Stop-the-world for garbage collectors: guest thread services (FEX runtime).
+        assert(resolve_libkernel("cfjAjVTFG6A", "libkernel", "libkernel", 1) == S::thread_suspend);
+        assert(resolve_libkernel("4e9dMKt+UYA", "libScePosix", "libScePosix", 1) == S::thread_suspend);
+        assert(resolve_libkernel("QRdE7dBfNks", "libkernel", "libkernel", 1) == S::thread_resume);
+        assert(resolve_libkernel("BYM3L--ojzI", "libkernel", "libkernel", 1) == S::thread_resume);
+        assert(resolve_libkernel("YkGOXpJEtO8", "libkernel", "libkernel", 1) == S::thread_get_context);
+        assert(general_only(S::thread_suspend) && general_only(S::thread_resume) && general_only(S::thread_get_context));
+        assert(kernel.invoke(S::thread_suspend, {2, 0, 0, 0, 0, 0, 0}) < 0); // served by the FEX runtime
         const uint64_t top = 0x40100, back = 0x400777;
         assert(memory.write(top, &back, 8));
         PS4FiberRegisters registers{top, 1, 2, 3, 4, 5, 6, 0x99, 0x98};

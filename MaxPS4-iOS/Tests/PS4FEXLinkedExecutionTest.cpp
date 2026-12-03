@@ -148,6 +148,56 @@ static int animatedGuestTest() {
     std::puts("PASS guest x86-64 autonomous sprite animation and collision across 20 real FEX frames");
     return 0;
 }
+// A garbage collector's stop-the-world: the counting child is suspended (in
+// JIT code it stops in its signal handler; with `hle` it may also stop at the
+// end of its scePthreadSelf call), its context read (the registers it set,
+// RSP on its own stack, RIP in its loop or, at a call, anywhere), the count
+// does not move while suspended and moves again once resumed.
+static int suspend_test(bool hle) {
+    {
+        uint64_t child=0, child_size=0;
+        auto app = orbis_execution::make_general_suspend_app(hle,&child,&child_size);
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        const int limited = maxps4_fex_engine_set_time_limit(process,10000); // no limit under the simulator
+        CHECK(limited==0 || (hle && limited==-ENOTSUP));
+        for (int repeat=0;repeat<2;++repeat) {
+            uint64_t observed=99, logical_entry=0; uint32_t cpu=0;
+            const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+            maxps4_fex_cpu_report report{};
+            CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+            uint8_t counts[16]{}, context[0x500]{}, count[8]{};
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_counts+relocation,counts,sizeof counts)==0);
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_context+relocation,context,sizeof context)==0);
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_count+relocation,count,sizeof count)==0);
+            const uint64_t before=value(counts), after=value(counts+8), final_count=value(count);
+            const uint64_t r14=value(context+0x40+112), rip=value(context+0x40+160), rsp=value(context+0x40+184);
+            std::printf("general suspend (%s): run=%d status=%d count %llu/%llu/%llu r14=0x%llx rip=0x%llx (child 0x%llx) rsp=0x%llx\n",
+                hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,(unsigned long long)final_count,
+                (unsigned long long)r14,(unsigned long long)rip,(unsigned long long)(child+relocation),(unsigned long long)rsp);
+            CHECK(ran==0 && report.exited==1 && report.exit_status==0);
+            CHECK(before==after && final_count>after && r14==0x1122334455667788ull);
+            CHECK(value(context+0x40+120)==0x0f0f0f0f15151515ull && value(context+0x40+64)==0x0b0b0b0b0b0b0b0bull); // R15, RBX
+            // A call's SYSCALL leaves RCX/R11 to the system and its RIP in the thunk.
+            if (!hle) CHECK(value(context+0x40+32)==0x0c0c0c0c0c0c0c0cull && value(context+0x40+24)==0x0d0d0d0d0d0d0d0dull); // RCX, RDX
+            if (!hle) CHECK(rip>=child+relocation && rip<child+relocation+child_size);
+            CHECK(rip!=0);
+            CHECK(rsp && rsp%8==0 && rsp!=value(context+0x40+72)); // RSP set, and not RBP's copy
+        }
+        std::puts(hle ? "PASS general guest thread suspended around HLE calls (pthread_suspend_user_context_np) -> context (callee-saved registers, RSP) -> count frozen -> resumed -> joined" :
+                        "PASS general guest thread suspended in JIT code (pthread_suspend_user_context_np) -> context (registers, RIP in its loop, RSP) -> count frozen -> resumed -> joined");
+        maxps4_fex_engine_close(process);
+    }
+    return 0;
+}
 int main(int argc, char** argv) {
     using namespace ps4_linked_test;
     // CI logs go to a file: keep every line written before a crash or a kill.
@@ -591,6 +641,7 @@ int main(int argc, char** argv) {
         std::puts("PASS general FEX execution -> scePthreadCreate x2 (concurrent, own stacks) -> RET / scePthreadExit -> scePthreadJoin x2 -> exit(100)");
         maxps4_fex_engine_close(process);
     }
+    CHECK(suspend_test(true)==0); // stopped around HLE calls: also under the VIXL simulator
     {
         // One thread: scePthreadCondTimedwait with nobody to signal times out
         // (no thread needed, so this also runs under the VIXL simulator).
@@ -952,6 +1003,7 @@ int main(int argc, char** argv) {
                           "PASS general entry exits while a guest thread spins -> thread stopped and joined");
         maxps4_fex_engine_close(process);
     }
+    CHECK(suspend_test(false)==0); // stopped in JIT code: needs signals
     for (int spins = 0; spins < 2; ++spins) {
         // The entry hands off with scePthreadExit (the worker carries on), or
         // spins (the worker's exit function stops it): both exit with 77.

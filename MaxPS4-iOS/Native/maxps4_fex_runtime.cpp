@@ -87,6 +87,72 @@ bool guest_thread_ending(const GuestThreads& threads);
 std::string guest_thread_host_stacks(GuestThreads& threads);
 int64_t guest_thread_service(GuestThreads& threads, maxps4::PS4KernelService service,
                              const maxps4::PS4KernelCall& call);
+// pthread_suspend_user_context_np, pthread_resume_user_context_np and
+// pthread_get_user_context_np (also pthread_suspend_np / resume_np): the
+// stop-the-world of the garbage collectors games run (Mono, Boehm in Unity
+// titles). Each guest thread has a GuestControl. A suspended thread waits
+// either in its SIGURG handler, stopped in JIT code with its guest registers
+// read from the host ones (FEX's static allocation), or at the end of its
+// HLE call, where FEX spilled them into State. A thread inside an HLE call
+// counts as suspended at once (its State is exact) and waits on its way out.
+struct GuestControl {
+    uint64_t id = 0, start_rsp = 0, start_rip = 0;
+    std::atomic<pthread_t> host {};
+    std::atomic<FEXCore::Core::InternalThreadState*> fex {nullptr};
+    std::atomic<int> requested {0};   // suspensions not yet resumed
+    std::atomic<int> parked {0};      // 1 while it waits to be resumed
+    std::atomic<bool> inside {false}; // in an HLE call
+    std::atomic<bool> captured {false};
+    uint64_t gregs[16] {}, rip = 0;   // the context captured at the stop
+    void reset(uint64_t thread, uint64_t rsp, uint64_t entry) {
+        id = thread; start_rsp = rsp; start_rip = entry;
+        host.store(pthread_t{}); fex.store(nullptr);
+        requested.store(0); parked.store(0); inside.store(false); captured.store(false);
+    }
+};
+struct GuestControls {
+    static inline std::mutex lock;
+    static inline std::vector<GuestControl*> list;
+    static inline thread_local GuestControl* self = nullptr;
+    // Set when a run stops: waits end, and SIGURG means stop again.
+    static inline std::atomic<bool> released {false};
+    static void add(GuestControl* control) { std::lock_guard guard(lock); list.push_back(control); }
+    static void remove(GuestControl* control) {
+        std::lock_guard guard(lock);
+        list.erase(std::remove(list.begin(), list.end(), control), list.end());
+    }
+    static GuestControl* find(uint64_t id) {
+        for (auto* control : list) if (control->id == id) return control;
+        return nullptr;
+    }
+    static void from_state(GuestControl& control) {
+        auto* fex = control.fex.load();
+        if (!fex) {
+            std::fill(std::begin(control.gregs), std::end(control.gregs), 0);
+            control.gregs[FEXCore::X86State::REG_RSP] = control.start_rsp;
+            control.rip = control.start_rip;
+        } else {
+            const auto& state = fex->CurrentFrame->State;
+            for (int k = 0; k < 16; ++k) control.gregs[k] = state.gregs[k];
+            control.rip = state.rip;
+        }
+        control.captured.store(true, std::memory_order_release);
+    }
+    // The calling thread, at a point where it holds no lock: waits while a
+    // suspension holds it (its registers are in State).
+    static void park_here() {
+        GuestControl* control = self;
+        if (!control || control->requested.load() <= 0 || released.load()) return;
+        { std::lock_guard guard(lock); from_state(*control); } // suspend() may write it too
+        control->parked.store(1);
+        while (control->requested.load() > 0 && !released.load())
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        control->parked.store(0);
+    }
+    static int64_t suspend(uint64_t id);
+    static int64_t resume(uint64_t id);
+    static int64_t context(uint64_t id, uint64_t out, maxps4::PS4GuestMemory& memory);
+};
 // First exported name of an HLE service, for the boot probe's trace.
 const char* service_name(maxps4::PS4KernelService service) {
     size_t count = 0;
@@ -231,6 +297,10 @@ public:
         int64_t result = maxps4::ps4::kernel_error(maxps4::ps4::nosys);
         if (!linker && image && kernel && memory && r[x86::REG_RAX] <= UINT32_MAX &&
             image->hle_gate(state.rip, static_cast<uint32_t>(r[x86::REG_RAX]))) {
+            // Inside the call this thread counts as suspended at once (FEX
+            // spilled its registers into State); see GuestControls.
+            GuestControl* control = GuestControls::self;
+            if (control) control->inside.store(true);
             // Orbis path: SYSCALL from a linker-synthesized trampoline. The token is
             // the service; arguments follow SysV (RCX already moved to R10). The
             // seventh (stack) argument is readable for general images only.
@@ -365,6 +435,12 @@ public:
                 // both end with HLT after their SYSCALL.
                 result = threads ? guest_thread_service(*threads,orbis,call) :
                     maxps4::ps4::kernel_error(maxps4::ps4::nosys);
+            } else if (orbis == maxps4::PS4KernelService::thread_suspend) {
+                result = GuestControls::suspend(call.rdi);
+            } else if (orbis == maxps4::PS4KernelService::thread_resume) {
+                result = GuestControls::resume(call.rdi);
+            } else if (orbis == maxps4::PS4KernelService::thread_get_context) {
+                result = GuestControls::context(call.rdi, call.rsi, *memory);
             } else if (maxps4::PS4Libkernel::changes_registers(orbis)) {
                 // libSceFiber's switches (maxps4_ps4_fiber.h): the caller's
                 // callee-saved registers and RSP (at the return address the
@@ -419,6 +495,13 @@ public:
                     (unsigned long long)rsp, (unsigned long long)r[x86::REG_RSP]);
             r[x86::REG_RAX] = static_cast<uint64_t>(result);
             state.rip += 2;
+            // Leaving the call: a suspension that came meanwhile holds the
+            // thread here (Dekker order with GuestControls::suspend: one of the
+            // two sees the other).
+            if (control) {
+                control->inside.store(false);
+                if (control->requested.load() > 0) GuestControls::park_here();
+            }
             // A stop: waits now return at once, so a game loop around one spins
             // almost only in host code, where stop signals retry. FEX resumes after
             // the SYSCALL whatever State.rip says, and the thunk's next instruction
@@ -744,6 +827,36 @@ private:
         auto& sp = machine->uc_mcontext.sp;
 #endif
         auto* guard = active;
+        // A suspension (GuestControls): stopped in JIT code, the thread waits
+        // here with its guest registers read from FEX's static allocation
+        // (x64::SRA in Arm64Emitter.cpp at the pinned revision: RAX x4, RCX
+        // x7, RDX x5, RBX x6, RSP x8 ... R13 x17, R14 x19, R15 x29); elsewhere
+        // it waits at the end of its next HLE call. Never a stop while a
+        // suspension holds it.
+        if (number == SIGURG) {
+            GuestControl* control = GuestControls::self;
+            if (control && control->requested.load() > 0 && !control->parked.load() && !GuestControls::released.load()) {
+                if (guard && !maxps4_jit_held() && guard->context->IsAddressInCodeBuffer(guard->thread, pc)) {
+                    static constexpr int host_of[16] = {4, 7, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 19, 29};
+                    for (int k = 0; k < 16; ++k) {
+#if defined(__APPLE__)
+                        control->gregs[k] = host_of[k] == 29 ? machine->uc_mcontext->__ss.__fp : machine->uc_mcontext->__ss.__x[host_of[k]];
+#else
+                        control->gregs[k] = machine->uc_mcontext.regs[host_of[k]];
+#endif
+                    }
+                    control->rip = guard->context->RestoreRIPFromHostPC(guard->thread, pc);
+                    control->captured.store(true, std::memory_order_release);
+                    control->parked.store(1);
+                    while (control->requested.load() > 0 && !GuestControls::released.load()) {
+                        timespec pause {0, 200000};
+                        ::nanosleep(&pause, nullptr);
+                    }
+                    control->parked.store(0);
+                }
+                return;
+            }
+        }
         if (number == SIGURG && guard && guard->sample_request.exchange(false)) {
             // Inside the JIT pool lock the thread runs host code; asking FEX
             // would wait for that lock on this very thread.
@@ -1146,6 +1259,61 @@ private:
     std::condition_variable watch;
     bool finished = false;
 };
+// A suspension: the thread stops in its signal handler (JIT code) or at the
+// end of its HLE call; one inside a call counts at once. After about two
+// seconds without either (a thread in FEX's own code all along), the
+// registers FEX last stored stand in. A thread does not suspend itself.
+int64_t GuestControls::suspend(uint64_t id) {
+    using namespace maxps4::ps4;
+    std::unique_lock guard(lock);
+    GuestControl* control = find(id);
+    if (!control) return kernel_error(srch);
+    if (control == self || control->requested.fetch_add(1) > 0) return 0;
+    control->captured.store(false);
+    for (int tries = 0; tries < 4000 && !released.load(); ++tries) {
+        if (control->parked.load()) return 0;
+        if (!control->fex.load() || control->inside.load()) { from_state(*control); return 0; } // not started / in a call
+        const pthread_t host = control->host.load();
+        if (GuestFaultGuard::available && host != pthread_t{}) ::pthread_kill(host, SIGURG);
+        guard.unlock();
+        std::this_thread::sleep_for(std::chrono::microseconds(500));
+        guard.lock();
+        if (find(id) != control) return 0; // it ended meanwhile
+    }
+    from_state(*control);
+    return 0;
+}
+int64_t GuestControls::resume(uint64_t id) {
+    std::lock_guard guard(lock);
+    GuestControl* control = find(id);
+    if (!control) return maxps4::ps4::kernel_error(maxps4::ps4::srch);
+    int held = control->requested.load();
+    while (held > 0 && !control->requested.compare_exchange_weak(held, held - 1)) {}
+    return 0;
+}
+// pthread_get_user_context_np(thread, ucontext_t*): FreeBSD's 0x500 bytes,
+// mcontext at 0x40 (rdi, rsi, rdx, rcx, r8, r9, rax, rbx, rbp, r10-r15 from
+// +8, rip +160, cs +168, rflags +176, rsp +184, ss +192). A thread that is
+// not suspended (or the caller) gives the registers FEX last stored.
+int64_t GuestControls::context(uint64_t id, uint64_t out, maxps4::PS4GuestMemory& memory) {
+    using namespace maxps4::ps4;
+    namespace x86 = FEXCore::X86State;
+    std::lock_guard guard(lock);
+    GuestControl* control = find(id);
+    if (!control) return kernel_error(srch);
+    if (!out) return kernel_error(inval);
+    if (control == self || control->requested.load() <= 0 || !control->captured.load(std::memory_order_acquire))
+        from_state(*control);
+    std::vector<uint8_t> wire(0x500, 0);
+    auto put = [&](size_t at, uint64_t value) { std::memcpy(wire.data() + 0x40 + at, &value, 8); };
+    const int order[15] = {x86::REG_RDI, x86::REG_RSI, x86::REG_RDX, x86::REG_RCX, x86::REG_R8, x86::REG_R9, x86::REG_RAX,
+                           x86::REG_RBX, x86::REG_RBP, x86::REG_R10, x86::REG_R11, x86::REG_R12, x86::REG_R13, x86::REG_R14,
+                           x86::REG_R15};
+    for (int k = 0; k < 15; ++k) put(8 + 8 * size_t(k), control->gregs[order[k]]);
+    put(160, control->rip); put(168, 0x43); put(176, 0x202);
+    put(184, control->gregs[x86::REG_RSP]); put(192, 0x3b);
+    return memory.write(out, wire.data(), wire.size()) ? 0 : kernel_error(fault);
+}
 // A guest fault with the registers FEX last stored and the words at RSP.
 // `read(address, destination, length)` reads guest memory.
 template <class State, class Read>
@@ -1227,7 +1395,7 @@ public:
                  maxps4::GuestELF& image, maxps4::PS4GuestMemory& memory,
                  maxps4::PS4Threads& identities, size_t page)
         : context(context), config(config), image(image), memory(memory), identities(identities),
-          page(page), main_thread(::pthread_self()) { identities.resume(); }
+          page(page), main_thread(::pthread_self()) { identities.resume(); GuestControls::released.store(false); }
     // Locks and waits of a stopping run return EINTR (PS4Threads::interrupt);
     // later runs block normally again.
     ~GuestThreads() { finish(); identities.resume(); }
@@ -1280,12 +1448,17 @@ public:
         slot->rsp = top - 8; slot->fs = tp; slot->value = 0;
         slot->finished = slot->joining = slot->ends_process = false;
         slot->detached = detached;
+        // Suspendable from now on: before it starts, it waits at its entry.
+        slot->control.reset(id, slot->rsp, slot->entry);
+        GuestControls::add(&slot->control);
         try {
             slot->host = std::thread([this, thread = &*slot] { run(*thread); });
         } catch (const std::system_error&) {
+            GuestControls::remove(&slot->control);
             identities.detach(id);
             return kernel_error(again);
         }
+        slot->control.host.store(slot->host.native_handle());
         slot->used = true;
         return 0;
     }
@@ -1366,6 +1539,7 @@ public:
     // can land.
     void interrupt() {
         { std::lock_guard guard(lock); stopping = timed_out = true; }
+        GuestControls::released.store(true); // suspended threads go on to stop
         ending_.store(true, std::memory_order_relaxed);
         changed.notify_all();
         identities.interrupt();
@@ -1383,6 +1557,7 @@ public:
         std::unique_lock guard(lock);
         if (main_done) return;
         stopping = main_done = true;
+        GuestControls::released.store(true);
         ending_.store(true, std::memory_order_relaxed);
         changed.notify_all();
         identities.interrupt();
@@ -1478,6 +1653,7 @@ private:
         bool used = false, joining = false, finished = false, ends_process = false, detached = false;
         uint64_t id = 0, entry = 0, arg = 0, rsp = 0, fs = 0, value = 0;
         std::thread host;
+        GuestControl control; // Listed from create() until run() ends.
     };
     // Gives back the slots of detached threads that have ended. Never while
     // stopping: a thread that stops the main run waits for it to be done.
@@ -1508,7 +1684,12 @@ private:
                     fex->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = thread.arg;
                     GuestFaultGuard guard(context, fex, config, 0, false, {}, nullptr,
                         [this](uint64_t a,size_t n,uint32_t p) { return memory.permitted(a,n,p); });
+                    thread.control.fex.store(fex);
+                    GuestControls::self = &thread.control;
+                    GuestControls::park_here(); // suspended before it started
                     context->ExecuteThread(fex);
+                    GuestControls::self = nullptr;
+                    { std::lock_guard listed(GuestControls::lock); thread.control.fex.store(nullptr); }
                     const int signal = guard.signal.load();
                     // SIGURG only comes from finish(): a stop, not a fault.
                     if (signal && signal != SIGURG) {
@@ -1523,11 +1704,13 @@ private:
             }
         }
         current = nullptr;
+        GuestControls::remove(&thread.control);
         bool stop_main = false;
         {
             std::lock_guard guard(lock);
             if (fault.signal && !first_fault.signal) { first_fault = fault; first_detail = detail; stop_main = stopping = true; }
             if (thread.ends_process) stop_main = stopping = true;
+            if (stop_main) GuestControls::released.store(true);
             thread.finished = true; // `thread` may be reused from here on.
         }
         changed.notify_all();
@@ -2025,7 +2208,17 @@ int32_t executeImage(maxps4_fex_engine* engine, maxps4::GuestELF& image,
         sigset_t urgent, saved;
         sigemptyset(&urgent); sigaddset(&urgent, SIGURG);
         ::pthread_sigmask(SIG_UNBLOCK, &urgent, &saved);
+        // The main guest thread is suspendable too (GuestControls).
+        GuestControl main_control;
+        main_control.reset(ProbeAddressSpace::guest_thread, thread->CurrentFrame->State.gregs[FEXCore::X86State::REG_RSP],
+                           thread->CurrentFrame->State.rip);
+        main_control.host.store(::pthread_self());
+        main_control.fex.store(thread);
+        GuestControls::add(&main_control);
+        GuestControls::self = &main_control;
         engine->context->ExecuteThread(thread);
+        GuestControls::self = nullptr;
+        GuestControls::remove(&main_control);
         ::pthread_sigmask(SIG_SETMASK, &saved, nullptr);
         // Stopped while this thread (the sampled one) still exists.
         profiled = true;

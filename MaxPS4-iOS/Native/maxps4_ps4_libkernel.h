@@ -265,6 +265,9 @@ enum class PS4KernelService : uint32_t {
     np_sdk_version, np_clock_usec, np_valid_online_id,
     // sceImeParamInit(SceImeParam*): 96 zero bytes, no user (-1).
     ime_param_init,
+    // pthread_suspend_user_context_np / resume / get_user_context_np: guest
+    // thread services (the FEX runtime's GuestControls), like thread_join.
+    thread_suspend, thread_resume, thread_get_context,
     // libSceFont (PS4Font): float arguments arrive in PS4KernelCall::xmm.
     font_memory_init, font_memory_term, font_create_library, font_create_library_edition,
     font_destroy_library, font_create_renderer, font_create_renderer_edition, font_destroy_renderer,
@@ -313,7 +316,9 @@ constexpr bool general_only(PS4KernelService service) {
            // pop jumps to a guest handler; push alone would only fill the stack.
            service == PS4KernelService::cleanup_push || service == PS4KernelService::cleanup_pop ||
            service == PS4KernelService::thread_timedjoin ||
-           service == PS4KernelService::np_thread_create || service == PS4KernelService::np_cond_timedwait;
+           service == PS4KernelService::np_thread_create || service == PS4KernelService::np_cond_timedwait ||
+           service == PS4KernelService::thread_suspend || service == PS4KernelService::thread_resume ||
+           service == PS4KernelService::thread_get_context;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends

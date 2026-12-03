@@ -311,6 +311,13 @@ constexpr Binding bindings[] = {
     {"pthread_mutexattr_setkind_np", "J9rlRuQ8H5s", PS4KernelService::mutexattr_settype},
     {"pthread_mutexattr_getkind_np", "U6SNV+RnyLQ", PS4KernelService::mutexattr_kind, "libkernel", true},
     {"pthread_timedjoin_np", "PkS44IGrDkM", PS4KernelService::thread_timedjoin},
+    // Garbage collectors' stop-the-world (Mono, Boehm): see GuestControls.
+    {"pthread_suspend_user_context_np", "cfjAjVTFG6A", PS4KernelService::thread_suspend},
+    {"pthread_resume_user_context_np", "QRdE7dBfNks", PS4KernelService::thread_resume},
+    {"pthread_get_user_context_np", "YkGOXpJEtO8", PS4KernelService::thread_get_context},
+    {"pthread_suspend_np", "4e9dMKt+UYA", PS4KernelService::thread_suspend},
+    {"pthread_resume_np", "BYM3L--ojzI", PS4KernelService::thread_resume},
+    {"pthread_attr_setcreatesuspend_np", "Q2y5IqSDZGs", PS4KernelService::succeed},
     {"__pthread_cleanup_push_imp", "1xvtUVx1-Sg", PS4KernelService::cleanup_push},
     {"__pthread_cleanup_pop_imp", "iWsFlYMf3Kw", PS4KernelService::cleanup_pop},
     {"pthread_cleanup_push", "4ZeZWcMsAV0", PS4KernelService::cleanup_push},
