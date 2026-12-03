@@ -81,7 +81,9 @@ private:
         std::uint64_t pc = 0;
         const GCNInstruction* instruction = nullptr; // Stable across hash table rehashes.
     };
-    static constexpr std::size_t slots = 128;
+    // A draw's programs together (CoD: about 540 instructions with the fetch
+    // shader) fit without evicting one another; 128 sent most fetches to the map.
+    static constexpr std::size_t slots = 2048;
     static std::size_t slot(std::uint64_t pc) {
         // Fold high bits so programs with aligned entry points use different slots.
         return ((pc >> 2) ^ (pc >> 8) ^ (pc >> 15)) & (slots - 1);
@@ -241,6 +243,16 @@ public:
             std::uint64_t next = pc + 4ull * i.size;
             bool ended = false;
             if (!execute(i, pc, next, ended)) {
+                // A later skip in a lenient run: counted, its message not built
+                // (memory failures still end the run below).
+                if (lenient && !ended && !first.empty() &&
+                    (error.empty() || (error.rfind("unread", 0) != 0 && error.rfind("unwrit", 0) != 0 &&
+                                       error.rfind("undecodable", 0) != 0 && error.rfind("image resource register range", 0) != 0))) {
+                    error.clear();
+                    ++skipped;
+                    pc = pc + 4ull * i.size;
+                    continue;
+                }
                 if (error.empty()) error = "unsupported " + gcnMnemonic(i);
                 char at[32]; std::snprintf(at, sizeof at, " at 0x%llx", (unsigned long long)pc);
                 error += at;
@@ -540,6 +552,34 @@ private:
 
     // ---- vector ALU ----
     // VOPC, VOP2 and VOP1 are normalized to their VOP3 opcode numbers.
+    // What a vector opcode's name says (VOP3 numbering: VOPC 0-255, VOP2
+    // 256-319, VOP3 320-383, VOP1 384 and up), worked out once: building the
+    // name for every instruction run was a sixth of CoD's resource scans.
+    struct VectorTraits { bool valid = false, floatIn = false, floatOut = false; };
+    static const VectorTraits& vectorTraits(unsigned op) {
+        static const std::array<VectorTraits, 640> table = [] {
+            std::array<VectorTraits, 640> t{};
+            for (unsigned n = 0; n < t.size(); ++n) {
+                GCNInstruction i{};
+                if (n < 256) { i.encoding = GCNEncoding::vopc; i.opcode = std::uint16_t(n); }
+                else if (n < 320) { i.encoding = GCNEncoding::vop2; i.opcode = std::uint16_t(n - 256); }
+                else if (n < 384) { i.encoding = GCNEncoding::vop3; i.opcode = std::uint16_t(n); }
+                else { i.encoding = GCNEncoding::vop1; i.opcode = std::uint16_t(n - 384); }
+                const std::string name = gcnMnemonic(i);
+                if (name.empty()) continue;
+                const bool floatIn = gcn_detail::endsWith(name, "_f32");
+                t[n].valid = true;
+                t[n].floatIn = floatIn;
+                t[n].floatOut = (floatIn && name.compare(0, 5, "v_cmp") != 0 && name != "v_cvt_u32_f32" &&
+                                 name != "v_cvt_i32_f32" && name != "v_cvt_pkrtz_f16_f32" && name != "v_cvt_flr_i32_f32" &&
+                                 name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32") ||
+                                name.compare(0, 10, "v_cvt_f32_") == 0;
+            }
+            return t;
+        }();
+        static const VectorTraits none{};
+        return op < table.size() ? table[op] : none;
+    }
     bool vector(const GCNInstruction& i) {
         unsigned op, dst, src[3] = {0, 0, 0};
         unsigned abs = 0, neg = 0, omod = 0, sdst = vcc;
@@ -558,13 +598,9 @@ private:
             if (op < 256) sdst = dst;
             break;
         }
-        const std::string name = gcnMnemonic(i);
-        if (name.empty()) return false;
-        const bool floatIn = gcn_detail::endsWith(name, "_f32");
-        const bool floatOut = (floatIn && name.compare(0, 5, "v_cmp") != 0 && name != "v_cvt_u32_f32" &&
-                               name != "v_cvt_i32_f32" && name != "v_cvt_pkrtz_f16_f32" && name != "v_cvt_flr_i32_f32" &&
-                               name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32") ||
-                              name.compare(0, 10, "v_cvt_f32_") == 0;
+        const VectorTraits& traits = vectorTraits(op);
+        if (!traits.valid) return false;
+        const bool floatIn = traits.floatIn, floatOut = traits.floatOut;
         auto operand = [&](unsigned n, unsigned lane) {
             std::uint32_t x = source(src[n], lane, i);
             if (floatIn) { if ((abs >> n) & 1) x &= 0x7fffffffu; if ((neg >> n) & 1) x ^= 0x80000000u; }
@@ -609,8 +645,10 @@ private:
         std::uint64_t carry = 0;
         const std::uint64_t carryIn = (op >= 296 && op <= 298) ? (vop3 ? scalar64(src[2], i) : vccMask()) : 0;
         const std::uint64_t select = op == 256 ? (vop3 ? scalar64(src[2], i) : vccMask()) : 0;
-        std::array<std::uint32_t, 64> results{};
-        std::array<std::uint32_t, 64> high{};
+        // Written for every active lane before the second loop reads it (high:
+        // by the two wide opcodes only); zeroing 512 bytes per instruction was
+        // a quarter of this function in CoD's resource scans.
+        std::array<std::uint32_t, 64> results, high;
         const bool wide = op == 374 || op == 375;
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
