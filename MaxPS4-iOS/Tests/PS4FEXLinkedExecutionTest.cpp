@@ -198,6 +198,44 @@ static int suspend_test(bool hle) {
     }
     return 0;
 }
+// The main thread suspended by a child: the same checks, on the main
+// thread's context (R14 it set, RSP on its stack, RIP in its loop in JIT
+// code), its count frozen while suspended.
+static int suspend_main_test(bool hle) {
+    uint64_t loop=0, loop_size=0;
+    auto app = orbis_execution::make_general_suspend_main_app(hle,&loop,&loop_size);
+    const maxps4_orbis_module modules[] = {
+        {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+    maxps4_fex_engine* process = nullptr;
+    CHECK(maxps4_fex_engine_open(&process)==0);
+    char diagnostic[512]{};
+    uint64_t relocation=0;
+    const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+    if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+    CHECK(prepared==0);
+    CHECK(maxps4_fex_engine_initialize(process)==0);
+    for (int repeat=0;repeat<2;++repeat) {
+        uint64_t observed=99, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        uint8_t counts[16]{}, context[0x500]{};
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_counts+relocation,counts,sizeof counts)==0);
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_context+relocation,context,sizeof context)==0);
+        const uint64_t before=value(counts), after=value(counts+8);
+        const uint64_t r14=value(context+0x40+112), rip=value(context+0x40+160), rsp=value(context+0x40+184);
+        std::printf("general suspend main (%s): run=%d status=%d count %llu/%llu r14=0x%llx rip=0x%llx (loop 0x%llx) rsp=0x%llx\n",
+            hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,
+            (unsigned long long)r14,(unsigned long long)rip,(unsigned long long)(loop+relocation),(unsigned long long)rsp);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==0);
+        CHECK(before==after && r14==0x1122334455667788ull && rsp && rip);
+        if (!hle) CHECK(rip>=loop+relocation && rip<loop+relocation+loop_size);
+    }
+    std::puts(hle ? "PASS general main thread suspended by a child around HLE calls -> context (R14, RSP) -> count frozen -> resumed" :
+                    "PASS general main thread suspended by a child in JIT code -> context (R14, RIP in its loop, RSP) -> count frozen -> resumed");
+    maxps4_fex_engine_close(process);
+    return 0;
+}
 int main(int argc, char** argv) {
     using namespace ps4_linked_test;
     // CI logs go to a file: keep every line written before a crash or a kill.
@@ -642,6 +680,7 @@ int main(int argc, char** argv) {
         maxps4_fex_engine_close(process);
     }
     CHECK(suspend_test(true)==0); // stopped around HLE calls: also under the VIXL simulator
+    CHECK(suspend_main_test(true)==0);
     {
         // pthread_cleanup_pop(1) through FEX: the thunk's RET goes to the
         // handler (argument in RDI), whose RET comes back after the call.
@@ -1101,6 +1140,7 @@ int main(int argc, char** argv) {
         maxps4_fex_engine_close(process);
     }
     CHECK(suspend_test(false)==0); // stopped in JIT code: needs signals
+    CHECK(suspend_main_test(false)==0);
     for (int spins = 0; spins < 2; ++spins) {
         // The entry hands off with scePthreadExit (the worker carries on), or
         // spins (the worker's exit function stops it): both exit with 77.

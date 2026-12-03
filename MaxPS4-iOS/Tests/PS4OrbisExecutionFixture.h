@@ -698,6 +698,69 @@ inline std::vector<uint8_t> make_general_timedjoin_app() {
     put(b,0x300+(invalid-data)+8,2000000000ull); put(b,0x300+(far-data),0x7fffffffull);
     return b;
 }
+// The main thread suspended by a child (a collector on its own thread): the
+// entry stores its scePthreadSelf, starts the child, sets R14 and counts
+// (calling scePthreadSelf at every turn with `hle`) until the child is done.
+// The child suspends it, reads its context, samples the count around a spin,
+// resumes it, waits for it to count again, and stores 0 or the failing
+// call's error, which the entry exits with after joining it.
+inline std::vector<uint8_t> make_general_suspend_main_app(bool hle, uint64_t* loop_out, uint64_t* loop_size) {
+    auto b=make_kernel_app();
+    use_libkernel_imports(b,{"6UgtwV+0zb4","onNY9Byn-W8","cfjAjVTFG6A","QRdE7dBfNks","YkGOXpJEtO8","aI+OeCz8xrQ"});
+    using orbis_fixture::put;
+    constexpr uint64_t main_id=data+0x40, handle=data+0x48, flag=data+0x50, done=data+0x54, result=data+0x70;
+    std::vector<uint8_t> code; std::vector<size_t> failures, child_failures;
+    auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
+    auto imm=[&](uint64_t v,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(v>>(8*n))); };
+    auto rip=[&](std::initializer_list<uint8_t> op,uint64_t target,size_t tail=0) {
+        emit(op); imm(target-(entry+code.size()+4+tail),4);
+    };
+    auto check=[&](std::vector<size_t>& list) { emit({0x85,0xc0,0x0f,0x85}); list.push_back(code.size()); imm(0,4); };
+    auto wait_nonzero=[&](uint64_t at) {
+        const size_t back=code.size();
+        rip({0x83,0x3d},at,1); imm(0,1); emit({0x74}); imm(uint8_t(back-(code.size()+1)),1);
+    };
+    emit({0x53,0x48,0x89,0xf3});                                   // PUSH RBX; MOV RBX,RSI (exit)
+    rip({0xc7,0x05},flag,4); imm(0,4); rip({0xc7,0x05},done,4); imm(0,4);
+    rip({0xc7,0x05},result,4); imm(0,4);
+    rip({0xff,0x15},data+0x28); rip({0x48,0x89,0x05},main_id);     // main_id = scePthreadSelf()
+    rip({0x48,0x8d,0x3d},handle); emit({0x31,0xf6}); rip({0x48,0x8d,0x15},0); const size_t child_ref=code.size()-4;
+    emit({0x31,0xc9,0x45,0x31,0xc0}); rip({0xff,0x15},data); check(failures); // scePthreadCreate
+    emit({0x49,0xbe}); imm(0x1122334455667788ull,8);              // MOV R14,imm64
+    rip({0xc7,0x05},flag,4); imm(1,4);                             // counting from now on
+    const size_t loop=code.size();
+    rip({0x48,0xff,0x05},suspend_count);                           // INC QWORD [count]
+    if (hle) rip({0xff,0x15},data+0x28);                           // CALL [scePthreadSelf]
+    rip({0x83,0x3d},done,1); imm(0,1); emit({0x74}); imm(uint8_t(loop-(code.size()+1)),1);
+    const size_t loop_end=code.size();
+    rip({0x48,0x8b,0x3d},handle); emit({0x31,0xf6}); rip({0xff,0x15},data+8); check(failures); // join
+    rip({0x8b,0x3d},result); emit({0xff,0xd3,0xf4});               // exit(result)
+    const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
+    for(size_t at:failures) put(code,at,fail-(at+4),4);
+    // The child.
+    const size_t child=code.size(); put(code,child_ref,child-(child_ref+4),4);
+    emit({0x53});                                                  // PUSH RBX (aligned calls)
+    wait_nonzero(flag);
+    rip({0x48,0x8b,0x3d},main_id); rip({0xff,0x15},data+0x10); check(child_failures); // suspend(main)
+    rip({0x48,0x8b,0x3d},main_id); rip({0x48,0x8d,0x35},suspend_context); rip({0xff,0x15},data+0x20); check(child_failures);
+    rip({0x48,0x8b,0x05},suspend_count); rip({0x48,0x89,0x05},suspend_counts);
+    emit({0xb9}); imm(hle ? 0x100000 : 0x4000000,4); emit({0xff,0xc9,0x75,0xfc});
+    rip({0x48,0x8b,0x05},suspend_count); rip({0x48,0x89,0x05},suspend_counts+8);
+    rip({0x48,0x8b,0x3d},main_id); rip({0xff,0x15},data+0x18); check(child_failures); // resume(main)
+    const size_t again=code.size();
+    rip({0x48,0x8b,0x05},suspend_count); rip({0x48,0x3b,0x05},suspend_counts+8);
+    emit({0x74}); imm(uint8_t(again-(code.size()+1)),1);
+    rip({0xc7,0x05},done,4); imm(1,4); emit({0x31,0xc0,0x5b,0xc3}); // done = 1; return 0
+    const size_t child_fail=code.size();
+    rip({0x89,0x05},result); rip({0xc7,0x05},done,4); imm(1,4); emit({0x5b,0xc3}); // result = EAX; done = 1
+    for(size_t at:child_failures) put(code,at,child_fail-(at+4),4);
+    if (loop_out) *loop_out=entry+loop;
+    if (loop_size) *loop_size=loop_end-loop;
+    b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
+    put(b,64+8,0xc00); put(b,64+32,code.size()); put(b,64+40,code.size());
+    put(b,64+56+40,0x800); // the context (0x500 bytes) at data+0x100
+    return b;
+}
 // One child thread that never returns. With `fault` it loads from address 0
 // while the entry waits in scePthreadJoin; otherwise it spins forever and the
 // entry exits at once with scePthreadCreate's result (0).
