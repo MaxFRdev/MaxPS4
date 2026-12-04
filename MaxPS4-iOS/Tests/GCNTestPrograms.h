@@ -563,7 +563,11 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
             if (typed) drawFormat(dfmt, nfmt);
             const bool format = op <= 3;
             const unsigned count = format ? op + 1 : op == 13 ? 2 : op == 14 ? 4 : op == 15 ? 3 : 1;
-            const unsigned mode = random.below(4), inst = random.below(256), soffset = 128 + random.below(65);
+            // GPU form: aligned to the access (a Metal device pointer read at an
+            // unaligned address gives the aligned word; games align theirs).
+            const unsigned mode = random.below(4);
+            unsigned inst = random.below(256), soffset = 128 + random.below(65);
+            if (gpu) { inst &= op == 8 || op == 9 ? 0xffu : op == 10 || op == 11 ? 0xfeu : 0xfcu; soffset = 128 + 4 * ((soffset - 128) / 4); }
             const bool idxen = mode & 1, offen = mode & 2;
             const unsigned vaddr = offen && !idxen ? 18 : 17;
             const bool floatsLoaded = format && floatValues(dfmt, nfmt);
