@@ -828,6 +828,7 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         noteInto(address, line);
     } else {
         std::uint64_t failedAddress = address;
+        ++guestWrites_;
         if (writeGuest_(address, fill->second.contents, bytes, &failedAddress) != 0) return false;
         writebackBytes += bytes;
         // Copies taken for this command buffer predate the fill.
@@ -1148,6 +1149,7 @@ bool PM4MetalRenderer::writebackGuestWrites() {
             page = last + 1;
         }
     }
+    if (!runs.empty()) ++guestWrites_;
     for (const auto& write : runs) {
         const auto* source = static_cast<const std::uint8_t*>(write.buffer.contents) + write.offset;
         writebackBytes += write.size;
@@ -1785,8 +1787,21 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (wanted) { --encodedDraws; return false; }
         }
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
+        // The previous draw's copy when it read the same small ranges (a
+        // mesh drawn again, a material's constants), in this command buffer,
+        // with no guest write since: no new buffer, no copy.
+        bool reuse = total && lastCopy_.commands == commands && lastCopy_.writes == guestWrites_ && lastCopy_.total == total;
+        if (reuse) {
+            std::size_t n = 0;
+            for (std::size_t k = 0; k < ranges.size() && reuse; ++k) {
+                if (own[k]) continue;
+                reuse = n < lastCopy_.ranges.size() && lastCopy_.ranges[n].base == ranges[k].base && lastCopy_.ranges[n].size == ranges[k].size;
+                ++n;
+            }
+            reuse = reuse && n == lastCopy_.ranges.size();
+        }
         if (total) {
-            memory = uploadBuffer(total, commands);
+            memory = reuse ? lastCopy_.memory : uploadBuffer(total, commands);
         } else {
             // The shader still declares buffer(0) and its unused slots, even
             // when all valid reads go to shared ranges or there are no reads.
@@ -1813,9 +1828,16 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 drawState.ranges[3 * k + 2] = std::uint64_t(++slotsUsed) << 48 | shared.offset;
                 continue;
             }
+            if (reuse) continue; // already there, from the previous draw
             // An unreadable range stays zero rather than exposing anything else.
             Stopwatch watch{copyMs};
             copyGuest(ranges[k].base, bytes + drawState.ranges[3 * k + 2], ranges[k].size);
+        }
+        if (reuse) ++copiesReused;
+        else if (total) {
+            lastCopy_.commands = commands; lastCopy_.memory = memory; lastCopy_.writes = guestWrites_; lastCopy_.total = total;
+            lastCopy_.ranges.clear();
+            for (std::size_t k = 0; k < ranges.size(); ++k) if (!own[k]) lastCopy_.ranges.push_back(ranges[k]);
         }
         drawState.rangeCount = std::uint32_t(ranges.size());
         lastRanges = drawState.rangeCount;

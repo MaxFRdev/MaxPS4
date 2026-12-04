@@ -164,6 +164,7 @@ public:
     // engine's dumps): copies of it taken earlier in this command buffer for
     // later draws are stale.
     void guestWritten(std::uint64_t address, std::uint64_t size) {
+        if (size) ++guestWrites_;
         if (!size || shared_.empty()) return;
         for (auto it = shared_.begin(); it != shared_.end();)
             it = it->first.first < address + size && address < it->first.first + it->first.second ? shared_.erase(it) : std::next(it);
@@ -241,6 +242,7 @@ public:
     unsigned nativeArgumentsShared = 0; // draws reusing the previous draw's native argument buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
+    unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
     // set, a large range holding a T# is a no-copy buffer over them: the GPU
@@ -620,6 +622,19 @@ private:
     // buffers (buffer(5) up), copied once per command buffer: the draws of a
     // submission sampling one atlas share its copy.
     static constexpr unsigned slotCount = 6;
+    // Guest memory written by the command stream or the renderer (DMA_DATA,
+    // fills, compute results written back): a count, so that a copy taken
+    // before tells it may be stale.
+    std::uint64_t guestWrites_ = 0;
+    // The last draw's copy of its small ranges (those not in a shared
+    // buffer), in this command buffer: a draw reading the same ranges, with
+    // no guest write since, binds it instead of copying them again.
+    struct LastCopy {
+        id<MTLCommandBuffer> commands = nil;
+        id<MTLBuffer> memory = nil;
+        std::uint64_t writes = 0, total = 0;
+        std::vector<PM4Range> ranges;
+    } lastCopy_;
     static constexpr std::uint64_t sharedRangeBytes = 1ull << 20;
     struct Shared { id<MTLBuffer> buffer; std::uint64_t offset; }; // the range's first byte in `buffer`
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;
