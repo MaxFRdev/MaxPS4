@@ -331,10 +331,13 @@ int main() {
         }
         std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division, byte VALU and loads, 64-bit compares, s_movrels/d, 64-bit floats");
         // Random ALU programs (GCNTestPrograms.h), compiled as the app compiles
-        // (safe math), 32 threads against an interpreter wave. Integer results
-        // are exact; float ones also equal when both are NaN, or both zero or
-        // denormal (the GPU may flush denormals; the zero sign of an equal
-        // min/max is the GPU's own). Every program runs; failures are listed.
+        // (safe math), 32 threads against an interpreter wave, in their GPU
+        // form (no instruction telling -0 from +0 or a denormal from zero).
+        // Integer results are exact; float ones also equal when both are NaN,
+        // or both zero or denormal (the GPU may flush denormals; the zero sign
+        // of an equal min/max is the GPU's own: program 3 stored -0 through
+        // v_cvt_pkrtz_f16_f32 where the GPU had +0). Every program runs;
+        // failures are listed.
         MTLCompileOptions* safe = [MTLCompileOptions new];
         if (@available(macOS 15.0, iOS 18.0, *)) safe.mathMode = MTLMathModeSafe;
         else {
@@ -343,10 +346,39 @@ int main() {
             safe.fastMathEnabled = NO;
 #pragma clang diagnostic pop
         }
+        { // What this GPU does where GCN's rules are its own (printed, not checked):
+          // min/max of equal zeros (GCN: -0 below +0), denormals (flushed?).
+            const char* probe =
+                "#include <metal_stdlib>\nusing namespace metal;\n"
+                "kernel void probe(device uint* io [[buffer(0)]], uint i [[thread_position_in_grid]]) {\n"
+                "    if (i != 0u) return;\n"
+                "    float pz = as_type<float>(io[0]), nz = as_type<float>(io[1]), dn = as_type<float>(io[2]), one = as_type<float>(io[3]);\n"
+                "    io[4] = as_type<uint>(fmin(pz, nz)); io[5] = as_type<uint>(fmin(nz, pz));\n"
+                "    io[6] = as_type<uint>(fmax(pz, nz)); io[7] = as_type<uint>(fmax(nz, pz));\n"
+                "    io[8] = as_type<uint>(dn * one); io[9] = dn > 0.0f ? 1u : 0u; io[10] = as_type<uint>(dn + dn);\n"
+                "    io[11] = as_type<uint>(fmin(fmax(nz, 0.0f), 1.0f)); io[12] = as_type<uint>(saturate(nz));\n"
+                "}\n";
+            id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:probe] options:safe error:&error];
+            id<MTLComputePipelineState> pipeline = library ? [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"probe"] error:&error] : nil;
+            if (pipeline) {
+                const std::uint32_t in[16] = {0x00000000u, 0x80000000u, 0x00400000u, 0x3f800000u};
+                id<MTLBuffer> io = [device newBufferWithBytes:in length:sizeof in options:MTLResourceStorageModeShared];
+                id<MTLCommandBuffer> run = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
+                [stage setComputePipelineState:pipeline];
+                [stage setBuffer:io offset:0 atIndex:0];
+                [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+                [stage endEncoding]; [run commit]; [run waitUntilCompleted];
+                const auto* o = static_cast<const std::uint32_t*>(io.contents);
+                std::printf("INFO Metal float rules: fmin(+0,-0) %08x fmin(-0,+0) %08x fmax(+0,-0) %08x fmax(-0,+0) %08x | "
+                            "denormal*1 %08x, >0 %u, +itself %08x | clamp(-0) %08x saturate(-0) %08x\n",
+                            o[4], o[5], o[6], o[7], o[8], o[9], o[10], o[11], o[12]);
+            } else std::printf("INFO Metal float rules: probe not built: %s\n", error.localizedDescription.UTF8String);
+        }
         unsigned failed = 0;
         for (unsigned n = 0; n < randomPrograms; ++n) {
             Arena expected, actual;
-            loadRandomCS(expected, n); loadRandomCS(actual, n);
+            loadRandomCS(expected, n, randomCount, true); loadRandomCS(actual, n, randomCount, true);
             GCNWave wave(expected.memory, 32);
             for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
             for (unsigned lane = 0; lane < 32; ++lane) wave.v(0, lane) = lane;

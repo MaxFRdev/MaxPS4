@@ -378,7 +378,12 @@ struct RandomBits {
     std::uint32_t smallFloat() { return bits(float(std::int32_t(next()) >> 20) / 64.0f); }
 };
 // limit: the first instructions only (to find the one a mismatch starts at).
-inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount) {
+// gpu: no float instruction whose result tells -0 from +0 or a denormal from
+// zero (v_cvt_pkrtz_f16_f32, v_cvt_f16_f32, v_cmp_class_f32, v_frexp_*,
+// v_fract_f32): GPUs order equal zeros in min/max and flush denormals their
+// own way, which the float comparison allows but these would carry into
+// integers and masks. Each is replaced by one of the same register classes.
+inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount, bool gpu = false) {
     const bool floats = randomFloats(program);
     RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull};
     std::vector<std::uint32_t> code;
@@ -470,8 +475,15 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
             if (literal) code.push_back(value);
             return;
         }
-        const Op& o = floats ? floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]
-                             : integerOps[random.below(sizeof integerOps / sizeof integerOps[0])];
+        const Op* drawn = floats ? &floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]
+                                 : &integerOps[random.below(sizeof integerOps / sizeof integerOps[0])];
+        static const Op toInteger = {391, 1, 1, 0}, toFloat = {417, 1, 1, 1}, less = {1, 2, 1, 0}; // cvt_u32_f32, trunc, cmp_lt
+        if (gpu && floats) {
+            if (drawn->op == 303 || drawn->op == 394 || drawn->op == 447) drawn = &toInteger;
+            else if (drawn->op == 448 || drawn->op == 416) drawn = &toFloat;
+            else if (drawn->op == 136) drawn = &less;
+        }
+        const Op& o = *drawn;
         const bool compare = o.op < 256, wide = o.op == 374 || o.op == 375, pairs = compare && o.op >= 160;
         const bool carryIn = o.op >= 296 && o.op <= 298, carry = o.op >= 293 && o.op <= 298, select = o.op == 256;
         const bool floatValues = o.floatOut || (o.floatIn && o.op < 256) || o.op == 256 || o.op == 385; // select and move: floats
