@@ -360,6 +360,9 @@ constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000, randomSourc
 #ifndef GCN_RANDOM_PROGRAMS
 #define GCN_RANDOM_PROGRAMS 16 // more for a longer search: -DGCN_RANDOM_PROGRAMS=1000 on both stages
 #endif
+#ifndef GCN_RANDOM_SEED
+#define GCN_RANDOM_SEED 0 // other programs of the same kinds: -DGCN_RANDOM_SEED=n on both stages
+#endif
 constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 30;
 // Words 22-29 of a compute program's record: its image probes (22-25 a load,
 // 26-29 a sample, which filtering arithmetic may round its own way).
@@ -419,7 +422,7 @@ struct RandomBits {
 // exports MRT0-5 instead of stores (v1..v12, s16..s24 copies, the VCC bit).
 inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount, bool gpu = false, bool pixel = false) {
     const bool floats = randomFloats(program);
-    RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull};
+    RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull + std::uint64_t(GCN_RANDOM_SEED) * 0x9e3779b97f4a7c15ull};
     std::vector<std::uint32_t> code;
     constexpr unsigned vcc = 106, lit = 255;
     auto vop2 = [&](unsigned op, unsigned dst, unsigned src0, unsigned vsrc1) { code.push_back(op << 25 | dst << 17 | (vsrc1 - 256) << 9 | src0); };
