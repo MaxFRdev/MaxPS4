@@ -345,7 +345,7 @@ int main() {
     // word equal (two NaNs count as equal).
     for (unsigned n = 0; n < randomPrograms; ++n) {
         Arena memory, interpreted;
-        loadRandomCS(interpreted, n);
+        loadRandomCS(interpreted, n); loadRandomCS(memory, n); // the data the programs load too
         GCNWave wave(interpreted.memory, 64);
         for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
         for (unsigned lane = 0; lane < 64; ++lane) wave.v(0, lane) = lane;

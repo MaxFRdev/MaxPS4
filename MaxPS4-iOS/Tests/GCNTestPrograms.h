@@ -356,7 +356,7 @@ inline std::array<std::uint32_t, 8> loadIntegerImageCS(Arena& arena, IntegerImag
 // keep per-lane values to read (integer programs: two hashes and the lane
 // id; float ones: a hash, then two floats), so that the lanes stay apart.
 // Each lane stores v1..v12, s16..s24 and its VCC bit to its record.
-constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000;
+constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000, randomSource = 0x17000; // source: 4 KiB the programs load
 #ifndef GCN_RANDOM_PROGRAMS
 #define GCN_RANDOM_PROGRAMS 16 // more for a longer search: -DGCN_RANDOM_PROGRAMS=1000 on both stages
 #endif
@@ -420,6 +420,49 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         vop1(6, 15, 256);                                      // v_cvt_f32_u32 v15, v0
     }
     for (unsigned k = 16; k <= 23; ++k) { code.push_back(0xbe800000u | k << 16 | 3u << 8 | lit); code.push_back(floats ? random.smallFloat() : random.next()); }
+    // Loads: 4 KiB of random bytes at randomSource, read through a V# in
+    // s[0:3] (stride, record count, DST_SEL, formats drawn per program),
+    // with index v17 = lane & 15 and offset v18 = 4 * v17. A format's values
+    // are floats (UNORM/SNORM/SCALED, 16- and 32-bit or packed FLOAT) or
+    // integers (UINT/SINT, raw bytes): float programs put each in its class.
+    // GPU form: no UNORM/SNORM (a division the GPU may round its own way)
+    // and, in float programs, no raw 32-bit float (denormals and NaNs).
+    for (unsigned k = 0; k < 4096; k += 4) arena.put(randomSource + k, random.next());
+    auto layout = [](unsigned dfmt) { // channels, bits per channel (0: packed in one dword)
+        switch (dfmt) {
+        case 1: return std::pair<unsigned, unsigned>{1, 8};  case 2: return std::pair<unsigned, unsigned>{1, 16};
+        case 3: return std::pair<unsigned, unsigned>{2, 8};  case 4: return std::pair<unsigned, unsigned>{1, 32};
+        case 5: return std::pair<unsigned, unsigned>{2, 16}; case 10: return std::pair<unsigned, unsigned>{4, 8};
+        case 11: return std::pair<unsigned, unsigned>{2, 32}; case 12: return std::pair<unsigned, unsigned>{4, 16};
+        case 13: return std::pair<unsigned, unsigned>{3, 32}; case 14: return std::pair<unsigned, unsigned>{4, 32};
+        default: return std::pair<unsigned, unsigned>{dfmt == 9 ? 4u : 3u, 0u};
+        }
+    };
+    static const unsigned dfmts[] = {1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14};
+    auto drawFormat = [&](unsigned& dfmt, unsigned& nfmt) {
+        dfmt = dfmts[random.below(sizeof dfmts / sizeof dfmts[0])];
+        nfmt = random.below(8);
+        if (gpu && (nfmt == 0 || nfmt == 1 || nfmt == 6)) nfmt = 4;
+        if (gpu && floats && nfmt == 7 && layout(dfmt).second == 32) nfmt = 2;
+    };
+    auto floatValues = [&](unsigned dfmt, unsigned nfmt) {
+        if (nfmt == 4 || nfmt == 5) return false;
+        return nfmt != 7 || layout(dfmt).second != 8;
+    };
+    unsigned sourceDfmt, sourceNfmt;
+    drawFormat(sourceDfmt, sourceNfmt);
+    {
+        static const unsigned strides[] = {0, 4, 8, 12, 16, 32, 64};
+        static const unsigned selects[] = {0, 1, 4, 5, 6, 7};
+        const unsigned stride = strides[random.below(7)];
+        const unsigned records = stride ? 4 + random.below(60) : 64 + random.below(4032);
+        unsigned select = 0;
+        for (unsigned c = 0; c < 4; ++c) select |= selects[random.below(6)] << (3 * c);
+        const std::uint32_t words[4] = {std::uint32_t(randomSource), stride << 16, records, select | sourceNfmt << 12 | sourceDfmt << 15};
+        for (unsigned k = 0; k < 4; ++k) { code.push_back(0xbe800000u | k << 16 | 3u << 8 | lit); code.push_back(words[k]); }
+    }
+    vop2(27, 17, 143, 256);                                    // v_and_b32 v17, 15, v0
+    vop2(26, 18, 130, 273);                                    // v_lshlrev_b32 v18, 2, v17
     // A source: mostly a VGPR, else one SGPR per instruction (s8..s23, the
     // float set s16..s23), an inline constant or (when allowed) a literal.
     struct Source { bool sgpr = false, literal = false; std::uint32_t value = 0; };
@@ -471,6 +514,11 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
             auto pair = [&]() -> unsigned { return random.chance(85) ? 8 + 2 * random.below(8) : 128 + random.below(81); };
             bool literal = false; std::uint32_t value = 0;
             const unsigned kind = random.below(100);
+            if (kind < 6) { // s_buffer_load_dword/x2/x4 through s[0:3] (a constant offset in dwords)
+                const unsigned op = 8 + random.below(3), d = op == 8 ? 16 + random.below(8) : op == 9 ? 16 + 2 * random.below(4) : 16 + 4 * random.below(2);
+                code.push_back(0xc0000000u | op << 22 | d << 15 | 0x100u | random.below(64));
+                return;
+            }
             if (kind < 15) { // s_cmp_*_i32/u32, s_bitcmp0/1_b32 and _b64
                 const unsigned op = random.below(16);
                 const unsigned a = op >= 14 ? pair() : ssrc(literal, value);
@@ -505,6 +553,24 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
                 sop2(op, 16 + random.below(8), a, b);
             }
             if (literal) code.push_back(value);
+            return;
+        }
+        if (random.chance(8)) { // a buffer load (MUBUF) or typed buffer load (MTBUF) from randomSource
+            const bool typed = random.chance(30);
+            static const unsigned untyped[] = {0, 1, 2, 3, 8, 9, 10, 11, 12, 13, 14, 15};
+            const unsigned op = typed ? random.below(4) : untyped[random.below(12)];
+            unsigned dfmt = sourceDfmt, nfmt = sourceNfmt;
+            if (typed) drawFormat(dfmt, nfmt);
+            const bool format = op <= 3;
+            const unsigned count = format ? op + 1 : op == 13 ? 2 : op == 14 ? 4 : op == 15 ? 3 : 1;
+            const unsigned mode = random.below(4), inst = random.below(256), soffset = 128 + random.below(65);
+            const bool idxen = mode & 1, offen = mode & 2;
+            const unsigned vaddr = offen && !idxen ? 18 : 17;
+            const bool floatsLoaded = format && floatValues(dfmt, nfmt);
+            const unsigned dst = !floats ? 1 + random.below(13 - count) : floatsLoaded ? 1 + random.below(9 - count) : 9 + random.below(5 - count);
+            code.push_back((typed ? 0xe8000000u | nfmt << 23 | dfmt << 19 | op << 16 : 0xe0000000u | op << 18) |
+                           unsigned(idxen) << 13 | unsigned(offen) << 12 | inst);
+            code.push_back(soffset << 24 | dst << 8 | vaddr);
             return;
         }
         const Op* drawn = floats ? &floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]

@@ -365,7 +365,7 @@ private:
         case GCNEncoding::vop2: case GCNEncoding::vop1: case GCNEncoding::vopc: case GCNEncoding::vop3: return vector(i);
         case GCNEncoding::vintrp: return vintrp(i);
         case GCNEncoding::ds: return ds(i);
-        case GCNEncoding::mubuf: return mubuf(i);
+        case GCNEncoding::mubuf: case GCNEncoding::mtbuf: return mubuf(i);
         case GCNEncoding::mimg: return mimg(i);
         case GCNEncoding::exp: return exportOp(i);
         default: return false;
@@ -1080,7 +1080,10 @@ private:
         const std::uint32_t stride = (d[1] >> 16) & 0x3fff, records = d[2];
         const std::uint32_t soffset = scalar(w1 >> 24, i), instOffset = w & 0xfff;
         const unsigned dst_sel[4] = {d[3] & 7, (d[3] >> 3) & 7, (d[3] >> 6) & 7, (d[3] >> 9) & 7};
-        const unsigned nfmt = (d[3] >> 12) & 7, dfmt = (d[3] >> 15) & 15;
+        // tbuffer_*_format (MTBUF, opcodes 0-7 as MUBUF's format ones): the
+        // instruction's DFMT (bits 19-22) and NFMT (23-25) replace the V#'s.
+        const bool typed = i.encoding == GCNEncoding::mtbuf;
+        const unsigned nfmt = typed ? (w >> 23) & 7 : (d[3] >> 12) & 7, dfmt = typed ? (w >> 19) & 15 : (d[3] >> 15) & 15;
         const unsigned op = i.opcode;
         const bool format = op <= 7, store = (op >= 4 && op <= 7) || (op >= 24 && op <= 31);
         unsigned count;

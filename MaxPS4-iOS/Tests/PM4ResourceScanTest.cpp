@@ -53,6 +53,18 @@ int main(int argc, char** argv) {
     assert(ranges.size() == 2);
     assert(ranges[0].base == 0x10c00 && ranges[0].size == 0x230);
     assert(ranges[1].base == 0x12000 && ranges[1].size == 0x1010);
+    { // A typed buffer load (tbuffer_load_format_xyzw, MTBUF: CoD's vertex
+      // programs read their instance data so) names its V#'s whole extent.
+        Arena typed;
+        typed.code(0x1c800, {0xebf32000, 0x80000000, // tbuffer_load_format_xyzw v[0:3], v0, s[0:3], 0 idxen dfmt:14 nfmt:7
+                             0xbf810000});
+        PM4Draw t;
+        t.vs = 0x1c800; t.vsUserCount = 4;
+        t.vsUser[0] = 0x1c900; t.vsUser[1] = 16u << 16; t.vsUser[2] = 4; t.vsUser[3] = 0x77fac; // 4 records of 16 bytes
+        t.indices = {0};
+        const auto found = scanDrawResources(typed.memory, t);
+        assert(found.size() == 1 && found[0].base == 0x1c900 && found[0].size == 64);
+    }
     // A program that faults keeps what it found before; nothing is invented.
     PM4Draw lost = d; lost.vs = 0x40000; lost.ps = 0x40000;
     assert(scanDrawResources(arena.memory, lost).empty());
