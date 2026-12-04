@@ -1709,14 +1709,15 @@ id<MTLSamplerState> PM4MetalRenderer::nativeSampler(const std::array<std::uint32
 // guest bytes it read were the same (PM4ResourceScanner::sameDraw), in this
 // command buffer, with no guest write since: a mesh drawn again, a pass over
 // the same programs and tables.
-const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands) {
-    if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d)) {
+const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel) {
+    if (!pixel) ++scansWithoutPixel;
+    if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d, pixel)) {
         ++scansReused;
         return scanner_.lastRanges();
     }
     Stopwatch watch{scanMs};
     scanCommands_ = commands; scanWrites_ = guestWrites_;
-    return scanner_.scan(d);
+    return scanner_.scan(d, pixel);
 }
 
 bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
@@ -1780,6 +1781,14 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (!state && deferred_) { ++drawsDeferred; return true; } // its pipeline is still being built
     if (!state && untranslated_) { ++untranslatedDraws; return true; }
     if (!state) return false;
+    // The pipeline runs the pixel program (colour, or a discard): else (most
+    // of CoD's draws, depth only) its lane, resources and scalar values are
+    // left out of the scan and the copies.
+    bool pixel = d.colour;
+    if (!pixel && d.ps) {
+        const auto kill = psMayKill_.find(d.ps);
+        pixel = kill == psMayKill_.end() || kill->second;
+    }
     DrawState drawState{};
     id<MTLBuffer> memory = guest_;
     // buffer(5) up: the shared ranges (see sharedRange), else the draw's buffer.
@@ -1787,7 +1796,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     unsigned slotsUsed = 0;
     if (memory) {
         drawState.base = guestBase_; drawState.size = memory.length;
-        if (native_) scanDraw(d, commands); // only for its T#s
+        if (native_) scanDraw(d, commands, pixel); // only for its T#s
     } else {
         // Copies of the ranges this draw's programs read. Each starts at a buffer
         // offset congruent to its guest address modulo 256, so guest alignment
@@ -1795,7 +1804,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // stays aligned for a native texture view.
         // The previous draw's scan when its inputs were the same, in this command
         // buffer, with no guest write since (a mesh drawn again).
-        const auto& scanned = scanDraw(d, commands);
+        const auto& scanned = scanDraw(d, commands, pixel);
         // Memory a compute kernel stored and its results are not back yet
         // (takeFlushWanted): the caller waits for them and encodes this again.
         if (!pendingGuestWrites_.empty()) {
@@ -2045,7 +2054,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // a buffer argument before the test that guards it.
     id<MTLBuffer> siteBuffer = nil;
     bool siteBytes = false;
-    const auto sites = scalarSites_.find(d.ps);
+    const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
     if (sites != scalarSites_.end() && sites->second.words) {
         if (guest_ && !native_) siteTable_.assign(sites->second.words, 0); // Not scanned.
         else scanner_.scalarTable(sites->second.list, sites->second.words, siteTable_);

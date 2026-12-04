@@ -72,14 +72,17 @@ public:
     // Decoded instructions are kept from draw to draw (CoD's missions: 44 us a
     // draw, mostly re-reading and decoding the same programs through the guest
     // memory reader); they are dropped when a program's first words change.
-    const std::vector<PM4Range>& scan(const PM4Draw& d) {
-        checkCode(d.vs); checkCode(d.ps);
+    // `pixel` false: the draw's pipeline runs no pixel program (depth only,
+    // no discard), whose lane, resources and scalar loads are left out.
+    const std::vector<PM4Range>& scan(const PM4Draw& d, bool pixel = true) {
+        checkCode(d.vs);
+        if (pixel) checkCode(d.ps);
         if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
         reads_.clear(); readBytes_.clear(); readsOverflow_ = false;
         logging_ = true;
-        const auto& found = scanDraw(d);
+        const auto& found = scanDraw(d, pixel);
         logging_ = false;
-        last_ = inputs(d);
+        last_ = inputs(d, pixel);
         // A window around the draw's indices depends on all of them.
         lastDraw_ = !indexBoundsUsed_ && !readsOverflow_;
         return found;
@@ -89,9 +92,9 @@ public:
     // (descriptors, tables, constants, the lanes' loads) and its programs'
     // first words are still the same: its results stand for this one. Reads
     // them again, without interpreting anything.
-    bool sameDraw(const PM4Draw& d) {
-        if (!lastDraw_ || !(last_ == inputs(d))) return false;
-        if (!sameCode(d.vs) || !sameCode(d.ps)) return false;
+    bool sameDraw(const PM4Draw& d, bool pixel = true) {
+        if (!lastDraw_ || !(last_ == inputs(d, pixel))) return false;
+        if (!sameCode(d.vs) || (pixel && !sameCode(d.ps))) return false;
         if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32)) return false;
         for (const auto& r : reads_) {
             again_.resize(r.size);
@@ -102,7 +105,9 @@ public:
     }
     const std::vector<PM4Range>& lastRanges() const { return merged_; }
 private:
-    // What a draw's scan depends on, besides guest memory.
+    // What a draw's scan depends on, besides guest memory: without its pixel
+    // lane, nothing of the pixel program (depth passes of one mesh with
+    // different materials share a scan).
     struct Inputs {
         std::uint64_t vs = 0, ps = 0;
         std::array<std::uint32_t, 16> vsUser{}, psUser{};
@@ -114,13 +119,16 @@ private:
                    psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser;
         }
     };
-    static Inputs inputs(const PM4Draw& d) {
+    static Inputs inputs(const PM4Draw& d, bool pixel) {
         Inputs i;
-        i.vs = d.vs; i.ps = d.ps; i.vsUserCount = d.vsUserCount; i.psUserCount = d.psUserCount;
-        std::copy(d.vsUser, d.vsUser + 16, i.vsUser.begin()); std::copy(d.psUser, d.psUser + 16, i.psUser.begin());
+        i.vs = d.vs; i.vsUserCount = d.vsUserCount;
+        std::copy(d.vsUser, d.vsUser + 16, i.vsUser.begin());
         i.first = d.indices.empty() ? 0 : d.indices.front();
-        i.psInputAddr = d.psInputAddr;
-        std::copy(d.scissor, d.scissor + 4, i.scissor.begin());
+        if (pixel) {
+            i.ps = d.ps; i.psUserCount = d.psUserCount; i.psInputAddr = d.psInputAddr;
+            std::copy(d.psUser, d.psUser + 16, i.psUser.begin());
+            std::copy(d.scissor, d.scissor + 4, i.scissor.begin());
+        }
         return i;
     }
     Inputs last_;
@@ -168,7 +176,7 @@ private:
         if (known != heads_.end() || cache_.size() > (1u << 20)) { cache_.clear(); heads_.clear(); }
         heads_[address] = head;
     }
-    const std::vector<PM4Range>& scanDraw(const PM4Draw& d) {
+    const std::vector<PM4Range>& scanDraw(const PM4Draw& d, bool pixel) {
     constexpr std::uint64_t largest = 256ull << 20;
     found_.clear(); merged_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear();
     auto note = [&](std::uint64_t base, std::uint64_t bytes) {
@@ -221,7 +229,9 @@ private:
             vsExports_.push_back(x);
         }
     }
-    {
+    psUserCount_ = 0;
+    psError_.clear();
+    if (pixel) {
         wave.reset();
         wave.resource = note;
         wave.tiledReadsZero = true;

@@ -245,6 +245,7 @@ public:
     unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
+    unsigned scansWithoutPixel = 0; // draws scanned without their pixel program (no fragment function)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
     // set, a large range holding a T# is a no-copy buffer over them: the GPU
@@ -644,7 +645,7 @@ private:
     // with the same scan inputs (PM4ResourceScanner::sameDraw) takes its results.
     id<MTLCommandBuffer> scanCommands_ = nil;
     std::uint64_t scanWrites_ = 0;
-    const std::vector<PM4Range>& scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands);
+    const std::vector<PM4Range>& scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel);
     static constexpr std::uint64_t sharedRangeBytes = 1ull << 20;
     struct Shared { id<MTLBuffer> buffer; std::uint64_t offset; }; // the range's first byte in `buffer`
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;

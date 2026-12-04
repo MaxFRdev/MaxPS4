@@ -92,6 +92,18 @@ int main(int argc, char** argv) {
         again.scan(none);
         assert(!again.sameDraw(d)); // a dispatch's results replaced the draw's
     }
+    { // Without its pixel program (a depth-only pipeline, no discard): the
+      // vertex program's ranges alone, no T# or scalar load of the pixel one,
+      // and a scan shared by depth passes of the mesh with other materials.
+        PM4ResourceScanner depth(arena.memory, true);
+        const auto vertexOnly = depth.scan(d, false);
+        assert(vertexOnly.size() == 1 && vertexOnly[0].base == 0x10c00 && vertexOnly[0].size == 0x230);
+        assert(depth.images().empty() && depth.scalarLoads().empty());
+        PM4Draw other = d; other.ps = 0x10404; other.psUser[0] ^= 1; other.scissor[2] = 4;
+        assert(depth.sameDraw(other, false) && !depth.sameDraw(d, true));
+        const auto all = depth.scan(d, true);
+        assert(all.size() == 2 && !depth.images().empty() && !depth.sameDraw(d, false));
+    }
     // A program that faults keeps what it found before; nothing is invented.
     PM4Draw lost = d; lost.vs = 0x40000; lost.ps = 0x40000;
     assert(scanDrawResources(arena.memory, lost).empty());
