@@ -349,11 +349,14 @@ int main() {
         loadRandomCS(interpreted, n); loadRandomCS(memory, n); // the data the programs load too
         GCNWave wave(interpreted.memory, 64);
         wave.ldsBytes = randomLdsBytes;
+        // LDS starts undefined: two different fillings, so that a word read
+        // before any write tells (the GPU's is whatever was there).
+        wave.lds.assign(16384, 0xdeadbeefu);
         for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
         for (unsigned lane = 0; lane < 64; ++lane) wave.v(0, lane) = lane;
         if (!wave.run(randomCS)) { std::printf("FAIL random program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
         const rt::GCNMemory T = window(memory);
-        std::vector<std::uint32_t> lds(randomLdsBytes / 4, 0);
+        std::vector<std::uint32_t> lds(randomLdsBytes / 4, 0x5eed1234u);
         auto lane = [&](unsigned id) {
             rt::GCNLane L;
             for (unsigned k = 0; k < 16; ++k) L.user[k] = randomSgprs[k];

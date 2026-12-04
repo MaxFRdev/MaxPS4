@@ -363,7 +363,9 @@ constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000, randomSourc
 constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 22;
 inline bool randomFloats(unsigned program) { return program & 1; }
 // Integer programs 4 and 6 of every 8 exchange through LDS (randomLdsBytes),
-// one group of 64 lanes, without branches.
+// one group of 64 lanes; 6 also branches, LDS phases (and their barriers)
+// inside regions and loops: the translation decides each branch for the
+// whole group, so that every lane reaches every barrier.
 inline bool randomShared(unsigned program) { return (program & 5) == 4; }
 constexpr unsigned randomLdsBytes = 2048;
 inline const std::uint32_t randomSgprs[16] = {
@@ -646,7 +648,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     // skipped part leaves this lane's VCC as it was, where the wave's
     // compares clear it), so a compare redefines VCC after each region, and
     // an s_cmp SCC after each outermost one.
-    const bool shared = randomShared(program), branches = (program & 2) != 0 && !shared;
+    const bool shared = randomShared(program), branches = (program & 2) != 0;
     auto branch = [&](unsigned op) { code.push_back(0xbf800000u | op << 16); return code.size() - 1; };
     auto patch = [&](std::size_t at, std::size_t target) { code[at] |= std::uint16_t(std::int16_t(std::ptrdiff_t(target) - std::ptrdiff_t(at) - 1)); };
     auto condition = [&] { // v_cmp_{lt,eq,le,gt,ne,ge} of two lane values into VCC
@@ -657,10 +659,13 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     };
     auto redefine = [&] { code.push_back(0xbf060000u | 17u << 8 | 16u); }; // s_cmp_eq_u32 s16, s17: SCC
     std::function<void(unsigned)> region;
+    std::function<void()> phase; // LDS programs, below
     auto body = [&](unsigned level) {
         const unsigned count = 2 + random.below(9);
         for (unsigned k = 0; k < count && emitted < limit; ++k) {
-            if (level < 2 && random.chance(10)) region(level); else alu(false);
+            if (level < 2 && random.chance(10)) region(level);
+            else if (shared && random.chance(12)) phase();
+            else alu(false);
         }
     };
     region = [&](unsigned level) {
@@ -696,7 +701,8 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     // barriers: a lane writes its own 16 bytes at v19 = 16 * lane (dwords,
     // pairs, bytes, shorts, returning atomics); or reads another lane's at
     // v20 = 16 * (lane ^ m); or all lanes apply one commutative atomic to the
-    // 16 shared words at v21 = 1024 + 4 * (lane & 15), read back after.
+    // 16 shared words at v21 = 1024 + 4 * (lane & 15), read back after (any of
+    // the 32 words from there).
     auto ds = [&](unsigned op, unsigned addr, unsigned data0, unsigned data1, unsigned dst, unsigned off0, unsigned off1 = 0) {
         code.push_back(0xd8000000u | op << 18 | off1 << 8 | off0);
         code.push_back(dst << 24 | data1 << 16 | data0 << 8 | addr);
@@ -706,8 +712,17 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         vop2(26, 19, 132, 256);                                // v_lshlrev_b32 v19, 4, v0
         vop2(27, 21, 143, 256); vop2(26, 21, 130, 277);        // v21 = 4 * (v0 & 15)
         vop2(28, 21, lit, 277); code.push_back(0x400);         // v_or_b32 v21, 0x400, v21
+        // LDS starts undefined (on the GPU as on a PS4; the interpreter's is
+        // zeros): every word a program may read is cleared first, the lanes'
+        // 16 bytes and the 32 words from 1024 (atomics and their read-back).
+        vop1(1, 22, 128); vop1(1, 23, 128);                    // v[22:23] = 0
+        vop2(27, 24, 159, 256); vop2(26, 24, 130, 280);        // v24 = 4 * (v0 & 31)
+        vop2(28, 24, lit, 280); code.push_back(0x400);         // v_or_b32 v24, 0x400, v24
+        ds(77, 19, 22, 0, 0, 0); ds(77, 19, 22, 0, 0, 8);      // ds_write_b64 v19, v[22:23] offset:0 and 8
+        ds(13, 24, 22, 0, 0, 0);                               // ds_write_b32 v24, v22
+        barrier();
     }
-    auto phase = [&] {
+    phase = [&] {
         const unsigned kind = random.below(3), count = 1 + random.below(3);
         if (kind == 0) {
             for (unsigned k = 0; k < count; ++k) {
@@ -747,9 +762,9 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     };
     while (emitted < limit) {
         const unsigned r = branches || shared ? random.below(100) : 100;
-        if (shared) { if (r < 8) phase(); else alu(true); continue; }
-        if (r < 3) { loop(); condition(); redefine(); }
-        else if (r < 9) { region(0); redefine(); }
+        if (shared && r < 8) phase();
+        else if (branches && r < (shared ? 11u : 3u)) { loop(); condition(); redefine(); }
+        else if (branches && r < (shared ? 17u : 9u)) { region(0); redefine(); }
         else alu(true);
     }
     // Results: v1..v12, s16..s23, s24 = SCC, then this lane's VCC bit.
