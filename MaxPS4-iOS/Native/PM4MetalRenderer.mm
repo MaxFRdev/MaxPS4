@@ -179,7 +179,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         // A draw waiting for its pipeline marks it wanted now (the queues' order).
         const auto waiting = async_->pending.find(key);
         if (waiting != async_->pending.end()) {
-            if (waiting->second.wanted) waiting->second.wanted->store(AsyncPipelines::nowNs(), std::memory_order_relaxed);
+            waiting->second.wanted->requestAt(AsyncPipelines::nowNs());
             deferred_ = true; return nil;
         }
         if (async_->refused.count(key)) { deferred_ = true; return nil; }
@@ -341,7 +341,8 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         programs += programWords("PS", d.ps, d.psUser, d.psUserCount);
         programs += "\nSources Metal : " + std::to_string(vertexSource.size()) + " octets (sommets), " + std::to_string(source.size()) + " (pixels)";
         auto async = async_;
-        const AsyncPipelines::Wanted wanted = std::make_shared<std::atomic<std::int64_t>>(AsyncPipelines::nowNs());
+        const auto wanted = std::make_shared<PM4CompilePriority>();
+        wanted->requestAt(AsyncPipelines::nowNs());
         { std::lock_guard<std::mutex> lock(async->mutex);
           async->pending[key] = {std::chrono::steady_clock::now(), "MSL compilation", std::move(programs), wanted}; }
         // `fast`: built with default optimisation. A size build shows the draws
@@ -442,27 +443,33 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
             for (unsigned which = 0; which < (fragment ? 2u : 1u); ++which) {
                 const AsyncPipelines::LibraryKey libraryKey{stages[which].hash, stages[which].length, fast};
                 NSString* text = stages[which].text;
-                std::function<void(id<MTLLibrary>, NSError*)> waiter =
+                AsyncPipelines::LibraryWaiter waiter =
                     [arrived, which](id<MTLLibrary> library, NSError* error) { arrived(which, library, error); };
                 id<MTLLibrary> have = nil;
                 bool start = false;
+                AsyncPipelines::Wanted libraryOrder;
                 { std::lock_guard<std::mutex> lock(async->mutex);
                   id<MTLLibrary> kept = async->findLibrary(libraryKey);
                   // A stage already built with default optimisation serves a size build too.
                   if (!kept && !fast) kept = async->findLibrary(AsyncPipelines::LibraryKey{stages[which].hash, stages[which].length, true});
                   if (kept) { have = kept; ++async->librariesShared; }
                   else {
-                      auto& waiters = async->compiling[libraryKey];
-                      start = waiters.empty();
-                      if (start) ++async->librariesCompiled; else ++async->librariesShared;
-                      waiters.push_back(waiter);
+                      auto& build = async->compiling[libraryKey];
+                      start = build.waiters.empty();
+                      if (start) {
+                          ++async->librariesCompiled;
+                          if (order) build.wanted = std::make_shared<PM4CompilePriority>();
+                      } else ++async->librariesShared;
+                      build.waiters.push_back(std::move(waiter));
+                      libraryOrder = build.wanted;
+                      if (order) order->waitFor(which, libraryOrder);
                   } }
                 if (have) { waiter(have, nil); continue; }
                 if (!start) continue; // the compile in flight calls it
                 async->startCompile([=] {
                     const auto asked = AsyncPipelines::Clock::now();
                     [device newLibraryWithSource:text options:options completionHandler:^(id<MTLLibrary> library, NSError* error) {
-                        std::vector<std::function<void(id<MTLLibrary>, NSError*)>> waiters;
+                        std::vector<AsyncPipelines::LibraryWaiter> waiters;
                         { std::lock_guard<std::mutex> lock(async->mutex);
                           const auto took = AsyncPipelines::Clock::now() - asked;
                           async->libraryMetal.add(took);
@@ -471,12 +478,15 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
                           // Its size build is no longer asked for (see above): its memory goes.
                           if (library && std::get<2>(libraryKey))
                               async->libraries.erase(AsyncPipelines::LibraryKey{std::get<0>(libraryKey), std::get<1>(libraryKey), false});
-                          waiters.swap(async->compiling[libraryKey]);
-                          async->compiling.erase(libraryKey); }
-                        async->compileDone();
+                          const auto built = async->compiling.find(libraryKey);
+                          waiters.swap(built->second.waiters);
+                          async->compiling.erase(built); }
+                        // Queue the pipelines this library unblocks before the
+                        // pump hands its freed compiler slot to another job.
                         for (auto& waiter : waiters) waiter(library, error);
+                        async->compileDone();
                     }];
-                }, order);
+                }, std::move(libraryOrder));
             }
         };
         // Default optimisation did not finish some programs on the iPhone, large or

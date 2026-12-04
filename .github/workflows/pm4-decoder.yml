@@ -31,6 +31,8 @@ jobs:
           /tmp/pm4-interpreter-test
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Tests/PM4MetalDrawPlanTest.cpp -o /tmp/pm4-plan-test
           /tmp/pm4-plan-test
+          c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Tests/PM4CompilePriorityTest.cpp -o /tmp/pm4-compile-priority-test
+          /tmp/pm4-compile-priority-test
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Native/maxps4_guest_elf.cpp MaxPS4-iOS/Tests/PM4GuestSubmissionTest.cpp -o /tmp/pm4-guest-test
           /tmp/pm4-guest-test
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Native/maxps4_guest_elf.cpp MaxPS4-iOS/Tests/GuestRIPStoreAdmissionTest.cpp -o /tmp/rip-store-test

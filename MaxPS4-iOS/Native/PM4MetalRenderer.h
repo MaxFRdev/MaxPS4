@@ -25,6 +25,7 @@
 // make (alignment, partial range), keeps the buffer path.
 #ifdef __OBJC__
 #import <Metal/Metal.h>
+#include "PM4CompilePriority.hpp"
 #include "PM4DrawCollector.hpp"
 #include "PM4ResourceScan.hpp"
 #include "GCNTranslator.hpp"
@@ -355,7 +356,7 @@ private:
     struct AsyncPipelines : std::enable_shared_from_this<AsyncPipelines> {
         // `wanted`: when a draw last asked for the pipeline (steady clock, ns),
         // shared with its queued jobs to give recently deferred draws priority.
-        using Wanted = std::shared_ptr<std::atomic<std::int64_t>>;
+        using Wanted = std::shared_ptr<PM4CompilePriority>;
         static std::int64_t nowNs() {
             return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
@@ -367,9 +368,9 @@ private:
         // a loading screen's pipelines no longer drawn wait behind the frame's.
         static std::function<void()> takeNewest(std::deque<Queued>& queue) {
             auto best = queue.begin();
-            std::int64_t newest = best->wanted ? best->wanted->load(std::memory_order_relaxed) : 0;
-            for (auto it = queue.begin(); it != queue.end(); ++it) {
-                const std::int64_t at = it->wanted ? it->wanted->load(std::memory_order_relaxed) : 0;
+            std::int64_t newest = best->wanted ? best->wanted->lastRequested() : 0;
+            for (auto it = best + 1; it != queue.end(); ++it) {
+                const std::int64_t at = it->wanted ? it->wanted->lastRequested() : 0;
                 if (at > newest) { newest = at; best = it; }
             }
             std::function<void()> job = std::move(best->job);
@@ -468,7 +469,12 @@ private:
             libraries.erase(oldest);
             ++librariesDropped;
         }
-        std::map<LibraryKey, std::vector<std::function<void(id<MTLLibrary>, NSError*)>>> compiling;
+        using LibraryWaiter = std::function<void(id<MTLLibrary>, NSError*)>;
+        struct LibraryBuild {
+            std::vector<LibraryWaiter> waiters;
+            Wanted wanted;
+        };
+        std::map<LibraryKey, LibraryBuild> compiling;
         unsigned librariesShared = 0, librariesCompiled = 0;
         // At most compileLimit library compiles in flight: hundreds started
         // together (CoD's mission) left the iPhone's compiler service
