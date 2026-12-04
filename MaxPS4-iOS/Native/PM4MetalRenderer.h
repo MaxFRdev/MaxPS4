@@ -629,13 +629,15 @@ private:
     std::uint64_t guestWrites_ = 0;
     // The last draw's copy of its small ranges (those not in a shared
     // buffer), in this command buffer: a draw reading the same ranges, with
-    // no guest write since, binds it instead of copying them again.
+    // no guest write since and the same guest bytes, binds it instead.
     struct LastCopy {
         id<MTLCommandBuffer> commands = nil;
         id<MTLBuffer> memory = nil;
         std::uint64_t writes = 0, total = 0;
         std::vector<PM4Range> ranges;
     } lastCopy_;
+    std::vector<std::uint8_t> compare_; // guest bytes read to compare with lastCopy_ (no hostView)
+    bool sameGuest(std::uint64_t address, const std::uint8_t* copy, std::uint64_t size);
     // The command buffer and guest write count of the last draw scan: a draw
     // with the same scan inputs (PM4ResourceScanner::sameDraw) takes its results.
     id<MTLCommandBuffer> scanCommands_ = nil;

@@ -66,11 +66,22 @@ int main(int argc, char** argv) {
         assert(found.size() == 1 && found[0].base == 0x1c900 && found[0].size == 64);
     }
     { // sameDraw: the last scan's inputs (programs, user SGPRs, first index,
-      // pixel inputs, scissor), for a renderer that reuses its results.
+      // pixel inputs, scissor) and the guest bytes it read, for a renderer
+      // that reuses its results.
         PM4ResourceScanner again(arena.memory);
         assert(!again.sameDraw(d));
         const auto first = again.scan(d);
         assert(again.sameDraw(d) && again.lastRanges().size() == first.size());
+        // Guest bytes it read changed in place (the game writes between two
+        // draws): the V# the vertex program loads, the pixel program itself.
+        for (const std::uint64_t at : {std::uint64_t(vertexTable), std::uint64_t(quadPS)}) {
+            std::uint32_t word;
+            std::memcpy(&word, arena.bytes.data() + (at - Arena::start), 4);
+            arena.put(at, word ^ 0x10);
+            assert(!again.sameDraw(d));
+            arena.put(at, word);
+            assert(again.sameDraw(d));
+        }
         PM4Draw other = d; other.vsUser[2] += 16;
         assert(!again.sameDraw(other));
         other = d; other.indices = {1, 2, 0};

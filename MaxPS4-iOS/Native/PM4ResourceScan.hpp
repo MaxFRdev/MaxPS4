@@ -15,6 +15,7 @@
 #include "PM4DrawCollector.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <string>
 #include <unordered_map>
@@ -55,7 +56,13 @@ struct PM4ScalarLoad { std::uint64_t pc, address; std::uint32_t count; std::arra
 class PM4ResourceScanner {
 public:
     explicit PM4ResourceScanner(const GCNMemory& memory, bool captureImages = false)
-        : memory_(memory), wave_(memory, 1, &cache_), captureImages_(captureImages) {
+        : memory_(memory),
+          logged_{[this](std::uint64_t address, void* out, std::size_t size) {
+                      const bool read = memory_.read(address, out, size);
+                      if (logging_) noteRead(address, out, size, read);
+                      return read;
+                  }, memory.write},
+          wave_(logged_, 1, &cache_), captureImages_(captureImages) {
         wave_.lenient = true; // an unsupported instruction must not hide the resources after it
     }
     PM4ResourceScanner(const PM4ResourceScanner&) = delete;
@@ -68,15 +75,31 @@ public:
     const std::vector<PM4Range>& scan(const PM4Draw& d) {
         checkCode(d.vs); checkCode(d.ps);
         if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
+        reads_.clear(); readBytes_.clear(); readsOverflow_ = false;
+        logging_ = true;
         const auto& found = scanDraw(d);
+        logging_ = false;
         last_ = inputs(d);
-        lastDraw_ = !indexBoundsUsed_; // a window around the draw's indices depends on all of them
+        // A window around the draw's indices depends on all of them.
+        lastDraw_ = !indexBoundsUsed_ && !readsOverflow_;
         return found;
     }
     // The last scan was of a draw with the same inputs (programs, user SGPRs,
-    // first index, pixel inputs and scissor): its results stand for this one,
-    // as long as the memory it read did not change (the caller's to know).
-    bool sameDraw(const PM4Draw& d) const { return lastDraw_ && last_ == inputs(d); }
+    // first index, pixel inputs and scissor), and the guest bytes it read
+    // (descriptors, tables, constants, the lanes' loads) and its programs'
+    // first words are still the same: its results stand for this one. Reads
+    // them again, without interpreting anything.
+    bool sameDraw(const PM4Draw& d) {
+        if (!lastDraw_ || !(last_ == inputs(d))) return false;
+        if (!sameCode(d.vs) || !sameCode(d.ps)) return false;
+        if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32)) return false;
+        for (const auto& r : reads_) {
+            again_.resize(r.size);
+            const bool read = memory_.read(r.address, again_.data(), r.size);
+            if (read != r.read || (read && std::memcmp(again_.data(), readBytes_.data() + r.at, r.size) != 0)) return false;
+        }
+        return true;
+    }
     const std::vector<PM4Range>& lastRanges() const { return merged_; }
 private:
     // What a draw's scan depends on, besides guest memory.
@@ -102,6 +125,38 @@ private:
     }
     Inputs last_;
     bool lastDraw_ = false, indexBoundsUsed_ = false;
+    // What the last draw scan read through logged_, in order, a read that
+    // continues the previous one joining it, one that repeats it left out
+    // (instruction fetches only on a program's first scan: then decoded once
+    // in cache_); past the limits, not reusable.
+    struct Read { std::uint64_t address; std::uint32_t size, at; bool read; };
+    std::vector<Read> reads_;
+    std::vector<std::uint8_t> readBytes_, again_;
+    bool logging_ = false, readsOverflow_ = false;
+    static constexpr std::size_t readsMax = 512, readBytesMax = 32u << 10;
+    void noteRead(std::uint64_t address, const void* out, std::size_t size, bool read) {
+        if (readsOverflow_ || !size) return;
+        const auto* bytes = static_cast<const std::uint8_t*>(out);
+        if (readBytes_.size() + size > readBytesMax) { readsOverflow_ = true; return; }
+        if (!reads_.empty()) {
+            auto& last = reads_.back();
+            if (read == last.read && address == last.address && size <= last.size) return; // a texel read again, lane after lane
+            if (read && last.read && address == last.address + last.size && last.at + last.size == readBytes_.size()) {
+                last.size += std::uint32_t(size);
+                readBytes_.insert(readBytes_.end(), bytes, bytes + size);
+                return;
+            }
+        }
+        if (reads_.size() == readsMax) { readsOverflow_ = true; return; }
+        reads_.push_back({address, std::uint32_t(size), std::uint32_t(readBytes_.size()), read});
+        if (read) readBytes_.insert(readBytes_.end(), bytes, bytes + size);
+    }
+    bool sameCode(std::uint64_t address) const {
+        if (!address) return true;
+        std::array<std::uint32_t, 8> head{};
+        const auto known = heads_.find(address);
+        return known != heads_.end() && memory_.read(address, head.data(), sizeof head) && known->second == head;
+    }
     std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
     void checkCode(std::uint64_t address) {
         if (!address) return;
@@ -334,6 +389,7 @@ private:
     static constexpr std::uint64_t window = 1ull << 20;
     GCNCodeCache cache_;
     const GCNMemory& memory_;
+    GCNMemory logged_; // memory_ for the lanes, noting a draw scan's reads (see sameDraw)
     GCNWave wave_;
     std::vector<PM4Range> found_, merged_, stored_;
     std::string dispatchError_;

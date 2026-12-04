@@ -1214,6 +1214,15 @@ void PM4MetalRenderer::copyGuest(std::uint64_t address, std::uint8_t* out, std::
     }
 }
 
+// Guest [address, address + size) holds `copy` (as copyGuest would make it).
+bool PM4MetalRenderer::sameGuest(std::uint64_t address, const std::uint8_t* copy, std::uint64_t size) {
+    if (hostView)
+        if (const void* host = hostView(address, size)) return std::memcmp(host, copy, size) == 0;
+    compare_.resize(size);
+    copyGuest(address, compare_.data(), size);
+    return std::memcmp(compare_.data(), copy, size) == 0;
+}
+
 // Ends a render pass; after a kernel stored in place in its command buffer,
 // it first updates computeFence_, so that the next kernel waits for what the
 // pass read (a vertex buffer the next skinning dispatch rewrites).
@@ -1655,9 +1664,10 @@ id<MTLSamplerState> PM4MetalRenderer::nativeSampler(const std::array<std::uint32
     return sampler;
 }
 
-// The draw's resource scan, or the previous draw's when its inputs were the same
-// (PM4ResourceScanner::sameDraw), in this command buffer, with no guest write
-// since: a mesh drawn again, a pass over the same programs and tables.
+// The draw's resource scan, or the previous draw's when its inputs and the
+// guest bytes it read were the same (PM4ResourceScanner::sameDraw), in this
+// command buffer, with no guest write since: a mesh drawn again, a pass over
+// the same programs and tables.
 const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d)) {
         ++scansReused;
@@ -1804,7 +1814,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
         // The previous draw's copy when it read the same small ranges (a
         // mesh drawn again, a material's constants), in this command buffer,
-        // with no guest write since: no new buffer, no copy.
+        // and the guest bytes are still those copied (the game may write
+        // between two draws: each sees memory as it is): no new buffer.
         bool reuse = total && lastCopy_.commands == commands && lastCopy_.writes == guestWrites_ && lastCopy_.total == total;
         if (reuse) {
             std::size_t n = 0;
@@ -1814,6 +1825,12 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 ++n;
             }
             reuse = reuse && n == lastCopy_.ranges.size();
+            if (reuse) {
+                Stopwatch watch{copyMs};
+                const auto* previous = static_cast<const std::uint8_t*>(lastCopy_.memory.contents);
+                for (std::size_t k = 0; k < ranges.size() && reuse; ++k)
+                    if (!own[k]) reuse = sameGuest(ranges[k].base, previous + drawState.ranges[3 * k + 2], ranges[k].size);
+            }
         }
         if (total) {
             memory = reuse ? lastCopy_.memory : uploadBuffer(total, commands);
