@@ -381,6 +381,62 @@ int main() {
                 }
             }
     }
+    // Random pixel programs: four quads of lanes on threads of their own
+    // (branches and swizzles decided per quad, lane 3 of each a helper),
+    // against one 16-lane wave; the same lanes export (helpers and killed
+    // ones do not), every exported word equal (two NaNs count as equal).
+    for (unsigned n = 0; n < randomPixelPrograms; ++n) {
+        Arena memory, interpreted;
+        loadRandomCS(interpreted, randomPixelBase + n, randomCount, false, true);
+        loadRandomCS(memory, randomPixelBase + n, randomCount, false, true);
+        GCNWave wave(interpreted.memory, 16);
+        for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            wave.v(0, lane) = lane; wave.v(22, lane) = bits(randomI(lane)); wave.v(23, lane) = bits(randomJ(lane));
+        }
+        wave.attribute = [](unsigned attr, unsigned chan) { return randomPlane(attr, chan); };
+        wave.setExec(0x7777); // lane 3 of each quad a helper
+        if (!wave.run(randomCS)) { std::printf("FAIL random pixel program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
+        const rt::GCNMemory T = window(memory);
+        rt::GCNQuad quads[4];
+        rt::GCNLane lanes[16];
+        std::vector<std::thread> threads;
+        for (unsigned lane = 0; lane < 16; ++lane) {
+            rt::GCNLane& L = lanes[lane];
+            for (unsigned k = 0; k < 16; ++k) L.user[k] = randomSgprs[k];
+            L.vinit[0] = lane; L.vinit[22] = bits(randomI(lane)); L.vinit[23] = bits(randomJ(lane));
+            L.exec = (lane & 3) != 3; L.quadLane = lane & 3;
+            for (unsigned attr = 0; attr < 4; ++attr)
+                for (unsigned chan = 0; chan < 4; ++chan) {
+                    const GCNAttributePlane plane = randomPlane(attr, chan);
+                    L.plane[attr][chan] = {plane.p0, plane.p10, plane.p20};
+                }
+            threads.emplace_back([&, lane] { GCN_RANDOM_PIXEL_CALL(n, lanes[lane], T, quads[lane / 4]); });
+        }
+        for (auto& t : threads) t.join();
+        unsigned exported = 0;
+        for (const GCNExport& e : wave.exports) {
+            if (e.target >= 6) continue;
+            exported |= 1u << e.target;
+            for (unsigned lane = 0; lane < 16; ++lane) {
+                // Helpers and killed lanes export nothing, in both.
+                const bool live = (e.mask >> lane) & 1;
+                if (live != (((lanes[lane].colorWritten >> e.target) & 1) != 0)) {
+                    std::printf("FAIL random pixel program %u, lane %u: MRT%u exported by one only\n", n, lane, e.target); return 1;
+                }
+                if (!live) continue;
+                for (unsigned c = 0; c < 4; ++c) {
+                    const std::uint32_t got = rt::gu(lanes[lane].color[e.target][c]), by = e.value[c][lane];
+                    if (got != by && !(std::isnan(gcn_detail::f32(got)) && std::isnan(gcn_detail::f32(by)))) {
+                        std::printf("FAIL random pixel program %u (%s), lane %u, MRT%u.%u: translated 0x%08x, interpreted 0x%08x\n",
+                                    n, randomFloats(randomPixelBase + n) ? "floats" : "integers", lane, e.target, c, got, by);
+                        return 1;
+                    }
+                }
+            }
+        }
+        if (exported != 0x3f) { std::printf("FAIL random pixel program %u: exports 0x%x\n", n, exported); return 1; }
+    }
     // The f64 bit helpers against host doubles on random bits and edge values
     // (denormal doubles read as zero: those are left out where it matters).
     {
@@ -451,5 +507,5 @@ int main() {
         const rt::float4 flat = rt::gcn_sample(T, t, s, false, 0.5f, 0.5f, 0.75f);
         assert(flat[0] == 1.0f && flat[2] == 0.0f);
     }
-    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions, 64-bit floats, 3D images, random ALU programs)");
+    std::puts("PASS GCN translator stage 2: translated C++ matches the interpreter lane for lane (VS, fetch VS, pixel quad, compute stores, tiled image store, LDS, 64-bit scalar and bit instructions, 64-bit floats, 3D images, random ALU programs, random pixel programs)");
 }

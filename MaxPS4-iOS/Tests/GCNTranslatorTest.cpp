@@ -329,6 +329,20 @@ int main(int argc, char** argv) {
         randomCall += " case " + std::to_string(n) + ": " + options.name + (program.lds ? "(L, T, Q, LDS, BYTES); break;" : "(L, T, Q); break;");
     }
     randomCall += " default: break; }\n";
+    // Pixel ones, the same drawn as pixel programs (exports, interpolation).
+    randomCall += "#define GCN_RANDOM_PIXEL_CALL(n, L, T, Q) switch (n) {";
+    for (unsigned n = 0; n < randomPixelPrograms; ++n) {
+        Arena random;
+        loadRandomCS(random, randomPixelBase + n, randomCount, false, true);
+        GCNTranslateOptions options; options.stage = GCNStage::pixel; options.userCount = 16;
+        options.name = "ps_random_" + std::to_string(n);
+        const auto program = translateGCN(random.memory, randomCS, options);
+        if (!program) { std::printf("FAIL random pixel program %u: %s\n", n, program.error.c_str()); return 1; }
+        assert(program.colors == 0x3f);
+        randomSource += program.source;
+        randomCall += " case " + std::to_string(n) + ": " + options.name + "(L, T, Q); break;";
+    }
+    randomCall += " default: break; }\n";
     std::ofstream out(argv[1]);
     out << randomSource << randomCall << integerLoad.source << gather.source << bits.source << doubles.source << embedded.source << quad.source << fetched.source << fetchedBelow.source << resinfo.source << copied.source << shared.source << straight.source << straightBelow.source;
     std::puts("PASS GCN translator stage 1: embedded VS, quad PS, fetch-shader VS, compute stores and LDS translated; refusals reported");

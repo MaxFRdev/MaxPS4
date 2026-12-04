@@ -367,6 +367,18 @@ inline bool randomFloats(unsigned program) { return program & 1; }
 // inside regions and loops: the translation decides each branch for the
 // whole group, so that every lane reaches every barrier.
 inline bool randomShared(unsigned program) { return (program & 5) == 4; }
+// Pixel programs (loadRandomCS with pixel): number p is drawn as program
+// randomPixelBase + p, run over 16 lanes (four quads).
+#ifndef GCN_RANDOM_PIXEL_PROGRAMS
+#define GCN_RANDOM_PIXEL_PROGRAMS 8
+#endif
+constexpr unsigned randomPixelPrograms = GCN_RANDOM_PIXEL_PROGRAMS, randomPixelBase = 1000000;
+// Attribute planes (p0 + I * p10 + J * p20) and each lane's I and J.
+inline GCNAttributePlane randomPlane(unsigned attr, unsigned chan) {
+    return {float(int(attr * 4 + chan) - 7) / 4.0f, float(int(chan) - 1) * 1.5f, float(int(attr) - 2) / 8.0f};
+}
+inline float randomI(unsigned lane) { return float(lane % 5) / 4.0f + 0.125f; }
+inline float randomJ(unsigned lane) { return float(lane / 3) / 8.0f - 0.25f; }
 constexpr unsigned randomLdsBytes = 2048;
 inline const std::uint32_t randomSgprs[16] = {
     0, 0, 0, 0, std::uint32_t(randomResults), randomRecord << 16, 64, 0x50fac, // V#: one record per lane
@@ -390,7 +402,10 @@ struct RandomBits {
 // zeros in min/max and flush denormals their own way, which the float
 // comparison allows but these would carry into integers and masks. Each is
 // replaced by one of the same register classes.
-inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount, bool gpu = false) {
+// pixel: a pixel program (randomPixelPrograms): no LDS; float programs also
+// interpolate attributes 0-3 (I in v22, J in v23); the results go out as
+// exports MRT0-5 instead of stores (v1..v12, s16..s24 copies, the VCC bit).
+inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount, bool gpu = false, bool pixel = false) {
     const bool floats = randomFloats(program);
     RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull};
     std::vector<std::uint32_t> code;
@@ -414,6 +429,10 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         return 265 + random.below(5);
     };
     auto vpair = [&] { return 257 + random.below(11); };      // v[n:n+1], n in 1..11
+    // A pixel program starts as one does: EXEC saved in s[40:41], then whole
+    // quads on (s_wqm_b64: the helper lanes too); s[40:41] ANDed back before
+    // the exports, which keeps the lanes v_cmpx killed.
+    if (pixel) { code.push_back(0xbea8047eu); code.push_back(0xbefe0a7eu); } // s_mov_b64 s[40:41], exec; s_wqm_b64 exec, exec
     // v1..v8 = (v0 + 1) * s[8..15]; v9..v12 = v[1..4] ^ v[5..8] >> 7.
     vop2(37, 13, 129, 256);                                    // v_add_i32 v13, vcc, 1, v0
     for (unsigned k = 1; k <= 8; ++k) vop3(361, k, 269, 7 + k, 0); // v_mul_lo_u32 v[k], v13, s[7+k]
@@ -506,6 +525,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         {8, 2, 1, 0}, {9, 2, 1, 0}, {10, 2, 1, 0}, {11, 2, 1, 0}, {12, 2, 1, 0}, {13, 2, 1, 0}, {14, 2, 1, 0}, {15, 2, 1, 0}, {136, 2, 1, 0}};
     static const unsigned scalarOps[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 39, 40};
     unsigned emitted = 0;
+    bool killing = false; // a pixel program's one v_cmpx
     // One random instruction (scalar ones only where scalarOk: outside branches and loops).
     auto alu = [&](bool scalarOk) {
         ++emitted;
@@ -559,6 +579,31 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
                 sop2(op, 16 + random.below(8), a, b);
             }
             if (literal) code.push_back(value);
+            return;
+        }
+        if (pixel && random.chance(5)) { // ds_swizzle_b32 within each quad: quad mode, or a bit mask mode keeping bits 2-4
+            const bool value = !floats || random.chance(60);   // float programs: a float, else an integer
+            const unsigned src = vread(value) - 256, dst = vgpr(value) - 256;
+            const unsigned offset = random.chance(60) ? 0x8000u | random.below(256)
+                                                      : (0x1cu | random.below(4)) | random.below(4) << 5 | random.below(4) << 10;
+            code.push_back(0xd8000000u | 53u << 18 | offset);
+            code.push_back(dst << 24 | src);
+            return;
+        }
+        if (pixel && scalarOk && !killing && random.chance(2)) { // v_cmpx_*: lanes killed (EXEC and VCC), once
+            killing = true;
+            // A constant against the lane number (v15; a float in float programs),
+            // so that some lanes live on: cond lt, eq, le, gt, ne, ge.
+            const unsigned cond = 1 + random.below(6);
+            const unsigned op = floats ? 16 + cond : (random.chance(50) ? 144 : 208) + cond;
+            const unsigned constant = floats ? 240 + 2 * random.below(4) : 129 + random.below(15); // 0.5, 1, 2, 4; 1..15
+            vopc(op, constant, 271);
+            return;
+        }
+        if (pixel && floats && random.chance(8)) { // v_interp_p1_f32 then v_interp_p2_f32 of one attribute channel
+            const unsigned dst = vgpr(true) - 256, attr = random.below(4), chan = random.below(4);
+            code.push_back(0xc8000000u | dst << 18 | 0u << 16 | attr << 10 | chan << 8 | 22u);
+            code.push_back(0xc8000000u | dst << 18 | 1u << 16 | attr << 10 | chan << 8 | 23u);
             return;
         }
         if (random.chance(8)) { // a buffer load (MUBUF) or typed buffer load (MTBUF) from randomSource
@@ -648,7 +693,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     // skipped part leaves this lane's VCC as it was, where the wave's
     // compares clear it), so a compare redefines VCC after each region, and
     // an s_cmp SCC after each outermost one.
-    const bool shared = randomShared(program), branches = (program & 2) != 0;
+    const bool shared = randomShared(program) && !pixel, branches = (program & 2) != 0;
     auto branch = [&](unsigned op) { code.push_back(0xbf800000u | op << 16); return code.size() - 1; };
     auto patch = [&](std::size_t at, std::size_t target) { code[at] |= std::uint16_t(std::int16_t(std::ptrdiff_t(target) - std::ptrdiff_t(at) - 1)); };
     auto condition = [&] { // v_cmp_{lt,eq,le,gt,ne,ge} of two lane values into VCC
@@ -770,6 +815,22 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     // Results: v1..v12, s16..s23, s24 = SCC, then this lane's VCC bit.
     unsigned offset = 0;
     auto store = [&](unsigned reg) { code.push_back(0xe0702000u | offset); code.push_back(0x80010000u | reg << 8); offset += 4; };
+    if (pixel) { // exp mrt0..mrt5: v1..v12, then copies of s16..s24 and the VCC bit in v29..v38
+        code.push_back(0x85188081u);                           // s_cselect_b32 s24, 1, 0
+        code.push_back(0x80000000u | 15u << 23 | 126u << 16 | 40u << 8 | 126u); // s_and_b64 exec, exec, s[40:41]
+        for (unsigned k = 16; k <= 24; ++k) vop1(1, 29 + (k - 16), k);
+        vop3(256, 38, 128, 129, vcc);                          // v_cndmask_b32 v38, 0, 1, vcc
+        const unsigned first[6] = {1, 5, 9, 29, 33, 37};
+        for (unsigned t = 0; t < 6; ++t) {
+            const unsigned r = first[t], r3 = t == 5 ? 13 : r + 3, r2 = t == 5 ? 13 : r + 2;
+            code.push_back(0xf8000000u | (t == 5 ? 1u << 11 | 1u << 12 : 0u) | t << 4 | 15u); // done and vm on the last
+            code.push_back(r3 << 24 | r2 << 16 | (r + 1) << 8 | r);
+        }
+        code.push_back(0xbf810000);                            // s_endpgm
+        std::uint64_t at = randomCS;
+        for (const auto w : code) { arena.put(at, w); at += 4; }
+        return;
+    }
     for (unsigned k = 1; k <= 12; ++k) store(k);
     code.push_back(0x85188081u);                               // s_cselect_b32 s24, 1, 0
     for (unsigned k = 16; k <= 24; ++k) { vop1(1, 13, k); store(13); }
