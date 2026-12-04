@@ -2081,14 +2081,16 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         }
         drawState.flags |= scalarSites;
     }
+    // A pipeline without a pixel program (most of CoD's draws, depth only)
+    // reads nothing bound to the fragment stage.
     [encoder setVertexBuffer:memory offset:0 atIndex:0];
-    [encoder setFragmentBuffer:memory offset:0 atIndex:0];
+    if (pixel) [encoder setFragmentBuffer:memory offset:0 atIndex:0];
     for (unsigned k = slotsUsed; k < slotCount; ++k) slots[k] = memory;
     const NSUInteger slotOffsets[slotCount] = {};
     [encoder setVertexBuffers:slots offsets:slotOffsets withRange:NSMakeRange(5, slotCount)];
-    [encoder setFragmentBuffers:slots offsets:slotOffsets withRange:NSMakeRange(5, slotCount)];
+    if (pixel) [encoder setFragmentBuffers:slots offsets:slotOffsets withRange:NSMakeRange(5, slotCount)];
     [encoder setVertexBytes:&drawState length:sizeof drawState atIndex:1];
-    [encoder setFragmentBytes:&drawState length:sizeof drawState atIndex:1];
+    if (pixel) [encoder setFragmentBytes:&drawState length:sizeof drawState atIndex:1];
     if (siteBytes) [encoder setFragmentBytes:siteTable_.data() length:siteTable_.size() * sizeof(std::uint32_t) atIndex:4];
     else if (siteBuffer) [encoder setFragmentBuffer:siteBuffer offset:0 atIndex:4];
     if (native_) {
@@ -2144,7 +2146,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             for (unsigned k = 0; k < slotsMax; ++k)
                 if (images[k]) [encoder useResource:images[k] usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
             [encoder setVertexBuffer:lastNative_.arguments offset:0 atIndex:3];
-            [encoder setFragmentBuffer:lastNative_.arguments offset:0 atIndex:3];
+            if (pixel) [encoder setFragmentBuffer:lastNative_.arguments offset:0 atIndex:3];
             if (found) ++nativeDraws;
             nativeViews += found;
         } else {
@@ -2176,7 +2178,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 if (images[k]) [encoder useResource:images[k] usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
             }
             [encoder setVertexBuffer:arguments offset:0 atIndex:3];
-            [encoder setFragmentBuffer:arguments offset:0 atIndex:3];
+            if (pixel) [encoder setFragmentBuffer:arguments offset:0 atIndex:3];
             if (found) ++nativeDraws;
             nativeViews += found;
         }
