@@ -1619,6 +1619,7 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
     descriptor.cpuCacheMode = holder.cpuCacheMode;
     descriptor.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> view = [holder newTextureWithDescriptor:descriptor offset:offset bytesPerRow:rowBytes];
+    if (view) ++nativeViewsMade;
     return view ? view : miss(4, alignment);
 }
 
@@ -2007,6 +2008,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (scanner_.images().empty()) ++nativeMisses[0];
         for (std::size_t k = 0; k < scanner_.images().size() && found < slotsMax; ++k) {
             const auto& t = scanner_.images()[k];
+            Stopwatch lookupWatch{nativeLookupMs};
             if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) continue;
             samplerWords[found] = scanner_.samplers()[k];
             enabled |= 1u << (found < 4 ? found : found + 4);
@@ -2041,7 +2043,11 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             *static_cast<std::uint32_t*>([nativeArguments_ constantDataAtIndex:1]) = enabled;
             static const NSUInteger fields[slotsMax] = {0, 4, 7, 16, 21, 26, 31, 36}, samplerFields[slotsMax] = {10, 11, 12, 19, 24, 29, 34, 39},
                                     wordFields[slotsMax] = {13, 14, 15, 20, 25, 30, 35, 40};
-            for (unsigned k = 0; k < slotsMax; ++k) {
+            // The slots in use only: the programs read a slot's texture, sampler
+            // and words only where `enabled` has its bits (gcn_native_match),
+            // so the rest of the buffer may hold anything. Eight slots of five
+            // calls each were most of the arguments' cost for one texture.
+            for (unsigned k = 0; k < found; ++k) {
                 const NSUInteger at = fields[k], low = k ? at + 1 : 2;
                 [nativeArguments_ setTexture:images[k] atIndex:at];
                 [nativeArguments_ setSamplerState:samplers[k] atIndex:samplerFields[k]];

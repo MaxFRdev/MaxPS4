@@ -209,6 +209,11 @@ public:
     // Its pipeline lookups (translations of new programs included) and the
     // native textures' binding (their lookups, decodes and argument buffer).
     double pipelineMs = 0, nativeMs = 0;
+    // Inside nativeMs: finding each draw's textures (nativeTexture: targets,
+    // decoded textures and their checks, linear views), and the linear views
+    // made (a texture over a draw's copy, one per draw that reads it).
+    double nativeLookupMs = 0;
+    unsigned nativeViewsMade = 0;
     unsigned encodedDraws = 0;
     // Draws left out because a program of theirs could not be translated
     // (the run goes on); the latest reason.
