@@ -457,7 +457,8 @@ private:
         case 37: setScalar64(d, "(x & 63u) == 0u ? 0ul : (((1ul << (x & 63u)) - 1ul) << (y & 63u))"); break;
         case 40: r32("((y >> 16) & 0x7fu) == 0u ? 0u : ((y >> 16) & 0x7fu) >= 32u ? uint(int(x) >> (y & 31u)) : "
                      "uint(int((x >> (y & 31u)) << (32u - ((y >> 16) & 0x7fu))) >> (32u - ((y >> 16) & 0x7fu)))"); break;
-        case 44: body_ += "int t = int(x) - int(y); uint r = uint(t < 0 ? -t : t); "; setScalar(d, "r"); body_ += "scc = r != 0u; "; break;
+        // s_absdiff_i32: the wrapping difference's magnitude (no signed overflow in C++).
+        case 44: body_ += "uint t = x - y; uint r = int(t) < 0 ? 0u - t : t; "; setScalar(d, "r"); body_ += "scc = r != 0u; "; break;
         default: return false;
         }
         body_ += "}";
@@ -475,7 +476,9 @@ private:
             body_ += "scc = int(" + s(d) + ") " + ops[i.opcode - 3] + " int(" + hex(simm) + "); "; break;
         case 9: case 10: case 11: case 12: case 13: case 14:
             body_ += "scc = " + s(d) + " " + ops[i.opcode - 9] + " " + hex(imm) + "; "; break;
-        case 15: setScalar(d, s(d) + " + " + hex(simm)); break;
+        // s_addk_i32: SCC is the signed overflow, as s_add_i32's.
+        case 15: body_ += "{ uint x = " + s(d) + "; uint y = " + hex(simm) + "; uint r = x + y; ";
+                 setScalar(d, "r"); body_ += "scc = ((~(x ^ y) & (x ^ r)) >> 31) != 0u; }"; break;
         case 16: setScalar(d, s(d) + " * " + hex(simm)); break;
         case 18: setScalar(d, "0u"); break;
         case 19: case 21: break; // s_setreg: modes are not modelled

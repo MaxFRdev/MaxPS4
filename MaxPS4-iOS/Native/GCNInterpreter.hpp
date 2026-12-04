@@ -105,7 +105,9 @@ inline std::uint32_t u32(float f) { std::uint32_t v; std::memcpy(&v, &f, 4); ret
 inline std::uint16_t f16Rtz(float f) {
     const std::uint32_t x = u32(f), sign = (x >> 16) & 0x8000, biased = (x >> 23) & 0xff;
     std::uint32_t mant = x & 0x7fffff;
-    if (biased == 0xff) return std::uint16_t(sign | 0x7c00 | (mant ? 0x200 : 0));
+    // A NaN gives the quiet NaN 0x7e00: its sign comes from host float
+    // arithmetic, which C++ compilers and GPUs propagate each their own way.
+    if (biased == 0xff) return std::uint16_t(mant ? 0x7e00 : sign | 0x7c00);
     const int exp = int(biased) - 112;
     if (exp >= 31) return std::uint16_t(sign | 0x7bff); // toward zero: largest finite
     if (exp <= 0) {
@@ -412,6 +414,16 @@ private:
                    if (width >= 32) return r32(std::uint32_t(std::int32_t(x) >> off));
                    const std::uint32_t field = (x >> off) & ((1u << width) - 1);
                    return r32(std::uint32_t(std::int32_t(field << (32 - width)) >> (32 - width))); }
+        // s_bfm_b64, s_bfe_u64/i64 (offset and width from the second operand's
+        // low word), s_absdiff_i32 (wrapping difference, then its magnitude).
+        case 37: setScalar64(d, (x & 63) ? ((1ull << (x & 63)) - 1) << (y & 63) : 0); return true;
+        case 41: case 42: {
+            const unsigned off = y & 63, width = (y >> 16) & 0x7f;
+            if (!width) return r64(0);
+            if (width >= 64) return r64(i.opcode == 41 ? X >> off : std::uint64_t(std::int64_t(X) >> off));
+            const std::uint64_t field = (X >> off) & ((1ull << width) - 1);
+            return r64(i.opcode == 41 ? field : std::uint64_t(std::int64_t(field << (64 - width)) >> (64 - width))); }
+        case 44: { const std::uint32_t t = x - y; return r32(std::int32_t(t) < 0 ? 0u - t : t); }
         default: return false;
         }
     }
@@ -487,6 +499,14 @@ private:
         case 14: { const unsigned n = 64 - gcn_detail::popcount64(X); setScalar(d, n); scc = n != 0; return true; }
         case 17: { unsigned n = 0; while (n < 32 && ((x >> n) & 1)) ++n; setScalar(d, n == 32 ? ~0u : n); return true; }
         case 18: { unsigned n = 0; while (n < 64 && ((X >> n) & 1)) ++n; setScalar(d, n == 64 ? ~0u : n); return true; }
+        // s_flbit_i32 / s_flbit_i32_i64: leading bits equal to the sign bit
+        // (-1 when every bit is), s_bitset0/1_b64.
+        case 23: { if (x == 0 || x == ~0u) { setScalar(d, ~0u); return true; }
+                   const std::uint32_t v = std::int32_t(x) < 0 ? ~x : x; unsigned n = 0; while (!((v << n) & 0x80000000u)) ++n; setScalar(d, n); return true; }
+        case 24: { if (X == 0 || X == ~0ull) { setScalar(d, ~0u); return true; }
+                   const std::uint64_t v = std::int64_t(X) < 0 ? ~X : X; unsigned n = 0; while (!((v << n) >> 63)) ++n; setScalar(d, n); return true; }
+        case 28: setScalar64(d, (std::uint64_t(s[d]) | std::uint64_t(s[d + 1]) << 32) & ~(1ull << (x & 63))); return true;
+        case 30: setScalar64(d, (std::uint64_t(s[d]) | std::uint64_t(s[d + 1]) << 32) | (1ull << (x & 63))); return true;
         case 25: setScalar(d, std::uint32_t(std::int32_t(std::int8_t(x)))); return true;
         case 26: setScalar(d, std::uint32_t(std::int32_t(std::int16_t(x)))); return true;
         case 27: setScalar(d, s[d] & ~(1u << (x & 31))); return true;

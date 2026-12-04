@@ -380,9 +380,10 @@ struct RandomBits {
 // limit: the first instructions only (to find the one a mismatch starts at).
 // gpu: no float instruction whose result tells -0 from +0 or a denormal from
 // zero (v_cvt_pkrtz_f16_f32, v_cvt_f16_f32, v_cmp_class_f32, v_frexp_*,
-// v_fract_f32): GPUs order equal zeros in min/max and flush denormals their
-// own way, which the float comparison allows but these would carry into
-// integers and masks. Each is replaced by one of the same register classes.
+// v_fract_f32), and no v_div_scale/v_div_fixup (division): GPUs order equal
+// zeros in min/max and flush denormals their own way, which the float
+// comparison allows but these would carry into integers and masks. Each is
+// replaced by one of the same register classes.
 inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = randomCount, bool gpu = false) {
     const bool floats = randomFloats(program);
     RandomBits random{0x51ed270b2c9f3a1dull + program * 0x632be59bd9b4e019ull};
@@ -451,6 +452,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         {337, 3, 1, 1}, {340, 3, 1, 1}, {343, 3, 1, 1}, {385, 1, 0, 0}, {389, 1, 0, 1}, {390, 1, 0, 1}, {391, 1, 1, 0}, {392, 1, 1, 0},
         {394, 1, 1, 0}, {395, 1, 0, 1}, {396, 1, 1, 0}, {397, 1, 1, 0}, {401, 1, 0, 1}, {402, 1, 0, 1}, {403, 1, 0, 1}, {404, 1, 0, 1},
         {416, 1, 1, 1}, {417, 1, 1, 1}, {418, 1, 1, 1}, {419, 1, 1, 1}, {420, 1, 1, 1}, {447, 1, 1, 0}, {448, 1, 1, 1},
+        {324, 3, 1, 1}, {325, 3, 1, 1}, {326, 3, 1, 1}, {327, 3, 1, 1}, {398, 1, 0, 1}, {351, 3, 1, 1}, {365, 3, 1, 1}, {367, 3, 1, 1},
         {0, 2, 1, 0}, {1, 2, 1, 0}, {2, 2, 1, 0}, {3, 2, 1, 0}, {4, 2, 1, 0}, {5, 2, 1, 0}, {6, 2, 1, 0}, {7, 2, 1, 0},
         {8, 2, 1, 0}, {9, 2, 1, 0}, {10, 2, 1, 0}, {11, 2, 1, 0}, {12, 2, 1, 0}, {13, 2, 1, 0}, {14, 2, 1, 0}, {15, 2, 1, 0}, {136, 2, 1, 0}};
     static const unsigned scalarOps[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 39, 40};
@@ -465,11 +467,41 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
                 if (r < 95 || literal) return 128 + random.below(81);
                 literal = true; value = random.next(); return lit;
             };
+            // 64-bit: an SGPR pair (s8..s23) or an integer constant, no literal.
+            auto pair = [&]() -> unsigned { return random.chance(85) ? 8 + 2 * random.below(8) : 128 + random.below(81); };
             bool literal = false; std::uint32_t value = 0;
-            const unsigned a = ssrc(literal, value), b = ssrc(literal, value);
-            if (random.chance(25)) code.push_back(0xbf000000u | random.below(12) << 16 | b << 8 | a); // s_cmp_*_i32/u32
-            else { // one draw per statement: the order of a call's arguments is the compiler's
-                const unsigned op = scalarOps[random.below(sizeof scalarOps / sizeof scalarOps[0])];
+            const unsigned kind = random.below(100);
+            if (kind < 15) { // s_cmp_*_i32/u32, s_bitcmp0/1_b32 and _b64
+                const unsigned op = random.below(16);
+                const unsigned a = op >= 14 ? pair() : ssrc(literal, value);
+                const unsigned b = ssrc(literal, value);
+                code.push_back(0xbf000000u | op << 16 | b << 8 | a);
+            } else if (kind < 35) { // SOP1 on dwords: mov, not, brev, bcnt0/1, ff0/1, flbit(_i32), sext, bitset0/1, abs
+                static const unsigned ops[] = {3, 7, 11, 13, 15, 17, 19, 21, 23, 25, 26, 27, 29, 52};
+                const unsigned op = ops[random.below(sizeof ops / sizeof ops[0])];
+                const unsigned a = ssrc(literal, value);
+                code.push_back(0xbe800000u | (16 + random.below(8)) << 16 | op << 8 | a);
+            } else if (kind < 45) { // SOP1 on pairs: mov, not, brev, bcnt0/1, ff0/1, flbit(_i32), bitset0/1 (a bit number)
+                static const unsigned ops[] = {4, 8, 12, 14, 16, 18, 20, 22, 24, 28, 30};
+                const unsigned op = ops[random.below(sizeof ops / sizeof ops[0])];
+                const unsigned a = op >= 28 ? ssrc(literal, value) : pair();
+                code.push_back(0xbe800000u | (16 + 2 * random.below(4)) << 16 | op << 8 | a);
+            } else if (kind < 55) { // SOPK: movk, cmovk, cmpk (signed and unsigned), addk, mulk
+                static const unsigned ops[] = {0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+                const unsigned op = ops[random.below(sizeof ops / sizeof ops[0])];
+                const unsigned imm = random.next() & 0xffff;
+                code.push_back(0xb0000000u | op << 23 | (16 + random.below(8)) << 16 | imm);
+            } else if (kind < 70) { // SOP2 on pairs: cselect, bitwise, shifts, bfm, bfe (shift, field from a dword)
+                static const unsigned ops[] = {11, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33, 35, 37, 41, 42};
+                const unsigned op = ops[random.below(sizeof ops / sizeof ops[0])];
+                const bool wordB = op == 31 || op == 33 || op == 35 || op >= 37, wordA = op == 37;
+                const unsigned a = wordA ? ssrc(literal, value) : pair();
+                const unsigned b = wordB ? ssrc(literal, value) : pair();
+                sop2(op, 16 + 2 * random.below(4), a, b);
+            } else {
+                const unsigned a = ssrc(literal, value), b = ssrc(literal, value);
+                // one draw per statement: the order of a call's arguments is the compiler's
+                const unsigned op = random.chance(4) ? 44 : scalarOps[random.below(sizeof scalarOps / sizeof scalarOps[0])];
                 sop2(op, 16 + random.below(8), a, b);
             }
             if (literal) code.push_back(value);
@@ -477,15 +509,17 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         }
         const Op* drawn = floats ? &floatOps[random.below(sizeof floatOps / sizeof floatOps[0])]
                                  : &integerOps[random.below(sizeof integerOps / sizeof integerOps[0])];
-        static const Op toInteger = {391, 1, 1, 0}, toFloat = {417, 1, 1, 1}, less = {1, 2, 1, 0}; // cvt_u32_f32, trunc, cmp_lt
+        static const Op toInteger = {391, 1, 1, 0}, toFloat = {417, 1, 1, 1}, less = {1, 2, 1, 0}, mad = {321, 3, 1, 1}; // cvt_u32_f32, trunc, cmp_lt, mad
         if (gpu && floats) {
             if (drawn->op == 303 || drawn->op == 394 || drawn->op == 447) drawn = &toInteger;
-            else if (drawn->op == 448 || drawn->op == 416) drawn = &toFloat;
+            else if (drawn->op == 448 || drawn->op == 416 || drawn->op == 365) drawn = &toFloat;
+            else if (drawn->op == 351) drawn = &mad; // a quotient: the GPU's division may round its own way
             else if (drawn->op == 136) drawn = &less;
         }
         const Op& o = *drawn;
         const bool compare = o.op < 256, wide = o.op == 374 || o.op == 375, pairs = compare && o.op >= 160;
-        const bool carryIn = o.op >= 296 && o.op <= 298, carry = o.op >= 293 && o.op <= 298, select = o.op == 256;
+        const bool carryIn = o.op >= 296 && o.op <= 298, select = o.op == 256;
+        const bool carry = (o.op >= 293 && o.op <= 298) || o.op == 365; // VOP3b: SGPR destination (v_div_scale_f32's VCC 0)
         const bool floatValues = o.floatOut || (o.floatIn && o.op < 256) || o.op == 256 || o.op == 385; // select and move: floats
         const unsigned dst = wide ? vpair() - 256 : vgpr(!floats || floatValues) - 256;
         // Literal forms: v_madmk_f32 (dst = s0 * K + v1), v_madak_f32 (dst = s0 * v1 + K).

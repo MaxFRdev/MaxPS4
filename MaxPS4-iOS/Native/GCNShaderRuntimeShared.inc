@@ -8,7 +8,7 @@
 GCN_SHARED_SOURCE(
 GCN_FN uint gcn_f16rtz(float f) {
     uint x = gu(f); uint sign = (x >> 16) & 0x8000u; uint biased = (x >> 23) & 0xffu; uint mant = x & 0x7fffffu;
-    if (biased == 0xffu) return sign | 0x7c00u | (mant != 0u ? 0x200u : 0u);
+    if (biased == 0xffu) return mant != 0u ? 0x7e00u : sign | 0x7c00u; // a NaN's sign is the host's: dropped
     int e = int(biased) - 112;
     if (e >= 31) return sign | 0x7bffu;
     if (e <= 0) { if (e < -10) return sign; mant |= 0x800000u; return sign | (mant >> uint(14 - e)); }
