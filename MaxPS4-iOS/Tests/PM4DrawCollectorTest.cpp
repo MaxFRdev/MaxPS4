@@ -207,7 +207,7 @@ int main(int argc, char** argv) {
         assert(f.stats.depthTested == 1 && f.stats.depthWritten == 1 && f.stats.depthOnly == 0 && f.stats.cullBack == 1 && !f.stats.cullFront);
         f.run({0xc0016900, 0x8e, 0, 0xc0012d00, 3, 2});
         assert(f.stats.depthTested == 2 && f.stats.depthOnly == 1 && f.stats.skipped == 1 && f.draws.size() == 1);
-        assert(f.stats.lastDepth.find("16x24") != std::string::npos && f.stats.lastDepth.find("0x100000") != std::string::npos);
+        assert(f.stats.lastDepth().find("16x24") != std::string::npos && f.stats.lastDepth().find("0x100000") != std::string::npos);
         assert(f.stats.depthReport().find("2 dessins") != std::string::npos);
         // The colour draw carries the decoded state: Z_32_FLOAT at 0x100000,
         // 16x24 pixels, test and write with <=, back faces culled, CCW front.
@@ -510,6 +510,10 @@ int main(int argc, char** argv) {
             PM4DrawCollector collector{memory, stats};
             std::vector<std::uint32_t> words = targetState;
             words.insert(words.end(), {0xc0002a00, 0}); // 16-bit indices
+            // A depth buffer tested and written, as most of CoD's draws.
+            words.insert(words.end(), {0xc0056900, 0x10, 1, 0, 0x1000, 0, 0x1000}); // DB_Z_INFO to DB_Z_WRITE_BASE
+            words.insert(words.end(), {0xc0016900, 0x16, 0x7f7f});               // DB_DEPTH_SIZE
+            words.insert(words.end(), {0xc0016900, 0x200, 0x16});                // DB_DEPTH_CONTROL: test, write, LESS
             const unsigned draws = count >= 30000 ? 300 : 3000;
             for (unsigned d = 0; d < draws; ++d) {
                 words.insert(words.end(), {0xc0047600, 0x4c, d, 0x74, 0xa4000000u + d, 0x74}); // VS user data

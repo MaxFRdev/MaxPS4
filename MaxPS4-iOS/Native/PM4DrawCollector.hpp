@@ -43,7 +43,25 @@ struct PM4DrawStats {
     unsigned depthTested = 0, depthWritten = 0, depthOnly = 0, cullFront = 0, cullBack = 0, stencilTested = 0;
     // Colour targets 1-7 drawn with target 0, and those left out (another size or format).
     unsigned extraTargets = 0, extraTargetsDropped = 0;
-    std::string lastDepth;
+    // The last depth-tested draw's DB_Z_INFO, DB_Z_READ_BASE, DB_Z_WRITE_BASE,
+    // DB_DEPTH_SIZE, DB_DEPTH_CONTROL, DB_RENDER_CONTROL, DB_DEPTH_CLEAR,
+    // DB_HTILE_DATA_BASE, PA_SU_SC_MODE_CNTL: kept raw, written as text only
+    // for a report (formatting it at every draw cost CoD's draws a snprintf).
+    std::array<std::uint32_t, 9> lastDepthState{};
+    bool depthSeen = false;
+    std::string lastDepth() const {
+        if (!depthSeen) return {};
+        const auto& r = lastDepthState;
+        float clear;
+        std::memcpy(&clear, &r[6], 4);
+        char text[192];
+        std::snprintf(text, sizeof text, "format %u, lecture 0x%llx, écriture 0x%llx, %ux%u, fonction %u%s, contrôle 0x%x, rendu 0x%x, effacement %g, HTILE 0x%llx, faces 0x%x",
+                      r[0] & 3, (unsigned long long)(std::uint64_t(r[1]) << 8), (unsigned long long)(std::uint64_t(r[2]) << 8),
+                      ((r[3] & 0x7ff) + 1) * 8, (((r[3] >> 11) & 0x7ff) + 1) * 8,
+                      (r[4] >> 4) & 7, r[4] & 4 ? " avec écriture" : "", r[4], r[5], clear,
+                      (unsigned long long)(std::uint64_t(r[7]) << 8), r[8]);
+        return text;
+    }
     std::string depthReport() const {
         char text[200];
         std::snprintf(text, sizeof text, "\nProfondeur : %u dessins testés, %u écrivent, %u sans couleur, %u avec stencil · culling : %u avant, %u arrière",
@@ -72,7 +90,7 @@ struct PM4DrawStats {
                           ceWrites, ceLoads, ceDumps, ceWaits, ceIgnored);
             more += line;
         }
-        return text + more + (lastDepth.empty() ? std::string() : " · dernier : " + lastDepth);
+        return text + more + (depthSeen ? " · dernier : " + lastDepth() : std::string());
     }
     // error: the first failure; last: the latest (the host skips failed draws).
     std::string last;
@@ -582,14 +600,9 @@ private:
         ++stats_.depthTested;
         if (writes) ++stats_.depthWritten;
         if (!(context_[0x8e] & 0xf) || !context_[0x318]) ++stats_.depthOnly;
-        char text[192];
-        std::snprintf(text, sizeof text, "format %u, lecture 0x%llx, écriture 0x%llx, %ux%u, fonction %u%s, contrôle 0x%x, rendu 0x%x, effacement %g, HTILE 0x%llx, faces 0x%x",
-                      context_[0x10] & 3, (unsigned long long)(std::uint64_t(context_[0x12]) << 8),
-                      (unsigned long long)(std::uint64_t(context_[0x14]) << 8),
-                      ((context_[0x16] & 0x7ff) + 1) * 8, (((context_[0x16] >> 11) & 0x7ff) + 1) * 8,
-                      (control >> 4) & 7, writes ? " avec écriture" : "", control, context_[0x00], f(context_[0x0b]),
-                      (unsigned long long)(std::uint64_t(context_[0x05]) << 8), mode);
-        stats_.lastDepth = text;
+        stats_.lastDepthState = {context_[0x10], context_[0x12], context_[0x14], context_[0x16], control, context_[0x00],
+                                 context_[0x0b], context_[0x05], mode};
+        stats_.depthSeen = true;
     }
     // The depth and culling state of the next draw.
     void depthState(PM4Draw& d) const {
