@@ -1000,9 +1000,9 @@ Error PS4Threads::sema_signal(uint64_t handle, int32_t count) {
         if (found == semas_.end()) return srch;
         if (count <= 0 || count > found->max - found->count) return inval;
         found->count += count;
-        signalled = &*found;
+        if (found->waiters) signalled = &*found; // nobody to wake otherwise
     }
-    notify(signalled);
+    if (signalled) notify(signalled);
     return ok;
 }
 Error PS4Threads::sema_cancel(uint64_t handle, int32_t count, uint64_t waiters) {
