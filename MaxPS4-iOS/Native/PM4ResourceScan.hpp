@@ -18,6 +18,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <map>
 #include <unordered_map>
 
 namespace maxps4::gpu {
@@ -104,8 +105,10 @@ public:
         return true;
     }
     const std::vector<PM4Range>& lastRanges() const { return merged_; }
-    // The pixel lane leaves out what reaches no resource (gcnScanSkips); false for tests.
-    bool useSkips = true;
+    // The lanes leave out what reaches no resource (gcnScanSkips); false for
+    // tests. The vertex lane only when its exports are not wanted (a report's).
+    bool useSkips = true, vertexExportsWanted = true;
+    unsigned skipsMissed = 0; // lanes run again whole: they reached what gcnScanSkips did not follow
 private:
     // What a draw's scan depends on, besides guest memory: without its pixel
     // lane, nothing of the pixel program (depth passes of one mesh with
@@ -116,14 +119,15 @@ private:
         unsigned vsUserCount = 0, psUserCount = 0;
         std::uint32_t first = 0, psInputAddr = 0;
         std::array<unsigned, 4> scissor{};
+        bool exports = false; // vertexExportsWanted
         bool operator==(const Inputs& o) const {
             return vs == o.vs && ps == o.ps && vsUserCount == o.vsUserCount && psUserCount == o.psUserCount && first == o.first &&
-                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser;
+                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser && exports == o.exports;
         }
     };
-    static Inputs inputs(const PM4Draw& d, bool pixel) {
+    Inputs inputs(const PM4Draw& d, bool pixel) const {
         Inputs i;
-        i.vs = d.vs; i.vsUserCount = d.vsUserCount;
+        i.vs = d.vs; i.vsUserCount = d.vsUserCount; i.exports = vertexExportsWanted;
         std::copy(d.vsUser, d.vsUser + 16, i.vsUser.begin());
         i.first = d.indices.empty() ? 0 : d.indices.front();
         if (pixel) {
@@ -170,12 +174,12 @@ private:
     std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
     // Pixel programs' instructions the lane leaves out (gcnScanSkips), by
     // address, dropped with the decoded instructions (checkCode).
-    std::unordered_map<std::uint64_t, GCNScanSkips> skips_;
-    const GCNScanSkips* skipsFor(std::uint64_t address) {
+    std::map<std::pair<std::uint64_t, std::uint64_t>, GCNScanSkips> skips_; // by program and fetch shader
+    const GCNScanSkips* skipsFor(std::uint64_t address, std::uint64_t call) {
         if (!useSkips) return nullptr;
-        auto found = skips_.find(address);
-        if (found == skips_.end()) found = skips_.emplace(address, gcnScanSkips(memory_, address)).first;
-        return &found->second;
+        auto found = skips_.find({address, call});
+        if (found == skips_.end()) found = skips_.emplace(std::make_pair(address, call), gcnScanSkips(memory_, address, call)).first;
+        return found->second.at.empty() ? nullptr : &found->second;
     }
     void checkCode(std::uint64_t address) {
         if (!address) return;
@@ -222,17 +226,30 @@ private:
         }
         if (to > from) note(from, std::min<std::uint64_t>(to - from, largest));
     };
+    // What a lane found, dropped when it runs again whole (GCNWave::skipsMissed).
+    struct Mark { std::size_t found, images, loads; };
+    auto mark = [&] { return Mark{found_.size(), images_.size(), scalarLoads_.size()}; };
+    auto back = [&](const Mark& m) { found_.resize(m.found); images_.resize(m.images); samplers_.resize(m.images); scalarLoads_.resize(m.loads); };
     {
-        wave.reset();
-        wave.resource = note;
-        wave.tiledReadsZero = true;
-        wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
-            oversized(true, base, bytes, stride, address);
+        // Its exports (positions, parameters) are wanted only for a report:
+        // without them, the arithmetic that only reaches them is left out.
+        const std::uint64_t fetch = d.vsUserCount >= 2 ? std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32 : 0;
+        auto vertexLane = [&](const GCNScanSkips* skips) {
+            wave.reset();
+            wave.resource = note;
+            wave.tiledReadsZero = true;
+            wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                oversized(true, base, bytes, stride, address);
+            };
+            if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
+            for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
+            wave.v(0, 0) = first;
+            wave.skips = skips;
+            vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
         };
-        if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
-        for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
-        wave.v(0, 0) = first;
-        vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
+        const Mark before = mark();
+        vertexLane(vertexExportsWanted || !d.vs ? nullptr : skipsFor(d.vs, fetch));
+        if (wave.skipsMissed) { back(before); ++skipsMissed; vertexLane(nullptr); }
         vsError_ = wave.error;
         vsExports_.clear();
         for (const auto& e : wave.exports) {
@@ -242,38 +259,42 @@ private:
     }
     psUserCount_ = 0;
     psError_.clear();
-    if (pixel) {
-        wave.reset();
-        wave.resource = note;
-        wave.tiledReadsZero = true;
-        wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
-            oversized(false, base, bytes, stride, address);
-        };
-        if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
-        for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
+    if (pixel && d.ps) { // a depth-only draw may have no pixel program
         std::copy(d.psUser, d.psUser + 16, psUser_.begin());
         psUserCount_ = d.psUserCount;
-        const float x = float(d.scissor[0] + d.scissor[2]) / 2, y = float(d.scissor[1] + d.scissor[3]) / 2;
-        static const unsigned sizes[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-        unsigned reg = 0;
-        for (unsigned bit = 0; bit < 16; ++bit) {
-            if (!((d.psInputAddr >> bit) & 1)) continue;
-            float value[3] = {1.0f / 3, 1.0f / 3, 1.0f / 3};
-            if (bit == 8) value[0] = x + 0.5f;
-            else if (bit == 9) value[0] = y + 0.5f;
-            for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, 0) = gcn_detail::u32(value[k]);
-            reg += sizes[bit];
-        }
-        wave.attribute = [](unsigned, unsigned) { return GCNAttributePlane{}; };
-        wave.skips = d.ps ? skipsFor(d.ps) : nullptr;
-        wave.scalarLoad = [this](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
-            PM4ScalarLoad load{pc, address, count, {}};
-            std::copy(words, words + count, load.words.begin());
-            scalarLoads_.push_back(load);
+        auto pixelLane = [&](const GCNScanSkips* skips) {
+            wave.reset();
+            wave.resource = note;
+            wave.tiledReadsZero = true;
+            wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                oversized(false, base, bytes, stride, address);
+            };
+            if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
+            for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
+            const float x = float(d.scissor[0] + d.scissor[2]) / 2, y = float(d.scissor[1] + d.scissor[3]) / 2;
+            static const unsigned sizes[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+            unsigned reg = 0;
+            for (unsigned bit = 0; bit < 16; ++bit) {
+                if (!((d.psInputAddr >> bit) & 1)) continue;
+                float value[3] = {1.0f / 3, 1.0f / 3, 1.0f / 3};
+                if (bit == 8) value[0] = x + 0.5f;
+                else if (bit == 9) value[0] = y + 0.5f;
+                for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, 0) = gcn_detail::u32(value[k]);
+                reg += sizes[bit];
+            }
+            wave.attribute = [](unsigned, unsigned) { return GCNAttributePlane{}; };
+            wave.scalarLoad = [this](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
+                PM4ScalarLoad load{pc, address, count, {}};
+                std::copy(words, words + count, load.words.begin());
+                scalarLoads_.push_back(load);
+            };
+            wave.skips = skips;
+            wave.run(d.ps);
         };
-        // A depth-only draw may have no pixel program.
-        if (d.ps) wave.run(d.ps);
-        psError_ = d.ps ? wave.error : std::string();
+        const Mark before = mark();
+        pixelLane(skipsFor(d.ps, 0));
+        if (wave.skipsMissed) { back(before); ++skipsMissed; pixelLane(nullptr); }
+        psError_ = wave.error;
     }
     // Sorted, with overlapping or nearly adjacent (4 KiB) ranges merged.
     wave.resource = {}; // Do not retain the callback to this scan's stack.

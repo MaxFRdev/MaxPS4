@@ -11,6 +11,7 @@
 #include "GCNTiling.hpp"
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstring>
 #include <functional>
@@ -102,23 +103,32 @@ using GCNImageCache = std::unordered_map<std::uint64_t, std::vector<std::uint8_t
 // samples whose results do not (`resourceOnly`: their T#, S# and extent are
 // still named, no texel is read). A pixel program's lane spent most of its
 // time in its arithmetic (CoD's: 5 to 10 us a draw), which no address uses.
-// Empty when the program cannot be followed (an indirect jump, M0-relative
-// VGPRs, an undecodable word).
+// `call`: where the program's s_swappc goes (a vertex program's fetch
+// shader), followed as part of it; an s_setpc ends a path (the fetch
+// shader's return). Empty when the program cannot be followed (another
+// call, a fork, M0-relative VGPRs, an undecodable word). Only instructions
+// it followed may run with it: a lane reaching any other stops
+// (GCNWave::skipsMissed) for its caller to run it again whole, whatever a
+// jump's target was.
 struct GCNScanSkips {
-    static constexpr std::uint16_t resourceOnly = 0x8000;
-    // By (pc - base) / 4: 0 to run the instruction there, resourceOnly, or
-    // the dwords of the run of left-out instructions starting there, which
-    // the lane goes past without decoding them.
+    static constexpr std::uint16_t run = 0x4000, resourceOnly = 0x8000;
+    // By (pc - base) / 4: 0 where no instruction was followed, run,
+    // resourceOnly, or the dwords of the run of left-out instructions
+    // starting there, which the lane goes past without decoding them.
     std::uint64_t base = 0;
     std::vector<std::uint16_t> at;
     std::size_t left = 0, namedOnly = 0; // instructions left out, images named only
+    // The jumps it followed: s_swappc to `call`, s_setpc back after an s_swappc.
+    std::uint64_t call = 0;
+    std::vector<std::uint64_t> back;
+    bool returns(std::uint64_t pc) const { return std::find(back.begin(), back.end(), pc) != back.end(); }
     std::uint16_t operator()(std::uint64_t pc) const {
         const std::uint64_t k = (pc - base) >> 2;
         return pc >= base && k < at.size() ? at[k] : 0;
     }
 };
-inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, std::size_t limit = 8192) {
-    struct Item { std::uint64_t pc; GCNInstruction i; };
+inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, std::uint64_t call = 0, std::size_t limit = 8192) {
+    struct Item { std::uint64_t pc; GCNInstruction i; bool keep = true, whole = true; };
     std::vector<Item> items;
     std::unordered_map<std::uint64_t, bool> seen;
     std::vector<std::uint64_t> work{entry};
@@ -131,101 +141,184 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
         const std::size_t available = readGCNWords(memory, pc, words);
         GCNInstruction i{};
         if (!available || decodeGCNInstruction(words, available, std::size_t(pc / 4), i) != GCNError::none) return {};
-        items.push_back({pc, i});
+        items.push_back({pc, i, true, true});
         const std::uint64_t next = pc + 4ull * i.size;
         if (i.encoding == GCNEncoding::sopp) {
             const std::uint64_t target = pc + 4 + 4 * std::int64_t(std::int16_t(i.word0 & 0xffff));
             if (i.opcode == 1) continue;                                   // s_endpgm
             if (i.opcode == 2) { work.push_back(target); continue; }       // s_branch
             if (i.opcode >= 4 && i.opcode <= 9) work.push_back(target);    // s_cbranch_*
-        } else if (i.encoding == GCNEncoding::sop1 && (i.opcode == 32 || i.opcode == 33)) {
-            return {}; // s_setpc_b64, s_swappc_b64
-        } else if (i.encoding == GCNEncoding::sop2 && i.opcode == 41) {
-            return {}; // s_cbranch_g_fork
-        } else if (i.encoding == GCNEncoding::sop1 && i.opcode == 50) {
-            return {}; // s_cbranch_join
+        } else if (i.encoding == GCNEncoding::sop1 && i.opcode == 32) {
+            continue; // s_setpc_b64: a return (where it goes is checked as the lane runs)
+        } else if (i.encoding == GCNEncoding::sop1 && i.opcode == 33) {
+            if (!call) return {};
+            work.push_back(call); // s_swappc_b64: the fetch shader, then back here
+        } else if ((i.encoding == GCNEncoding::sop2 && i.opcode == 43) || (i.encoding == GCNEncoding::sop1 && (i.opcode == 34 || i.opcode == 50))) {
+            return {}; // s_cbranch_g_fork, s_rfe_b64, s_cbranch_join
         }
         work.push_back(next);
     }
-    // VGPRs whose values something kept needs, at any point (flow-insensitive:
-    // a register needed anywhere is needed everywhere, which only keeps more).
-    std::array<bool, 260> needed{};
-    bool changed = false;
-    auto need = [&](unsigned r, unsigned count) {
-        for (unsigned k = 0; k < count && r + k < needed.size(); ++k)
-            if (!needed[r + k]) { needed[r + k] = true; changed = true; }
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.pc < b.pc; });
+    // What each instruction reads and writes: VGPRs (0-255) and scalar
+    // registers (0-127: SGPRs, VCC 106-107, M0 124, EXEC 126-127).
+    // `always`: kept whatever (scalar and memory instructions, v_cmpx);
+    // a vector instruction or interpolation is kept when something kept
+    // reads what it writes; an image sample is run whole only then.
+    enum class Kind : std::uint8_t { always, vector, image };
+    struct Effect {
+        Kind kind = Kind::always;
+        std::uint8_t vRead[3] = {0, 0, 0}, vReadCount[3] = {0, 0, 0}; // VGPR ranges read when kept
+        std::uint8_t sRead[4] = {0, 0, 0, 0}, sReadCount[4] = {0, 0, 0, 0};
+        std::uint8_t vWrite = 0, vWriteCount = 0, sWrite = 0, sWriteCount = 0;
     };
-    auto needed2 = [&](unsigned r, unsigned count) {
-        for (unsigned k = 0; k < count && r + k < needed.size(); ++k) if (needed[r + k]) return true;
-        return false;
-    };
-    struct Vector { unsigned dst = 0, src[3] = {0, 0, 0}; bool sgpr = false; };
-    auto vector = [](const GCNInstruction& i, bool& movrel) {
-        Vector v;
-        unsigned op = 0;
-        const std::uint32_t w = i.word0;
-        switch (i.encoding) {
-        case GCNEncoding::vop2: op = 256 + i.opcode; v.dst = (w >> 17) & 0xff; v.src[0] = w & 0x1ff; v.src[1] = 256 + ((w >> 9) & 0xff); break;
-        case GCNEncoding::vop1: op = 384 + i.opcode; v.dst = (w >> 17) & 0xff; v.src[0] = w & 0x1ff; break;
-        case GCNEncoding::vopc: op = i.opcode; v.src[0] = w & 0x1ff; v.src[1] = 256 + ((w >> 9) & 0xff); break;
-        default:
-            op = i.opcode; v.dst = w & 0xff;
-            v.src[0] = i.word1 & 0x1ff; v.src[1] = (i.word1 >> 9) & 0x1ff; v.src[2] = (i.word1 >> 18) & 0x1ff;
-            break;
-        }
-        // Writes a scalar register, VCC or EXEC: compares, carries, the
-        // divide scales, v_readlane and v_readfirstlane.
-        v.sgpr = op < 256 || (op >= 293 && op <= 298) || op == 365 || op == 366 || op == 374 || op == 375 || op == 257 || op == 384 + 2;
-        movrel = op >= 384 + 66 && op <= 384 + 68;
-        return v;
-    };
-    auto sample = [](const GCNInstruction& i) {
+    std::vector<Effect> effects(items.size());
+    auto sample = [](const GCNInstruction& i) { // not a store, an atomic or image_get_resinfo
         const unsigned op = gcn_detail::imageGather(i.opcode) ? i.opcode - 32 : i.opcode;
         return i.opcode != 8 && i.opcode != 14 && !gcn_detail::imageAtomic(op);
     };
-    // What the kept instructions read whatever happens: compare and scalar
-    // operands, buffer and LDS addresses, image stores' addresses.
-    for (const auto& item : items) {
-        const GCNInstruction& i = item.i;
+    auto scalarRead = [](Effect& e, unsigned code, unsigned count) {
+        if (code >= 128) return; // a constant or literal
+        for (unsigned k = 0; k < 4; ++k) if (!e.sReadCount[k]) { e.sRead[k] = std::uint8_t(code); e.sReadCount[k] = std::uint8_t(count); return; }
+        e.sRead[3] = 0; e.sReadCount[3] = 128; // more than four: all of them, to be safe
+    };
+    for (std::size_t n = 0; n < items.size(); ++n) {
+        const GCNInstruction& i = items[n].i;
+        Effect& e = effects[n];
+        const std::uint32_t w = i.word0, w1 = i.word1;
         switch (i.encoding) {
-        case GCNEncoding::vop1: case GCNEncoding::vop2: case GCNEncoding::vopc: case GCNEncoding::vop3: {
-            bool movrel = false;
-            const Vector v = vector(i, movrel);
-            if (movrel) return {};
-            if (v.sgpr) for (const unsigned src : v.src) if (src >= 256 && src < 512) need(src - 256, 2);
+        case GCNEncoding::sop2: case GCNEncoding::sopc: scalarRead(e, w & 0xff, 2); scalarRead(e, (w >> 8) & 0xff, 2); break;
+        case GCNEncoding::sopk: scalarRead(e, (w >> 16) & 0x7f, 2); break;
+        case GCNEncoding::sop1:
+            if (i.opcode >= 46 && i.opcode <= 47) scalarRead(e, 0, 128); // s_movrels: any of them
+            else scalarRead(e, w & 0xff, 2);
+            break;
+        case GCNEncoding::sopp: if (i.opcode == 6 || i.opcode == 7) scalarRead(e, 106, 2); break;
+        case GCNEncoding::smrd:
+            scalarRead(e, ((w >> 9) & 0x3f) * 2, 4);
+            if (!((w >> 8) & 1)) scalarRead(e, w & 0xff, 1);
+            break;
+        case GCNEncoding::mubuf: case GCNEncoding::mtbuf: {
+            scalarRead(e, ((w1 >> 16) & 0x1f) * 4, 4); scalarRead(e, w1 >> 24, 1);
+            // The address: index and/or offset, or a 64-bit address.
+            const unsigned offen = (w >> 12) & 1, idxen = (w >> 13) & 1, addr64 = (w >> 15) & 1;
+            e.vRead[0] = std::uint8_t(w1 & 0xff); e.vReadCount[0] = std::uint8_t(addr64 ? 2 : offen + idxen);
             break;
         }
-        case GCNEncoding::mubuf: case GCNEncoding::mtbuf: need(i.word1 & 0xff, 2); break;
-        case GCNEncoding::ds: need(i.word1 & 0xff, 2); need((i.word1 >> 8) & 0xff, 2); need((i.word1 >> 16) & 0xff, 2); break;
-        case GCNEncoding::mimg: if (!sample(i)) need(i.word1 & 0xff, 16); break;
-        default: break;
+        case GCNEncoding::ds:
+            e.vRead[0] = std::uint8_t(w1 & 0xff); e.vReadCount[0] = 2;
+            e.vRead[1] = std::uint8_t((w1 >> 8) & 0xff); e.vReadCount[1] = 2;
+            e.vRead[2] = std::uint8_t((w1 >> 16) & 0xff); e.vReadCount[2] = 2;
+            break;
+        case GCNEncoding::mimg:
+            scalarRead(e, ((w1 >> 16) & 0x1f) * 4, 8); scalarRead(e, ((w1 >> 21) & 0x1f) * 4, 4);
+            e.vRead[0] = std::uint8_t(w1 & 0xff); e.vReadCount[0] = 16;
+            if (sample(i)) { e.kind = Kind::image; e.vWrite = std::uint8_t((w1 >> 8) & 0xff); e.vWriteCount = 4; }
+            break;
+        case GCNEncoding::vintrp:
+            e.kind = Kind::vector;
+            e.vWrite = std::uint8_t((w >> 18) & 0xff); e.vWriteCount = 1;
+            if (i.opcode != 2) { e.vRead[0] = std::uint8_t(w & 0xff); e.vReadCount[0] = 1; }
+            break;
+        case GCNEncoding::vop1: case GCNEncoding::vop2: case GCNEncoding::vopc: case GCNEncoding::vop3: {
+            unsigned op = 0, dst = 0, src[3] = {0, 0, 0}, sdst = 106;
+            switch (i.encoding) {
+            case GCNEncoding::vop2: op = 256 + i.opcode; dst = (w >> 17) & 0xff; src[0] = w & 0x1ff; src[1] = 256 + ((w >> 9) & 0xff); break;
+            case GCNEncoding::vop1: op = 384 + i.opcode; dst = (w >> 17) & 0xff; src[0] = w & 0x1ff; break;
+            case GCNEncoding::vopc: op = i.opcode; src[0] = w & 0x1ff; src[1] = 256 + ((w >> 9) & 0xff); break;
+            default:
+                op = i.opcode; dst = w & 0xff;
+                src[0] = w1 & 0x1ff; src[1] = (w1 >> 9) & 0x1ff; src[2] = (w1 >> 18) & 0x1ff;
+                if ((op >= 293 && op <= 298) || op == 365 || op == 366 || op == 374 || op == 375) sdst = (w >> 8) & 0x7f;
+                if (op < 256) sdst = dst;
+                break;
+            }
+            if (op >= 384 + 66 && op <= 384 + 68) return {}; // v_movrel*: M0-relative VGPRs
+            // 64-bit operands (and results) by name: f64, b64/i64/u64, the quad SADs.
+            const std::string name = gcnMnemonic(i);
+            const std::uint8_t width = name.find("64") != std::string::npos || name.find("qsad") != std::string::npos ? 2 : 1;
+            unsigned vreads = 0;
+            for (const unsigned source : src) {
+                if (source >= 256 && source < 512) { e.vRead[vreads] = std::uint8_t(source - 256); e.vReadCount[vreads++] = width; }
+                else if (source && source < 128) scalarRead(e, source, 2);
+            }
+            // Implicit VCC: v_cndmask, the carries in, v_div_fmas.
+            if ((op == 256 || (op >= 296 && op <= 298)) && i.encoding == GCNEncoding::vop2) scalarRead(e, 106, 2);
+            if (op == 367 || op == 368) scalarRead(e, 106, 2);
+            const bool compare = op < 256, exec = compare && ((op >> 4) & 1);
+            if (exec) break; // v_cmpx: EXEC decides what runs after it
+            e.kind = Kind::vector;
+            if (compare) { e.sWrite = std::uint8_t(sdst); e.sWriteCount = 2; break; }
+            if (op == 384 + 2 || op == 257) { e.sWrite = std::uint8_t(dst & 0x7f); e.sWriteCount = 1; break; } // v_readfirstlane, v_readlane
+            e.vWrite = std::uint8_t(dst); e.vWriteCount = width;
+            if ((op >= 293 && op <= 298) || op == 365 || op == 366 || op == 374 || op == 375) { e.sWrite = std::uint8_t(sdst); e.sWriteCount = 2; }
+            break;
+        }
+        default: break; // exports: what they read is not needed
         }
     }
-    // Then what produces a needed register, until nothing changes.
-    do {
+    // Where each instruction may go next: the next one, a branch's target,
+    // an s_swappc's call (and, to be safe, the instruction after it), an
+    // s_setpc back after any s_swappc. The lane checks the last two jumps.
+    std::vector<std::uint64_t> back;
+    for (const auto& item : items)
+        if (item.i.encoding == GCNEncoding::sop1 && item.i.opcode == 33) back.push_back(item.pc + 4ull * item.i.size);
+    auto index = [&](std::uint64_t pc) -> std::size_t {
+        const auto found = std::lower_bound(items.begin(), items.end(), pc, [](const Item& a, std::uint64_t value) { return a.pc < value; });
+        return found != items.end() && found->pc == pc ? std::size_t(found - items.begin()) : items.size();
+    };
+    std::vector<std::vector<std::size_t>> next(items.size());
+    for (std::size_t n = 0; n < items.size(); ++n) {
+        const GCNInstruction& i = items[n].i;
+        const std::uint64_t pc = items[n].pc, after = pc + 4ull * i.size;
+        std::vector<std::uint64_t> to;
+        if (i.encoding == GCNEncoding::sopp && i.opcode == 1) {}
+        else if (i.encoding == GCNEncoding::sopp && i.opcode == 2) to.push_back(pc + 4 + 4 * std::int64_t(std::int16_t(i.word0 & 0xffff)));
+        else if (i.encoding == GCNEncoding::sopp && i.opcode >= 4 && i.opcode <= 9) { to.push_back(pc + 4 + 4 * std::int64_t(std::int16_t(i.word0 & 0xffff))); to.push_back(after); }
+        else if (i.encoding == GCNEncoding::sop1 && i.opcode == 32) to = back;
+        else if (i.encoding == GCNEncoding::sop1 && i.opcode == 33) { to.push_back(call); to.push_back(after); }
+        else to.push_back(after);
+        for (const auto target : to) if (const std::size_t k = index(target); k < items.size()) next[n].push_back(k);
+    }
+    // Backward from each relevant read (an address, a resource's registers,
+    // a scalar instruction's operand, a branch's VCC): the registers whose
+    // value some kept instruction may still read, on some path, before each
+    // instruction. No write kills that (EXEC may keep a vector write from
+    // happening), which only keeps more.
+    using VSet = std::bitset<256>;
+    using SSet = std::bitset<128>;
+    auto vRange = [](unsigned first, unsigned count) { VSet r; for (unsigned k = 0; k < count && first + k < 256; ++k) r.set(first + k); return r; };
+    auto sRange = [](unsigned first, unsigned count) { SSet r; for (unsigned k = 0; k < count && first + k < 128; ++k) r.set(first + k); return r; };
+    std::vector<VSet> vWrites(items.size()), vReads(items.size());
+    std::vector<SSet> sWrites(items.size()), sReads(items.size());
+    for (std::size_t n = 0; n < items.size(); ++n) {
+        const Effect& e = effects[n];
+        vWrites[n] = vRange(e.vWrite, e.vWriteCount); sWrites[n] = sRange(e.sWrite, e.sWriteCount);
+        for (unsigned r = 0; r < 3; ++r) vReads[n] |= vRange(e.vRead[r], e.vReadCount[r]);
+        for (unsigned r = 0; r < 4; ++r) sReads[n] |= sRange(e.sRead[r], e.sReadCount[r]);
+    }
+    const SSet always = sRange(124, 1) | sRange(126, 2); // M0, EXEC
+    std::vector<VSet> vLive(items.size());
+    std::vector<SSet> sLive(items.size());
+    std::vector<bool> kept(items.size()), whole(items.size());
+    for (bool changed = true; changed;) {
         changed = false;
-        for (const auto& item : items) {
-            const GCNInstruction& i = item.i;
-            switch (i.encoding) {
-            case GCNEncoding::vop1: case GCNEncoding::vop2: case GCNEncoding::vopc: case GCNEncoding::vop3: {
-                bool movrel = false;
-                const Vector v = vector(i, movrel);
-                if (!v.sgpr && needed2(v.dst, 2))
-                    for (const unsigned src : v.src) if (src >= 256 && src < 512) need(src - 256, 2);
-                break;
+        for (std::size_t n = items.size(); n-- > 0;) {
+            VSet v; SSet sc;
+            for (const std::size_t k : next[n]) { v |= vLive[k]; sc |= sLive[k]; }
+            const Effect& e = effects[n];
+            whole[n] = e.kind != Kind::image || (vWrites[n] & v).any();
+            kept[n] = e.kind != Kind::vector || (vWrites[n] & v).any() || (sWrites[n] & (sc | always)).any();
+            if (kept[n]) {
+                sc |= sReads[n];
+                if (whole[n]) v |= vReads[n]; // a sample named only does not read its coordinates
             }
-            case GCNEncoding::vintrp:
-                if (needed2((i.word0 >> 18) & 0xff, 1) && i.opcode != 2) need(i.word0 & 0xff, 1);
-                break;
-            case GCNEncoding::mimg:
-                if (sample(i) && needed2((i.word1 >> 8) & 0xff, 4)) need(i.word1 & 0xff, 16);
-                break;
-            default: break;
-            }
+            if (v != vLive[n] || sc != sLive[n]) { vLive[n] = v; sLive[n] = sc; changed = true; }
         }
-    } while (changed);
-    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.pc < b.pc; });
+    }
+    for (std::size_t n = 0; n < items.size(); ++n) { items[n].keep = kept[n]; items[n].whole = whole[n]; }
     GCNScanSkips skips;
+    skips.call = call;
+    skips.back = back;
     const std::uint64_t base = items.front().pc, span = (items.back().pc + 4ull * items.back().i.size - base) / 4;
     if (span > (1u << 20)) return {};
     skips.base = base;
@@ -236,29 +329,18 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
     std::uint32_t nextRun = 0;
     for (auto item = items.rbegin(); item != items.rend(); ++item) {
         const GCNInstruction& i = item->i;
-        bool out = false, named = false;
-        switch (i.encoding) {
-        case GCNEncoding::vop1: case GCNEncoding::vop2: case GCNEncoding::vopc: case GCNEncoding::vop3: {
-            bool movrel = false;
-            const Vector v = vector(i, movrel);
-            out = !v.sgpr && !needed2(v.dst, 2);
-            break;
-        }
-        case GCNEncoding::vintrp: out = !needed2((i.word0 >> 18) & 0xff, 1); break;
-        case GCNEncoding::mimg: named = sample(i) && !needed2((i.word1 >> 8) & 0xff, 4); break;
-        default: break;
-        }
+        const bool out = !item->keep, named = item->keep && !item->whole;
         const std::size_t k = std::size_t((item->pc - base) / 4);
         std::uint32_t run = 0;
         if (out) {
             run = i.size + (nextPc == item->pc + 4ull * i.size ? nextRun : 0);
-            run = std::min<std::uint32_t>(run, 0x7fff);
+            run = std::min<std::uint32_t>(run, GCNScanSkips::run - 1);
             skips.at[k] = std::uint16_t(run);
             ++skips.left;
         } else if (named) {
             skips.at[k] = GCNScanSkips::resourceOnly;
             ++skips.namedOnly;
-        }
+        } else skips.at[k] = GCNScanSkips::run;
         nextPc = item->pc; nextRun = run;
     }
     return skips;
@@ -396,8 +478,10 @@ public:
     // Resource scans only: a tiled image reads as zeros instead of ending the run.
     bool tiledReadsZero = false;
     // Resource scans only: instructions left out of the run (gcnScanSkips),
-    // for the program run next. Their results stay as they were.
+    // for the program run next. Their results stay as they were. A run that
+    // reached an instruction they do not cover stopped, `skipsMissed` set.
     const GCNScanSkips* skips = nullptr;
+    bool skipsMissed = false;
     // Called as `resource` for the resources a store instruction writes.
     std::function<void(std::uint64_t base, std::uint64_t bytes)> stored;
     // Called with every V# access: its extent, stride and the address the
@@ -423,7 +507,7 @@ public:
         if (ldsTouched_) { std::fill(lds.begin(), lds.end(), 0); ldsTouched_ = false; } // scans reset per draw
         ldsBytes = 65536;
         attribute = {}; resource = {}; imageResource = {}; stored = {}; buffer = {}; images = nullptr; tiledReadsZero = false; scalarLoad = {};
-        skips = nullptr; resultsUnneeded_ = false;
+        skips = nullptr; skipsMissed = false; resultsUnneeded_ = false;
         setExec(lanes_ == 64 ? ~0ull : ((1ull << lanes_) - 1));
     }
 
@@ -438,7 +522,13 @@ public:
         for (std::size_t steps = 0; steps < maxInstructions; ++steps) {
             if (skips) {
                 const std::uint16_t at = (*skips)(pc);
-                if (at && at != GCNScanSkips::resourceOnly) { pc += 4ull * at; continue; }
+                if (!at) { // not followed by gcnScanSkips: the caller runs it again without
+                    skipsMissed = true;
+                    char text[64]; std::snprintf(text, sizeof text, "scan skips: 0x%llx not followed", (unsigned long long)pc);
+                    error = text;
+                    return false;
+                }
+                if (at < GCNScanSkips::run) { pc += 4ull * at; continue; }
                 resultsUnneeded_ = at == GCNScanSkips::resourceOnly;
             }
             GCNInstruction decoded;
@@ -448,6 +538,7 @@ public:
             std::uint64_t next = pc + 4ull * i.size;
             bool ended = false;
             if (!execute(i, pc, next, ended)) {
+                if (skipsMissed) return false; // the caller runs it again without them
                 // A later skip in a lenient run: counted, its message not built
                 // (memory failures still end the run below).
                 if (lenient && !ended && !first.empty() &&
@@ -486,6 +577,13 @@ private:
     std::vector<std::uint32_t> v_;
     bool ldsTouched_ = false;
     bool resultsUnneeded_ = false; // the image instruction running is in skips->resourceOnly
+    // A jump gcnScanSkips did not follow: the run stops, its caller runs it again without them.
+    bool missedSkips(std::uint64_t target) {
+        skipsMissed = true;
+        char text[64]; std::snprintf(text, sizeof text, "scan skips: jump to 0x%llx not followed", (unsigned long long)target);
+        error = text;
+        return false;
+    }
 
     bool fail(const std::string& message) { error = message; return false; }
     bool active(unsigned lane) const { return lane < lanes_ && ((exec() >> lane) & 1); }
@@ -693,8 +791,8 @@ private:
         case 27: setScalar(d, s[d] & ~(1u << (x & 31))); return true;
         case 29: setScalar(d, s[d] | (1u << (x & 31))); return true;
         case 31: setScalar64(d, pc + 4); return true;
-        case 32: next = X; return true;
-        case 33: setScalar64(d, next); next = X; return true;
+        case 32: if (skips && !skips->returns(X)) return missedSkips(X); next = X; return true;
+        case 33: if (skips && X != skips->call) return missedSkips(X); setScalar64(d, next); next = X; return true;
         case 36: return saveexec(X & exec());
         case 37: return saveexec(X | exec());
         case 38: return saveexec(X ^ exec());

@@ -1711,6 +1711,9 @@ id<MTLSamplerState> PM4MetalRenderer::nativeSampler(const std::array<std::uint32
 // the same programs and tables.
 const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel) {
     if (!pixel) ++scansWithoutPixel;
+    // The vertex lane's exports (position, parameters) only feed the
+    // report's probes and draw details: without them, its arithmetic is left out.
+    scanner_.vertexExportsWanted = details_ || probeFrame_;
     if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d, pixel)) {
         ++scansReused;
         return scanner_.lastRanges();

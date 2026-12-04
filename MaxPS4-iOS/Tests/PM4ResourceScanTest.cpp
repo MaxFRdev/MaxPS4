@@ -104,12 +104,39 @@ int main(int argc, char** argv) {
         const auto all = depth.scan(d, true);
         assert(all.size() == 2 && !depth.images().empty() && !depth.sameDraw(d, false));
     }
+    // The scalar registers a program writes from vector instructions (VCC
+    // and SGPR pairs of compares and carries, v_readfirstlane's): left out
+    // with them when nothing kept reads them, so a run's last values there
+    // may differ. What scalar instructions make of them is compared.
+    auto vectorWritten = [](const GCNMemory& memory, std::uint64_t entry) {
+        std::array<bool, 128> written{};
+        for (std::uint64_t pc = entry; pc < entry + 16384;) {
+            std::uint32_t words[3]; const auto n = readGCNWords(memory, pc, words);
+            GCNInstruction i{};
+            if (!n || decodeGCNInstruction(words, n, std::size_t(pc / 4), i) != GCNError::none) break;
+            const std::uint32_t w = i.word0;
+            if (i.encoding == GCNEncoding::vopc) written[106] = written[107] = true;
+            else if (i.encoding == GCNEncoding::vop2 && (i.opcode == 1 || (i.opcode >= 37 && i.opcode <= 42))) {
+                if (i.opcode == 1) written[(w >> 17) & 0x7f] = true; else written[106] = written[107] = true;
+            } else if (i.encoding == GCNEncoding::vop1 && i.opcode == 2) written[(w >> 17) & 0x7f] = true;
+            else if (i.encoding == GCNEncoding::vop3) {
+                const unsigned op = i.opcode, sdst = op < 256 ? (w & 0xff) : (w >> 8) & 0x7f;
+                if (op < 256 || (op >= 293 && op <= 298) || op == 365 || op == 366 || op == 374 || op == 375)
+                    if (sdst < 127) written[sdst] = written[sdst + 1] = true;
+                if (op == 257 || op == 386) written[w & 0x7f] = true;
+            }
+            if (i.encoding == GCNEncoding::sopp && i.opcode == 1 && pc > entry + 4 * 400) break;
+            pc += 4ull * i.size;
+        }
+        written[126] = written[127] = false; // EXEC: v_cmpx is always kept
+        return written;
+    };
     { // gcnScanSkips: a one-lane run without the instructions it leaves out
       // names the same resources, buffer accesses (addresses included), T#s,
       // S#s and scalar loads, and ends with the same scalar registers, VCC,
       // EXEC and SCC, over random compute and pixel programs (their loads,
       // images, compares, kills and branches); stores dropped, as a scan's.
-        std::size_t left = 0, imagesNamedOnly = 0;
+        std::size_t left = 0, imagesNamedOnly = 0, unfollowed = 0;
         for (unsigned p = 0; p < 128; ++p)
             for (const bool pixel : {false, true}) {
                 const unsigned program = pixel ? randomPixelBase + p : p;
@@ -117,6 +144,7 @@ int main(int argc, char** argv) {
                 loadRandomCS(a, program, randomCount, false, pixel);
                 const GCNMemory scan{a.memory.read, [](std::uint64_t, const void*, std::size_t) { return true; }};
                 const GCNScanSkips skips = gcnScanSkips(scan, randomCS);
+                const auto vector = vectorWritten(scan, randomCS);
                 auto run = [&](const GCNScanSkips* with) {
                     GCNWave wave(scan, 1);
                     wave.lenient = true; wave.tiledReadsZero = true;
@@ -146,9 +174,10 @@ int main(int argc, char** argv) {
                     const bool ran = wave.run(randomCS);
                     log += ran ? " ran " : " stopped ";
                     log += wave.error + " scc " + std::to_string(wave.scc);
-                    for (unsigned k = 0; k < 128; ++k) log += ' ' + std::to_string(wave.s[k]);
+                    for (unsigned k = 0; k < 128; ++k) log += vector[k] ? std::string(" -") : ' ' + std::to_string(wave.s[k]);
                     return log;
                 };
+                if (skips.at.empty()) { ++unfollowed; continue; }
                 const std::string all = run(nullptr), part = run(&skips);
                 if (all != part) {
                     std::printf("FAIL scan skips, %s program %u:\n  all  %s\n  part %s\n", pixel ? "pixel" : "compute", p, all.c_str(), part.c_str());
@@ -156,8 +185,116 @@ int main(int argc, char** argv) {
                 }
                 left += skips.left; imagesNamedOnly += skips.namedOnly;
             }
-        std::printf("scan skips: %zu instructions left out, %zu images named only, over 256 random programs\n", left, imagesNamedOnly);
+        std::printf("scan skips: %zu instructions left out, %zu images named only, over 256 random programs (%zu not followed)\n",
+                    left, imagesNamedOnly, unfollowed);
+        assert(unfollowed < 64);
         assert(left > 1000);
+        // Programs whose arithmetic splits in two: v20-v49 reaching only the
+        // exports, v1-v8 the buffer addresses, v_readfirstlane (a scalar
+        // load's offset) and compares (VCC: v_cndmask, forward branches), and
+        // v50-v59, computed from one another, going into both: what reaches
+        // an address, through chains of them, is kept, the rest left out.
+        std::size_t splitLeft = 0;
+        for (unsigned p = 0; p < 400; ++p) {
+            RandomBits random{0x7f4a7c159e3779b9ull + p * 0x632be59bd9b4e019ull};
+            std::vector<std::uint32_t> code;
+            auto vop2 = [&](unsigned op, unsigned dst, unsigned src0, unsigned vsrc1) { code.push_back(op << 25 | dst << 17 | vsrc1 << 9 | src0); };
+            auto a = [&] { return 20 + random.below(40); };          // any of v20-v59, read
+            auto out = [&] { return 20 + random.below(30); };        // v20-v49, written
+            auto in = [&] { return 50 + random.below(10); };         // v50-v59, into the address registers
+            auto b = [&] { return 1 + random.below(8); };
+            static const unsigned floatOps[] = {3, 4, 8}, bitOps[] = {22, 27, 28, 29};
+            for (unsigned k = 1; k <= 8; ++k) code.push_back(0x7e000000u | k << 17 | 1u << 9 | (8 + random.below(8)));        // v_mov_b32 v[k], s[8-15]
+            for (unsigned k = 20; k <= 59; ++k) code.push_back(0x7e000000u | k << 17 | 1u << 9 | (8 + random.below(8)));
+            for (unsigned n = 0; n < 60; ++n) {
+                const unsigned kind = random.below(100);
+                if (kind < 40) vop2(floatOps[random.below(3)], out(), 256 + a(), a());
+                else if (kind < 50) vop2(floatOps[random.below(3)], in(), 256 + in(), in());
+                else if (kind < 62) vop2(bitOps[random.below(4)], b(), 256 + b(), b());
+                else if (kind < 70) vop2(29, b(), 256 + in(), b());                                 // v_xor_b32 into an address register
+                else if (kind < 75) vop2(28, out(), 256 + b(), a());
+                else if (kind < 83) {                                                              // buffer_load_dword, offen, at v[b] & 0xffc
+                    const unsigned t = b();
+                    vop2(27, t, 16, b());                                                          // v_and_b32 v[t], s16, v[b]
+                    code.push_back(0xe0000000u | 12u << 18 | 1u << 12);
+                    code.push_back(128u << 24 | (random.chance(50) ? out() : b()) << 8 | t);
+                } else if (kind < 89) {                                                            // v_readfirstlane, s_and_b32, s_buffer_load_dword
+                    code.push_back(0x7e000000u | 20u << 17 | 2u << 9 | (256 + b()));
+                    code.push_back(0x80000000u | 14u << 23 | 20u << 16 | 16u << 8 | 20u);
+                    code.push_back(0xc0000000u | 8u << 22 | (24u + random.below(4)) << 15 | 0u << 9 | 20u);
+                } else if (kind < 95) {                                                            // v_cmp_lt_u32, v_cndmask_b32
+                    code.push_back(0x7c000000u | 0xc1u << 17 | b() << 9 | (256 + b()));
+                    if (random.chance(50)) vop2(0, out(), 256 + a(), a()); else vop2(0, b(), 256 + in(), in());
+                } else {                                                                           // v_cmp_lt_u32, s_cbranch_vccz over 1-3
+                    code.push_back(0x7c000000u | 0xc1u << 17 | b() << 9 | (256 + b()));
+                    const unsigned over = 1 + random.below(3);
+                    code.push_back(0xbf800000u | 6u << 16 | over);
+                    for (unsigned k = 0; k < over; ++k)
+                        if (random.chance(50)) vop2(floatOps[random.below(3)], out(), 256 + a(), a()); else vop2(bitOps[random.below(4)], b(), 256 + b(), b());
+                }
+            }
+            code.insert(code.end(), {0xf800000fu, 23u << 24 | 22u << 16 | 21u << 8 | 20u, 0xf800081fu, 27u << 24 | 26u << 16 | 25u << 8 | 24u, 0xbf810000u});
+            Arena a2;
+            for (unsigned k = 0; k < 4096; k += 4) a2.put(randomSource + k, random.next());
+            a2.code(randomCS, std::initializer_list<std::uint32_t>{});
+            for (std::size_t k = 0; k < code.size(); ++k) a2.put(randomCS + 4 * k, code[k]);
+            const GCNMemory scan{a2.memory.read, [](std::uint64_t, const void*, std::size_t) { return true; }};
+            const GCNScanSkips skips = gcnScanSkips(scan, randomCS);
+            const auto vector = vectorWritten(scan, randomCS);
+            assert(!skips.at.empty());
+            auto run = [&](const GCNScanSkips* with) {
+                GCNWave wave(scan, 1);
+                wave.lenient = true;
+                std::string log;
+                char line[96];
+                wave.resource = [&](std::uint64_t base, std::uint64_t bytes) {
+                    std::snprintf(line, sizeof line, " r%llx+%llx", (unsigned long long)base, (unsigned long long)bytes); log += line; };
+                wave.buffer = [&](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                    std::snprintf(line, sizeof line, " b%llx+%llx/%u@%llx", (unsigned long long)base, (unsigned long long)bytes, stride,
+                                  (unsigned long long)address); log += line; };
+                wave.scalarLoad = [&](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
+                    std::snprintf(line, sizeof line, " s%llx@%llx", (unsigned long long)pc, (unsigned long long)address); log += line;
+                    for (unsigned k = 0; k < count; ++k) log += ' ' + std::to_string(words[k]);
+                };
+                const std::uint32_t source[4] = {std::uint32_t(randomSource), 0, 4096, 0x50fac};
+                for (unsigned k = 0; k < 4; ++k) wave.s[k] = source[k];
+                for (unsigned k = 8; k < 16; ++k) wave.s[k] = randomSgprs[k];
+                wave.s[16] = 0xffc;
+                wave.skips = with;
+                log += wave.run(randomCS) ? " ran " : " stopped ";
+                log += wave.error + " scc " + std::to_string(wave.scc);
+                for (unsigned k = 0; k < 128; ++k) log += vector[k] ? std::string(" -") : ' ' + std::to_string(wave.s[k]);
+                return log;
+            };
+            const std::string all = run(nullptr), part = run(&skips);
+            if (all != part) { std::printf("FAIL scan skips, split program %u:\n  all  %s\n  part %s\n", p, all.c_str(), part.c_str()); return 1; }
+            splitLeft += skips.left;
+        }
+        std::printf("scan skips: %zu instructions left out of 400 split programs\n", splitLeft); std::fflush(stdout);
+        assert(splitLeft > 400 * 15);
+        // A vertex program calling its fetch shader (s_swappc, back through
+        // s_setpc): followed as one, its position arithmetic left out when no
+        // export is wanted; a call elsewhere than the shader followed stops
+        // the lane (GCNWave::skipsMissed), which the scanner runs again whole.
+        {
+            const GCNScanSkips fetched = gcnScanSkips(arena.memory, fetchVS, fetchShader);
+            assert(!fetched.at.empty() && fetched.left == 2 && fetched(fetchShader) == GCNScanSkips::run);
+            assert(gcnScanSkips(arena.memory, fetchVS).at.empty()); // a call it was not told about
+            const GCNScanSkips elsewhere = gcnScanSkips(arena.memory, fetchVS, fetchShaderBelow);
+            GCNWave lane(arena.memory, 1);
+            lane.lenient = true;
+            for (unsigned k = 0; k < d.vsUserCount; ++k) lane.s[k] = d.vsUser[k];
+            lane.skips = &elsewhere;
+            assert(!lane.run(fetchVS) && lane.skipsMissed);
+            for (const bool wanted : {true, false}) {
+                PM4ResourceScanner vertex(arena.memory);
+                vertex.vertexExportsWanted = wanted;
+                const auto found = vertex.scan(d);
+                assert(found.size() == 2 && found[0].base == 0x10c00 && found[0].size == 0x230 && vertex.skipsMissed == 0);
+                assert(vertex.vertexRan() && vertex.vertexExports().size() == 2);
+                if (wanted) assert(gcn_detail::f32(vertex.vertexExports()[1][1]) == fetchVertices[0][0] * 9 + fetchVertices[0][1]);
+            }
+        }
         // The scanner's pixel lane with them finds what it finds without.
         for (const bool use : {false, true}) {
             PM4ResourceScanner withSkips(arena.memory, true);
