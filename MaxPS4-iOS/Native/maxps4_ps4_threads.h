@@ -169,7 +169,22 @@ private:
     struct MutexAttr { uint64_t token = 0, slot = 0; uint32_t type = error_check; };
     PS4GuestMemory& memory_;
     mutable std::mutex guard_;
-    std::condition_variable changed_;
+    // Waiters sleep on the channel of the object they wait for (the address
+    // of its record), and a change wakes that channel alone. One condition
+    // variable for all woke every waiting guest thread, sleeps included, at
+    // every event flag set, semaphore signal or unlock (CoD's main thread set
+    // a flag 31000 times a second), each to look and sleep again. Objects
+    // sharing a channel only make their waiters look again, as before.
+    static constexpr size_t channel_count = 64;
+    std::array<std::condition_variable, channel_count> channels_;
+    std::condition_variable& channel(const void* object) {
+        const auto at = uint64_t(reinterpret_cast<std::uintptr_t>(object));
+        return channels_[size_t(((at >> 4) * 0x9e3779b97f4a7c15ull) >> 58) % channel_count];
+    }
+    void notify(const void* object) { channel(object).notify_all(); }
+    void notify_everyone() { for (auto& c : channels_) c.notify_all(); }
+    // The channel of waits only an interruption ends (a sleep, a deadlock).
+    char interrupt_only_ = 0;
     std::array<uint64_t, thread_limit> threads_{};
     std::array<Mutex, mutex_limit> mutexes_{};
     std::array<Cond, cond_limit> conds_{};
@@ -208,9 +223,9 @@ private:
     std::array<Flag, flag_limit> flags_{};
     // A readable name of at most 32 bytes (0: none).
     ps4::Error check_name(uint64_t name) const;
-    // Waits on changed_ until `ready`, for the microseconds at `timeout` when
-    // non-zero; writes back what remains. True when it timed out.
-    template <typename Ready> bool wait_timeout(std::unique_lock<std::mutex>& lock, uint64_t timeout, uint64_t micros, Ready ready);
+    // Waits on the channel of `object` until `ready`, for the microseconds at
+    // `timeout` when non-zero; writes back what remains. True when it timed out.
+    template <typename Ready> bool wait_timeout(std::unique_lock<std::mutex>& lock, const void* object, uint64_t timeout, uint64_t micros, Ready ready);
     // values_[thread index][key].
     std::array<std::array<uint64_t, key_limit>, thread_limit> values_{};
     RwLock* acquire_rwlock(uint64_t slot, ps4::Error& error);
