@@ -101,6 +101,14 @@ struct GameMetalState {
     // Where the submissions' time goes: the whole collector pass, and inside
     // it the draw and dispatch callbacks (encoding, copies, waits included).
     double executeMs = 0, drawCallMs = 0, dispatchCallMs = 0;
+    // Inside "lecture des commandes" (the collector's own time): its reads of
+    // guest memory (index buffers, indirect buffers, DMA sources), and the
+    // compute stores written back when a submission ends. `inCallback`:
+    // reads during a draw or dispatch callback are the renderer's, not counted.
+    double commandReadMs = 0, endFlushMs = 0;
+    std::uint64_t commandReads = 0, commandReadBytes = 0;
+    int inCallback = 0;
+    bool collecting = false; // inside collector.execute (the submission thread, under `mutex`)
     // A capture (PM4Capture.hpp): armed until the next displayed frame, then
     // recording until `captureFrames` more were displayed. Under `mutex`.
     std::unique_ptr<PM4CaptureWriter> capture;
@@ -200,8 +208,9 @@ struct GameMetalState {
         if (renderer.untranslatedDraws)
             native = [NSString stringWithFormat:@"\nProgrammes non traduits : %u dessins écartés · dernier : %@ · par raison :%@%@",
                 renderer.untranslatedDraws, U(renderer.lastUntranslated), U(renderer.untranslatedSummary()), native];
-        native = [NSString stringWithFormat:@"\nSoumissions : %.0f ms en tout · lecture des commandes %.0f ms · dessins %.0f ms · calculs %.0f ms (attentes comprises : analyse des ressources %.0f ms, remplissages %.0f ms, kernels %.0f ms, zones partagées %.0f ms, copies %.0f ms)%@",
-            executeMs, std::max(0.0, executeMs - drawCallMs - dispatchCallMs), drawCallMs, dispatchCallMs,
+        native = [NSString stringWithFormat:@"\nSoumissions : %.0f ms en tout · lecture des commandes %.0f ms (dont lectures de la mémoire du jeu %.0f ms : %llu, %.0f Mio ; stockages des calculs rendus en fin de lot %.0f ms) · dessins %.0f ms · calculs %.0f ms (attentes comprises : analyse des ressources %.0f ms, remplissages %.0f ms, kernels %.0f ms, zones partagées %.0f ms, copies %.0f ms)%@",
+            executeMs, std::max(0.0, executeMs - drawCallMs - dispatchCallMs), commandReadMs, (unsigned long long)commandReads,
+            double(commandReadBytes) / (1 << 20), endFlushMs, drawCallMs, dispatchCallMs,
             renderer.dispatchScanMs, renderer.dispatchFillMs, renderer.dispatchKernelMs, renderer.dispatchPlaceMs, renderer.dispatchCopyMs, native];
         native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot, %u pour une lecture, %u lectures en place sans attente) · remplissages %u (%u refus%@%@) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio, %u zones en place) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%@%@%@",
             barriers, mostBarriers, renderer.flushesWanted, renderer.readsInPlace, renderer.fillsDone, renderer.fillsRefused, U(renderer.fillRefusal.empty() ? "" : ", dernier : "), U(renderer.fillRefusal), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20), renderer.computeInPlace(),
@@ -261,8 +270,11 @@ struct GameMetalState {
     GameMetalState(id<MTLDevice> device, MaxPS4GameMemoryReader reader,
                    MaxPS4GameMemoryWriter writer, bool nativeTextures)
         : memory{[this, reader](uint64_t a, void* d, size_t n) {
+                     const bool counted = collecting && inCallback == 0;
+                     const auto started = counted ? Clock::now() : Clock::time_point{};
                      const bool read = reader(a,d,n);
                      if (read && capture) capture->touch(a, n); // the page as it was at its first read
+                     if (counted) { commandReadMs += elapsedMs(started); ++commandReads; commandReadBytes += n; }
                      return read; },
                  // DMA_DATA packets copy guest memory in submission order (PM4DrawCollector::dmaData).
                  // The renderer's copies of what they overwrite are dropped.
@@ -466,8 +478,9 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.batchBarriers = 0;
         s.enter(3);
         const auto executeStarted = Clock::now();
+        s.collecting = true;
         s.collector.execute(words, count, [&](const PM4Draw& draw) {
-            struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDraw{s.drawCallMs};
+            struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDraw{s.drawCallMs, s.inCallback};
             ++s.phaseDraw; s.phasePS = draw.ps;
             if (s.capture) s.captureDraw(draw);
             // After a refused draw the rest of this submission is left out too:
@@ -489,7 +502,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 encodeFailure = true;
             }
         }, [&](const PM4Dispatch& dispatch) {
-            struct Timed { double& ms; Clock::time_point since = Clock::now(); ~Timed() { ms += elapsedMs(since); } } timedDispatch{s.dispatchCallMs};
+            struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDispatch{s.dispatchCallMs, s.inCallback};
             if (s.capture) s.captureDispatch(dispatch);
             // A dispatch that cannot run is skipped, as before compute support.
             // After a refused draw the rest of this submission is left out too:
@@ -516,7 +529,14 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }
         });
         // Stores still pending go back before the queue retires the submission's labels.
-        if (!barrierFailure && s.renderer.hasPendingGuestWrites()) flushComputeWrites();
+        if (!barrierFailure && s.renderer.hasPendingGuestWrites()) {
+            const auto flushStarted = Clock::now();
+            ++s.inCallback; // its reads are the renderer's
+            flushComputeWrites();
+            --s.inCallback;
+            s.endFlushMs += elapsedMs(flushStarted);
+        }
+        s.collecting = false;
         s.executeMs += elapsedMs(executeStarted);
         s.enter(4);
         s.renderer.endBatch();

@@ -543,6 +543,24 @@ private:
     std::array<std::uint32_t, 0x400> context_{}, shader_{}, uconfig_{};
     unsigned indexBytes_ = 2;
     std::vector<std::uint8_t> indexScratch_; // 16-bit indices as read, reused (collect)
+    // The draw's index list, lent to each PM4Draw and taken back after its
+    // callback, instead of a new vector per draw (allocated and zeroed each
+    // time; a large mesh's list, pages mapped anew).
+    std::vector<std::uint32_t> indexStore_;
+    // 16-bit indices to 32 bits plus `offset`; true if one equals `marker`.
+    // Separate buffers (restrict) and no early exit: the compiler widens
+    // several indices per instruction.
+    static bool widen16(const std::uint8_t* __restrict from, std::uint32_t* __restrict to, std::uint32_t count,
+                        std::uint32_t marker, std::uint32_t offset) {
+        std::uint32_t hits = 0;
+        for (std::uint32_t k = 0; k < count; ++k) {
+            std::uint16_t value;
+            std::memcpy(&value, from + 2 * std::size_t(k), 2);
+            hits |= std::uint32_t(value == marker);
+            to[k] = std::uint32_t(value) + offset;
+        }
+        return hits != 0;
+    }
     std::uint64_t indexBase_ = 0; // Persists across submissions, like INDEX_TYPE.
     std::map<std::uint64_t, std::array<std::uint32_t, 2>> pendingClears_; // by target, see PM4Draw::fastClear
     unsigned depth_ = 0; // INDIRECT_BUFFER nesting
@@ -619,6 +637,11 @@ private:
         ++stats_.draws;
         noteDepth();
         PM4Draw d;
+        struct Lend { // the index list back to the store, whatever the return
+            std::vector<std::uint32_t>& store; std::vector<std::uint32_t>& list;
+            ~Lend() { store.swap(list); }
+        } lend{indexStore_, d.indices};
+        d.indices.swap(indexStore_);
         depthState(d);
         d.colour = (context_[0x8e] & 0xf) && context_[0x318];
         // A stencil write without colour (a mask, a shadow volume) is a depth-only draw too.
@@ -676,6 +699,8 @@ private:
             if (!triangles) { ++stats_.skipped; return; }
             if (!split && triangles > (1u << 20) / 3) { stats_.fail("expanded draw count"); return; }
         }
+        // Capacity kept from earlier draws: the values are all written below.
+        if (d.indices.capacity() < count) { d.indices.clear(); d.indices.reserve(std::max<std::size_t>(count, 4096)); }
         d.indices.resize(count);
         // One pass over the indices: VGT_INDX_OFFSET added (fans and split
         // strips add it as they expand) and the restart marker looked for in
@@ -706,12 +731,7 @@ private:
                 if (from != reinterpret_cast<const std::uint8_t*>(d.indices.data())) std::memcpy(d.indices.data(), from, bytes);
                 if (restart || offset)
                     for (auto& value : d.indices) { marked |= value == marker; value += offset; }
-            } else for (std::uint32_t k = 0; k < count; ++k) {
-                std::uint16_t value;
-                std::memcpy(&value, from + 2 * std::size_t(k), 2);
-                marked |= value == marker;
-                d.indices[k] = value + offset;
-            }
+            } else marked = widen16(from, d.indices.data(), count, marker, offset);
         } else for (std::uint32_t k = 0; k < count; ++k) d.indices[k] = k;
         // A retained enable bit alone does not invalidate other topologies.
         // Refuse an actual restart there until their assembly rules are supported.

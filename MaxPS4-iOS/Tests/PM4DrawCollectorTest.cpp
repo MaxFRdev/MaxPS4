@@ -1,6 +1,8 @@
 #include "../Native/PM4DrawCollector.hpp"
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 
 using namespace maxps4::gpu;
 namespace {
@@ -35,7 +37,7 @@ struct Fixture {
     }
 };
 }
-int main() {
+int main(int argc, char** argv) {
     {
         // INDIRECT_BUFFER runs the buffer it points to, in order, with the
         // current state; an unreadable one is counted as lost.
@@ -494,4 +496,33 @@ int main() {
     b.run({0xc0033500, 3, 0, 3, 0});
     assert(a.stats.failed == 0 && b.stats.error == "index offset draw range");
     std::puts("PASS PM4 index-offset draws: 16/32-bit indices, persistent 48-bit bases, vertex offsets, bounds and isolation");
+    // --benchmark: what collecting an indexed draw costs (16-bit indices, a
+    // few register writes per draw, as a game's stream), per draw and index.
+    if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
+        for (const unsigned count : {300u, 3000u, 30000u}) {
+            std::vector<std::uint8_t> indices(count * 2);
+            for (unsigned k = 0; k < count; ++k) { const std::uint16_t v = std::uint16_t(k * 7 % 5000); std::memcpy(indices.data() + 2 * k, &v, 2); }
+            const std::uint64_t base = 0x10000;
+            GCNMemory memory{[&](std::uint64_t a, void* out, std::size_t n) {
+                if (a < base || a - base + n > indices.size()) return false;
+                std::memcpy(out, indices.data() + (a - base), n); return true; }, {}};
+            PM4DrawStats stats;
+            PM4DrawCollector collector{memory, stats};
+            std::vector<std::uint32_t> words = targetState;
+            words.insert(words.end(), {0xc0002a00, 0}); // 16-bit indices
+            const unsigned draws = count >= 30000 ? 300 : 3000;
+            for (unsigned d = 0; d < draws; ++d) {
+                words.insert(words.end(), {0xc0047600, 0x4c, d, 0x74, 0xa4000000u + d, 0x74}); // VS user data
+                words.insert(words.end(), {0xc0016900, 0x206, 0x43f});                        // PA_CL_VTE_CNTL
+                words.insert(words.end(), {0xc0042700, count, std::uint32_t(base), 0, count, 0}); // DRAW_INDEX_2
+            }
+            std::uint64_t sink = 0;
+            const auto started = std::chrono::steady_clock::now();
+            for (int pass = 0; pass < 3; ++pass)
+                collector.execute(words.data(), words.size(), [&](const PM4Draw& draw) { sink += draw.indices.size() + draw.indices[draw.indices.size() / 2]; });
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / (3.0 * draws);
+            if (stats.failed || !sink) { std::printf("FAIL collect benchmark: %s (%u failed)\n", stats.error.c_str(), stats.failed); return 1; }
+            std::printf("PM4 COLLECT benchmark: %u 16-bit indices, %.2f us/draw (%.2f ns/index)\n", count, us, us * 1000 / count);
+        }
+    }
 }

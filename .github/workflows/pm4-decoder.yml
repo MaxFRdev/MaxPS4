@@ -132,6 +132,9 @@ jobs:
           xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic MaxPS4-iOS/Tests/PM4ResourceScanTest.cpp \
             -o build/pm4/resource-scan-benchmark
           build/pm4/resource-scan-benchmark --benchmark
+          xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic MaxPS4-iOS/Tests/PM4DrawCollectorTest.cpp \
+            -o build/pm4/collector-benchmark
+          build/pm4/collector-benchmark --benchmark
       - name: Compile actual bridge and Swift renderer for iPhone arm64
         run: |
           set -euo pipefail

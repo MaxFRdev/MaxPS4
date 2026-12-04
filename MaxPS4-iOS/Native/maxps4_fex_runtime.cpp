@@ -211,17 +211,31 @@ public:
         // (waits included), the services that took most of it, and the rest
         // (other services); outside them, the game's emulated code (and FEX's
         // JIT compiles). Written by the thread only.
-        static constexpr unsigned tops = 6;
+        static constexpr unsigned tops = 8;
         std::atomic<uint64_t> first {0}, hle_ns {0}, other_ns {0};
         std::array<std::atomic<uint32_t>, tops> top_service {};
         std::array<std::atomic<uint64_t>, tops> top_ns {};
         void account(uint32_t called, uint64_t ns) {
             hle_ns.fetch_add(ns, std::memory_order_relaxed);
+            unsigned least = 0;
             for (unsigned k = 0; k < tops; ++k) {
                 const uint64_t held = top_ns[k].load(std::memory_order_relaxed);
+                if (held < top_ns[least].load(std::memory_order_relaxed)) least = k;
                 if (held && top_service[k].load(std::memory_order_relaxed) != called) continue;
                 if (!held) top_service[k].store(called, std::memory_order_relaxed);
                 top_ns[k].store(held + ns, std::memory_order_relaxed);
+                return;
+            }
+            // Every slot taken: the least one gives way when it holds under a
+            // millisecond (or under this call). Otherwise the first services a
+            // thread called (its start-up's, 0.0 s each) kept the slots and the
+            // waits of a game's main and render threads, 160 s each in CoD's
+            // report, all went to "autres".
+            const uint64_t smallest = top_ns[least].load(std::memory_order_relaxed);
+            if (smallest < std::max<uint64_t>(ns, 1000000)) {
+                other_ns.fetch_add(smallest, std::memory_order_relaxed);
+                top_service[least].store(called, std::memory_order_relaxed);
+                top_ns[least].store(ns, std::memory_order_relaxed);
                 return;
             }
             other_ns.fetch_add(ns, std::memory_order_relaxed);
