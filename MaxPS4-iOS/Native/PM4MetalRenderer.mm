@@ -2587,8 +2587,8 @@ id<MTLTexture> PM4MetalRenderer::depthTarget(std::uint64_t address) const {
 
 std::string PM4MetalRenderer::depthReport() const {
     char text[512];
-    std::snprintf(text, sizeof text, "\nProfondeur Metal : %u effacements sans programme · %u dessins avec profondeur, dont %u sans couleur · %u dessins entièrement cullés · %zu tampons, %u redimensionnés · stencil : %u dessins, %u états approchés · MRT : %u dessins · profondeur lue par les programmes : %u copies, %u lectures%s",
-                  embeddedDepthDraws, depthDraws, depthOnlyDraws, culledDraws, depthTargets_.size(), depthResized, stencilDraws, stencilApproximated, mrtDraws,
+    std::snprintf(text, sizeof text, "\nProfondeur Metal : %u effacements sans programme · %u dessins avec profondeur, dont %u sans couleur · %u dessins entièrement cullés · %zu tampons, %u redimensionnés (%u sur une texture gardée) · stencil : %u dessins, %u états approchés · MRT : %u dessins · profondeur lue par les programmes : %u copies, %u lectures%s",
+                  embeddedDepthDraws, depthDraws, depthOnlyDraws, culledDraws, depthTargets_.size(), depthResized, depthSparesTaken, stencilDraws, stencilApproximated, mrtDraws,
                   depthCopiesMade, depthReads, depthCopyBroken_ ? " (copie impossible)" : "");
     return text;
 }
@@ -2767,8 +2767,25 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; // read by copyDepth
     ++depthVersion_[d.depthTarget];
     descriptor.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> texture = [device_ newTextureWithDescriptor:descriptor];
+    // A depth buffer drawn with targets of two sizes in turn (CoD: 763 times
+    // in a session) takes back its texture of that size instead of a new
+    // one (10 MB at 1920x1088) each time; what it holds is copied in below.
+    const auto sizeKey = std::make_tuple(d.depthTarget, std::uint64_t(d.pitch), std::uint64_t(d.height));
+    id<MTLTexture> texture = nil;
+    if (const auto spare = depthSpares_.find(sizeKey); spare != depthSpares_.end()) {
+        texture = spare->second;
+        depthSpares_.erase(spare);
+        ++depthSparesTaken;
+    } else texture = [device_ newTextureWithDescriptor:descriptor];
     if (!texture) { fail("depth texture"); return nullptr; }
+    if (depth.texture) {
+        depthSpares_[std::make_tuple(d.depthTarget, std::uint64_t(depth.texture.width), std::uint64_t(depth.texture.height))] = depth.texture;
+        // At most two others per buffer, the smallest let go first.
+        const auto first = std::make_tuple(d.depthTarget, std::uint64_t(0), std::uint64_t(0));
+        unsigned others = 0;
+        for (auto at = depthSpares_.lower_bound(first); at != depthSpares_.end() && std::get<0>(at->first) == d.depthTarget; ++at) ++others;
+        while (others-- > 2) depthSpares_.erase(depthSpares_.lower_bound(first));
+    }
     // Drawn with a target of another size (a depth pre-pass at the depth
     // buffer's size, then colour at the target's): keep what overlaps.
     if (depth.texture && !depth.fresh) {

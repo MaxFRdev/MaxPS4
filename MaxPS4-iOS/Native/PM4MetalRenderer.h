@@ -145,7 +145,7 @@ public:
     id<MTLTexture> depthTarget(std::uint64_t address) const;
     // Draws given a depth buffer, of which without colour; draws whose faces
     // were all culled (front and back); depth textures resized with a copy.
-    unsigned depthDraws = 0, depthOnlyDraws = 0, culledDraws = 0, depthResized = 0;
+    unsigned depthDraws = 0, depthOnlyDraws = 0, culledDraws = 0, depthResized = 0, depthSparesTaken = 0;
     // Draws with a stencil test or clear; those whose GCN stencil operations
     // Metal has no exact equivalent for (logic ops, a step other than 1, an
     // operation value other than the reference).
@@ -273,6 +273,8 @@ private:
     // `format`: CB FORMAT (also its T# data format) of a colour target.
     struct Target { id<MTLTexture> texture; bool fresh; unsigned format = 0xa; };
     std::map<std::uint64_t, Target> depthTargets_;
+    // Depth textures a buffer had at other sizes (depthTexture), by buffer and size.
+    std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, id<MTLTexture>> depthSpares_;
     // drawsInto(): per target (32 at most), the last 10 runs of writes by the same
     // program or fill, each with its first line and how many writes it holds.
     std::map<std::uint64_t, std::deque<std::pair<std::string, unsigned>>> into_;
