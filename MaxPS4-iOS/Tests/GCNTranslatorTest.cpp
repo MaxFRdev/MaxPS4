@@ -317,16 +317,16 @@ int main(int argc, char** argv) {
     assert(integerLoad && integerLoad.stores && integerLoad.source.find("uint4 c = gcn_image_load_words(") != std::string::npos);
     // Random ALU programs (stage 2 runs each against the interpreter), and
     // the call of program n by number.
-    std::string randomSource, randomCall = "#define GCN_RANDOM_CALL(n, L, T, Q) switch (n) {";
+    std::string randomSource, randomCall = "#define GCN_RANDOM_CALL(n, L, T, Q, LDS, BYTES) switch (n) {";
     for (unsigned n = 0; n < randomPrograms; ++n) {
         Arena random;
         loadRandomCS(random, n);
         GCNTranslateOptions options = cs; options.name = "cs_random_" + std::to_string(n);
         const auto program = translateGCN(random.memory, randomCS, options);
         if (!program) { std::printf("FAIL random program %u: %s\n", n, program.error.c_str()); return 1; }
-        assert(program.stores);
+        assert(program.stores && program.lds == randomShared(n));
         randomSource += program.source;
-        randomCall += " case " + std::to_string(n) + ": " + options.name + "(L, T, Q); break;";
+        randomCall += " case " + std::to_string(n) + ": " + options.name + (program.lds ? "(L, T, Q, LDS, BYTES); break;" : "(L, T, Q); break;");
     }
     randomCall += " default: break; }\n";
     std::ofstream out(argv[1]);

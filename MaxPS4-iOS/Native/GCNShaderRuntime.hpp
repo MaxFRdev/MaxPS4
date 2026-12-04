@@ -181,28 +181,54 @@ GCN_FN uint gcn_quad_shuffle(GCN_THREAD GCNQuad& Q, GCN_THREAD GCNLane& L, uint 
     Q.exchange(L.quadLane, value, all);
     return all[lane & 3];
 }
-// A compute program's LDS (GCNTranslation::lds), as the Metal build: one
-// lane runs per call here, so a barrier has nothing to wait for and a
-// group decision is this lane's.
+// A compute program's LDS (GCNTranslation::lds), as the Metal build. One
+// lane runs per call: a barrier then has nothing to wait for and a group
+// decision is this lane's. Unless the lanes of a group run on threads of
+// their own, each with gcn_group_sync set to the group's GCNGroupSync: then
+// barriers wait for all of them, a decision is the group's vote and LDS
+// accesses take turns (tests: random programs exchanging through LDS).
+struct GCNGroupSync {
+    explicit GCNGroupSync(unsigned lanes) : lanes(lanes) {}
+    unsigned lanes, arrived = 0, generation = 0, votes = 0;
+    bool decided = false;
+    std::mutex m, words;
+    std::condition_variable cv;
+    // Every lane arrives (with its vote); the last one decides for the group.
+    bool meet(bool vote) {
+        std::unique_lock<std::mutex> lock(m);
+        const unsigned now = generation;
+        votes += vote ? 1u : 0u;
+        if (++arrived == lanes) { decided = votes != 0; votes = 0; arrived = 0; ++generation; cv.notify_all(); return decided; }
+        cv.wait(lock, [&] { return generation != now; });
+        return decided; // not overwritten before this lane meets again
+    }
+};
+inline thread_local GCNGroupSync* gcn_group_sync = nullptr;
+struct GCNLdsTurn {
+    std::unique_lock<std::mutex> lock;
+    GCNLdsTurn() { if (gcn_group_sync) lock = std::unique_lock<std::mutex>(gcn_group_sync->words); }
+};
 #define GCN_TG
 typedef uint gcn_lds_word;
-GCN_FN void gcn_barrier() {}
-GCN_FN bool gcn_group_any(uint*, bool b) { return b; }
+GCN_FN void gcn_barrier() { if (gcn_group_sync) gcn_group_sync->meet(false); }
+GCN_FN bool gcn_group_any(uint*, bool b) { return gcn_group_sync ? gcn_group_sync->meet(b) : b; }
 GCN_FN bool gcn_lds_inside(uint bytes, uint a) { return a < bytes && bytes - a >= 4u; }
-GCN_FN uint gcn_lds_load(uint* T, uint bytes, uint a) { a &= ~3u; return gcn_lds_inside(bytes, a) ? T[a >> 2] : 0u; }
-GCN_FN void gcn_lds_store(uint* T, uint bytes, uint a, uint value) { a &= ~3u; if (gcn_lds_inside(bytes, a)) T[a >> 2] = value; }
+GCN_FN uint gcn_lds_load(uint* T, uint bytes, uint a) { GCNLdsTurn turn; a &= ~3u; return gcn_lds_inside(bytes, a) ? T[a >> 2] : 0u; }
+GCN_FN void gcn_lds_store(uint* T, uint bytes, uint a, uint value) { GCNLdsTurn turn; a &= ~3u; if (gcn_lds_inside(bytes, a)) T[a >> 2] = value; }
 GCN_FN uint gcn_lds_load_bits(uint* T, uint bytes, uint a, uint bits, bool sign) {
     uint r = (gcn_lds_load(T, bytes, a) >> ((a & 3u) * 8u)) & ((1u << bits) - 1u);
     if (sign && ((r >> (bits - 1u)) & 1u) != 0u) r |= ~((1u << bits) - 1u);
     return r;
 }
 GCN_FN void gcn_lds_store_bits(uint* T, uint bytes, uint a, uint value, uint bits) {
+    GCNLdsTurn turn;
     const uint w = a & ~3u;
     if (!gcn_lds_inside(bytes, w)) return;
     const uint shift = (a & 3u) * 8u, mask = ((1u << bits) - 1u) << shift;
     T[w >> 2] = (T[w >> 2] & ~mask) | ((value << shift) & mask);
 }
 GCN_FN uint gcn_lds_atomic(uint* T, uint bytes, uint a, uint kind, uint data, uint data2) {
+    GCNLdsTurn turn;
     a &= ~3u;
     if (!gcn_lds_inside(bytes, a)) return 0u;
     uint& p = T[a >> 2];

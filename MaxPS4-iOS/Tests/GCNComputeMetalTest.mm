@@ -331,7 +331,7 @@ int main() {
         }
         std::puts("PASS GCN compute on Metal: 64-bit scalar and bit instructions, division, byte VALU and loads, 64-bit compares, s_movrels/d, 64-bit floats");
         // Random ALU programs (GCNTestPrograms.h), compiled as the app compiles
-        // (safe math), 32 threads against an interpreter wave, in their GPU
+        // (safe math), 32 threads (64 for LDS programs) against an interpreter wave, in their GPU
         // form (no instruction telling -0 from +0 or a denormal from zero).
         // Integer results are exact; float ones also equal when both are NaN,
         // or both zero or denormal (the GPU may flush denormals; the zero sign
@@ -379,15 +379,19 @@ int main() {
         for (unsigned n = 0; n < randomPrograms; ++n) {
             Arena expected, actual;
             loadRandomCS(expected, n, randomCount, true); loadRandomCS(actual, n, randomCount, true);
-            GCNWave wave(expected.memory, 32);
+            // LDS programs: one group of 64 threads (two Apple SIMD groups) meeting at barriers.
+            const bool shared = randomShared(n);
+            const unsigned lanes = shared ? 64 : 32;
+            GCNWave wave(expected.memory, lanes);
+            wave.ldsBytes = randomLdsBytes;
             for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
-            for (unsigned lane = 0; lane < 32; ++lane) wave.v(0, lane) = lane;
+            for (unsigned lane = 0; lane < lanes; ++lane) wave.v(0, lane) = lane;
             if (!wave.run(randomCS)) { std::printf("FAIL random program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
             GCNTranslateOptions options;
             options.stage = GCNStage::compute; options.name = "cs_random"; options.userCount = 16;
             const auto cs = translateGCN(actual.memory, randomCS, options);
-            if (!cs) { std::printf("FAIL random program %u translation: %s\n", n, cs.error.c_str()); return 1; }
-            const std::string text = gcnPruneMetal(gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_random"));
+            if (!cs || cs.lds != shared) { std::printf("FAIL random program %u translation: %s\n", n, cs.error.c_str()); return 1; }
+            const std::string text = gcnPruneMetal(gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_random", shared));
             id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:safe error:&error];
             if (!kernels) { std::printf("FAIL random program %u MSL: %s\n", n, error.localizedDescription.UTF8String); return 1; }
             id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
@@ -397,12 +401,14 @@ int main() {
             state.base = Arena::start; state.size = actual.bytes.size();
             for (unsigned k = 0; k < 16; ++k) state.user[k] = randomSgprs[k];
             state.userCount = 16;
+            state.pad = shared ? randomLdsBytes : 0; // LDS bytes
             id<MTLCommandBuffer> run = [queue commandBuffer];
             id<MTLComputeCommandEncoder> stage = [run computeCommandEncoder];
             [stage setComputePipelineState:pipeline];
             [stage setBuffer:output offset:0 atIndex:0];
             [stage setBytes:&state length:sizeof state atIndex:1];
-            [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            if (shared) [stage setThreadgroupMemoryLength:16 + randomLdsBytes atIndex:0];
+            [stage dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(lanes, 1, 1)];
             [stage endEncoding];
             [run commit];
             [run waitUntilCompleted];
@@ -410,7 +416,7 @@ int main() {
             auto isTiny = [](std::uint32_t x) { return (x & 0x7f800000u) == 0; }; // zero or denormal
             auto isNan = [](std::uint32_t x) { return (x & 0x7f800000u) == 0x7f800000u && (x & 0x7fffffu); };
             unsigned different = 0;
-            for (unsigned lane = 0; lane < 32; ++lane)
+            for (unsigned lane = 0; lane < lanes; ++lane)
                 for (unsigned k = 0; k < randomWords; ++k) {
                     const std::uint64_t at = randomResults + randomRecord * lane + 4 * k - Arena::start;
                     std::uint32_t got, want;

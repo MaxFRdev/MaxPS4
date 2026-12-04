@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 namespace maxps4::gpu::gcnrt {
 #if defined(__GNUC__)
@@ -347,16 +348,24 @@ int main() {
         Arena memory, interpreted;
         loadRandomCS(interpreted, n); loadRandomCS(memory, n); // the data the programs load too
         GCNWave wave(interpreted.memory, 64);
+        wave.ldsBytes = randomLdsBytes;
         for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
         for (unsigned lane = 0; lane < 64; ++lane) wave.v(0, lane) = lane;
         if (!wave.run(randomCS)) { std::printf("FAIL random program %u interpreted: %s\n", n, wave.error.c_str()); return 1; }
         const rt::GCNMemory T = window(memory);
-        for (unsigned lane = 0; lane < 64; ++lane) {
+        std::vector<std::uint32_t> lds(randomLdsBytes / 4, 0);
+        auto lane = [&](unsigned id) {
             rt::GCNLane L;
             for (unsigned k = 0; k < 16; ++k) L.user[k] = randomSgprs[k];
-            L.vinit[0] = lane;
-            GCN_RANDOM_CALL(n, L, T, unusedQuad);
-        }
+            L.vinit[0] = id;
+            GCN_RANDOM_CALL(n, L, T, unusedQuad, lds.data(), randomLdsBytes);
+        };
+        if (randomShared(n)) { // the group's 64 lanes on threads of their own, meeting at each barrier
+            rt::GCNGroupSync group(64);
+            std::vector<std::thread> lanes;
+            for (unsigned id = 0; id < 64; ++id) lanes.emplace_back([&, id] { rt::gcn_group_sync = &group; lane(id); });
+            for (auto& t : lanes) t.join();
+        } else for (unsigned id = 0; id < 64; ++id) lane(id);
         for (unsigned lane = 0; lane < 64; ++lane)
             for (unsigned k = 0; k < randomWords; ++k) {
                 const std::uint64_t at = randomResults + randomRecord * lane + 4 * k - Arena::start;

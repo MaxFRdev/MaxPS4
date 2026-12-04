@@ -362,6 +362,10 @@ constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000, randomSourc
 #endif
 constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 22;
 inline bool randomFloats(unsigned program) { return program & 1; }
+// Integer programs 4 and 6 of every 8 exchange through LDS (randomLdsBytes),
+// one group of 64 lanes, without branches.
+inline bool randomShared(unsigned program) { return (program & 5) == 4; }
+constexpr unsigned randomLdsBytes = 2048;
 inline const std::uint32_t randomSgprs[16] = {
     0, 0, 0, 0, std::uint32_t(randomResults), randomRecord << 16, 64, 0x50fac, // V#: one record per lane
     0x9e3779b1, 0x85ebca6b, 0xc2b2ae35, 0x27d4eb2f, 0x165667b1, 0xd3a2646c, 0xfd7046c5, 0xb55a4f09};
@@ -642,7 +646,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     // skipped part leaves this lane's VCC as it was, where the wave's
     // compares clear it), so a compare redefines VCC after each region, and
     // an s_cmp SCC after each outermost one.
-    const bool branches = (program & 2) != 0;
+    const bool shared = randomShared(program), branches = (program & 2) != 0 && !shared;
     auto branch = [&](unsigned op) { code.push_back(0xbf800000u | op << 16); return code.size() - 1; };
     auto patch = [&](std::size_t at, std::size_t target) { code[at] |= std::uint16_t(std::int16_t(std::ptrdiff_t(target) - std::ptrdiff_t(at) - 1)); };
     auto condition = [&] { // v_cmp_{lt,eq,le,gt,ne,ge} of two lane values into VCC
@@ -687,8 +691,63 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         patch(branch(9), top);                                            // s_cbranch_execnz
         code.push_back(0xbefe041eu);                                      // s_mov_b64 exec, s[30:31]
     };
+    // LDS phases (shared programs), each ending at s_barrier, so that no
+    // word is written by one lane and read or written by another between two
+    // barriers: a lane writes its own 16 bytes at v19 = 16 * lane (dwords,
+    // pairs, bytes, shorts, returning atomics); or reads another lane's at
+    // v20 = 16 * (lane ^ m); or all lanes apply one commutative atomic to the
+    // 16 shared words at v21 = 1024 + 4 * (lane & 15), read back after.
+    auto ds = [&](unsigned op, unsigned addr, unsigned data0, unsigned data1, unsigned dst, unsigned off0, unsigned off1 = 0) {
+        code.push_back(0xd8000000u | op << 18 | off1 << 8 | off0);
+        code.push_back(dst << 24 | data1 << 16 | data0 << 8 | addr);
+    };
+    auto barrier = [&] { code.push_back(0xbf8c007fu); code.push_back(0xbf8a0000u); }; // s_waitcnt lgkmcnt(0), s_barrier
+    if (shared) {
+        vop2(26, 19, 132, 256);                                // v_lshlrev_b32 v19, 4, v0
+        vop2(27, 21, 143, 256); vop2(26, 21, 130, 277);        // v21 = 4 * (v0 & 15)
+        vop2(28, 21, lit, 277); code.push_back(0x400);         // v_or_b32 v21, 0x400, v21
+    }
+    auto phase = [&] {
+        const unsigned kind = random.below(3), count = 1 + random.below(3);
+        if (kind == 0) {
+            for (unsigned k = 0; k < count; ++k) {
+                static const unsigned ops[] = {13, 14, 30, 31, 77, 32, 48};
+                const unsigned op = ops[random.below(7)];
+                const unsigned a = vread() - 256, b = vread() - 256, pair = vpair() - 256, dst = vgpr() - 256;
+                if (op == 13) ds(op, 19, a, 0, 0, 4 * random.below(4));
+                else if (op == 14) { const unsigned first = random.below(4); ds(op, 19, a, b, 0, first, (first + 1 + random.below(3)) & 3); }
+                else if (op == 30) ds(op, 19, a, 0, 0, random.below(16));
+                else if (op == 31) ds(op, 19, a, 0, 0, 2 * random.below(8));
+                else if (op == 77) ds(op, 19, pair, 0, 0, 8 * random.below(2));
+                else if (op == 32) ds(op, 19, a, 0, dst, 4 * random.below(4));  // ds_add_rtn_u32
+                else ds(op, 19, a, b, dst, 4 * random.below(4));                // ds_cmpst_rtn_b32
+            }
+        } else if (kind == 1) {
+            vop2(29, 20, 128 + 1 + random.below(63), 256);     // v_xor_b32 v20, m, v0
+            vop2(26, 20, 132, 276);                            // v_lshlrev_b32 v20, 4, v20
+            for (unsigned k = 0; k < count; ++k) {
+                static const unsigned ops[] = {54, 55, 57, 58, 59, 60, 118};
+                const unsigned op = ops[random.below(7)];
+                const unsigned dst = vgpr() - 256, pair = vpair() - 256;
+                if (op == 54) ds(op, 20, 0, 0, dst, 4 * random.below(4));
+                else if (op == 55) { const unsigned first = random.below(4); ds(op, 20, 0, 0, pair, first, random.below(4)); }
+                else if (op == 57 || op == 58) ds(op, 20, 0, 0, dst, random.below(16));
+                else if (op == 59 || op == 60) ds(op, 20, 0, 0, dst, 2 * random.below(8));
+                else ds(op, 20, 0, 0, pair, 8 * random.below(2));
+            }
+        } else {
+            static const unsigned ops[] = {0, 5, 6, 7, 8, 9, 10, 11}; // add, min/max (signed, unsigned), and, or, xor
+            const unsigned op = ops[random.below(8)], data = vread() - 256;
+            ds(op, 21, data, 0, 0, 0);
+            barrier();
+            const unsigned dst = vgpr() - 256;
+            ds(54, 21, 0, 0, dst, 4 * random.below(16));
+        }
+        barrier();
+    };
     while (emitted < limit) {
-        const unsigned r = branches ? random.below(100) : 100;
+        const unsigned r = branches || shared ? random.below(100) : 100;
+        if (shared) { if (r < 8) phase(); else alu(true); continue; }
         if (r < 3) { loop(); condition(); redefine(); }
         else if (r < 9) { region(0); redefine(); }
         else alu(true);
