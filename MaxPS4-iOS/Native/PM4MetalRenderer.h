@@ -214,7 +214,7 @@ public:
     // decoded textures and their checks, linear views), and the linear views
     // made (a texture over a draw's copy, one per draw that reads it).
     double nativeLookupMs = 0;
-    unsigned nativeViewsMade = 0;
+    unsigned nativeViewsMade = 0, nativeViewsReused = 0; // linear texture views made, and taken again in a command buffer
     unsigned encodedDraws = 0;
     // Draws left out because a program of theirs could not be translated
     // (the run goes on); the latest reason.
@@ -642,6 +642,11 @@ private:
         std::vector<PM4Range> ranges;
     } lastCopy_;
     std::vector<std::uint8_t> compare_; // guest bytes read to compare with lastCopy_ (no hostView)
+    // Linear texture views by buffer, offset, format, size and row pitch, for
+    // the command buffer `viewsOwner_` (nativeTexture).
+    using ViewKey = std::tuple<void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
+    std::map<ViewKey, id<MTLTexture>> views_;
+    id<MTLCommandBuffer> viewsOwner_ = nil;
     bool sameGuest(std::uint64_t address, const std::uint8_t* copy, std::uint64_t size);
     // The command buffer and guest write count of the last draw scan: a draw
     // with the same scan inputs (PM4ResourceScanner::sameDraw) takes its results.

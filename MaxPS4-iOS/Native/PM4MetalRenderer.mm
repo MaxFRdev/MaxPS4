@@ -1667,13 +1667,19 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
     if (!inside) return miss(2, bytes);
     const NSUInteger alignment = [device_ minimumLinearTextureAlignmentForPixelFormat:format];
     if (!alignment || offset % alignment || rowBytes % alignment) return miss(3, alignment ? offset % alignment : 0);
+    // A view only aliases the buffer's bytes: the same one serves every draw
+    // of this command buffer reading the same image from the same buffer (a
+    // shared range, the guest window, a copy reused), instead of a new
+    // texture object each draw.
+    const ViewKey key{(__bridge void*)holder, offset, std::uint64_t(format), width, height, rowBytes};
+    if (const auto kept = views_.find(key); kept != views_.end()) { ++nativeViewsReused; return kept->second; }
     MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                                           width:width height:height mipmapped:NO];
     descriptor.storageMode = holder.storageMode;
     descriptor.cpuCacheMode = holder.cpuCacheMode;
     descriptor.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> view = [holder newTextureWithDescriptor:descriptor offset:offset bytesPerRow:rowBytes];
-    if (view) ++nativeViewsMade;
+    if (view) { ++nativeViewsMade; views_.emplace(key, view); }
     return view ? view : miss(4, alignment);
 }
 
@@ -2118,6 +2124,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::array<std::uint32_t, 4> samplerWords[slotsMax] = {};
         unsigned found = 0, enabled = 0, filtered = 0;
         if (scanner_.images().empty()) ++nativeMisses[0];
+        if (commands != viewsOwner_) { views_.clear(); viewsOwner_ = commands; }
         for (std::size_t k = 0; k < scanner_.images().size() && found < slotsMax; ++k) {
             const auto& t = scanner_.images()[k];
             Stopwatch lookupWatch{nativeLookupMs};
