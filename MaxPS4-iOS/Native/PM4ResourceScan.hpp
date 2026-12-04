@@ -108,6 +108,10 @@ public:
     // The lanes leave out what reaches no resource (gcnScanSkips); false for
     // tests. The vertex lane only when its exports are not wanted (a report's).
     bool useSkips = true, vertexExportsWanted = true;
+    // The pixel program's scalar loads its translation reads from the draw's
+    // table (sorted addresses, GCNScalarSite::from set): their memory is not
+    // part of the ranges. Null: all are.
+    const std::vector<std::uint64_t>* tableLoads = nullptr;
     unsigned skipsMissed = 0; // lanes run again whole: they reached what gcnScanSkips did not follow
 private:
     // What a draw's scan depends on, besides guest memory: without its pixel
@@ -120,9 +124,11 @@ private:
         std::uint32_t first = 0, psInputAddr = 0;
         std::array<unsigned, 4> scissor{};
         bool exports = false; // vertexExportsWanted
+        const void* table = nullptr; // tableLoads
         bool operator==(const Inputs& o) const {
             return vs == o.vs && ps == o.ps && vsUserCount == o.vsUserCount && psUserCount == o.psUserCount && first == o.first &&
-                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser && exports == o.exports;
+                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser && exports == o.exports &&
+                   table == o.table;
         }
     };
     Inputs inputs(const PM4Draw& d, bool pixel) const {
@@ -134,6 +140,7 @@ private:
             i.ps = d.ps; i.psUserCount = d.psUserCount; i.psInputAddr = d.psInputAddr;
             std::copy(d.psUser, d.psUser + 16, i.psUser.begin());
             std::copy(d.scissor, d.scissor + 4, i.scissor.begin());
+            i.table = tableLoads;
         }
         return i;
     }
@@ -289,6 +296,7 @@ private:
                 scalarLoads_.push_back(load);
             };
             wave.skips = skips;
+            wave.tableLoads = tableLoads;
             wave.run(d.ps);
         };
         const Mark before = mark();

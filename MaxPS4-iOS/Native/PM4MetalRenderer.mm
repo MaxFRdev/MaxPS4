@@ -241,8 +241,10 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         ScalarSites& sites = scalarSites_[d.ps];
         sites.list = ps.sites; sites.words = ps.siteWords;
         scalarLoadsAll += unsigned(ps.sites.size());
-        for (const auto& site : ps.sites) if (site.from[0]) ++scalarLoadsDirect;
+        sites.table.clear();
+        for (const auto& site : ps.sites) if (site.from[0]) { ++scalarLoadsDirect; sites.table.push_back(site.pc); }
         std::sort(sites.list.begin(), sites.list.end(), [](const GCNScalarSite& a, const GCNScalarSite& b) { return a.pc < b.pc; });
+        std::sort(sites.table.begin(), sites.table.end());
     }
     unsigned uintSlots = 0, intSlots = 0;
     if (d.colour) {
@@ -1714,6 +1716,9 @@ const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTL
     // The vertex lane's exports (position, parameters) only feed the
     // report's probes and draw details: without them, its arithmetic is left out.
     scanner_.vertexExportsWanted = details_ || probeFrame_;
+    // The pixel program's scalar loads read from the draw's table: not copied.
+    const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
+    scanner_.tableLoads = sites != scalarSites_.end() && !sites->second.table.empty() ? &sites->second.table : nullptr;
     if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d, pixel)) {
         ++scansReused;
         return scanner_.lastRanges();

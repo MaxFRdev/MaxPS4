@@ -482,6 +482,10 @@ public:
     // reached an instruction they do not cover stopped, `skipsMissed` set.
     const GCNScanSkips* skips = nullptr;
     bool skipsMissed = false;
+    // Resource scans only: scalar loads (sorted addresses) whose words the
+    // GPU program reads from the draw's table (directLoads sites): named to
+    // scalarLoad, not to resource, as nothing on the GPU reads their memory.
+    const std::vector<std::uint64_t>* tableLoads = nullptr;
     // Called as `resource` for the resources a store instruction writes.
     std::function<void(std::uint64_t base, std::uint64_t bytes)> stored;
     // Called with every V# access: its extent, stride and the address the
@@ -507,7 +511,7 @@ public:
         if (ldsTouched_) { std::fill(lds.begin(), lds.end(), 0); ldsTouched_ = false; } // scans reset per draw
         ldsBytes = 65536;
         attribute = {}; resource = {}; imageResource = {}; stored = {}; buffer = {}; images = nullptr; tiledReadsZero = false; scalarLoad = {};
-        skips = nullptr; skipsMissed = false; resultsUnneeded_ = false;
+        skips = nullptr; skipsMissed = false; resultsUnneeded_ = false; tableLoads = nullptr;
         setExec(lanes_ == 64 ? ~0ull : ((1ull << lanes_) - 1));
     }
 
@@ -853,7 +857,7 @@ private:
         } else {
             address = ((std::uint64_t(s[base]) | std::uint64_t(s[base + 1]) << 32) & 0xffffffffffffull) + offset;
         }
-        if (resource) {
+        if (resource && !(tableLoads && std::binary_search(tableLoads->begin(), tableLoads->end(), 4ull * i.word))) {
             if (i.opcode >= 8) resource(address - offset, limit);
             else resource(address, 4ull * count);
         }

@@ -304,6 +304,22 @@ int main(int argc, char** argv) {
             assert(withSkips.images().size() == 1 && withSkips.scalarLoads().size() == 1);
         }
     }
+    { // The pixel program's scalar loads its translation reads from the draw's
+      // table (direct sites): still read and recorded for the table, their
+      // memory left out of the ranges; the texture's stays.
+        PM4ResourceScanner plain(arena.memory, true);
+        plain.scan(d);
+        assert(plain.scalarLoads().size() == 1);
+        const std::vector<std::uint64_t> table{plain.scalarLoads()[0].pc};
+        PM4ResourceScanner tabled(arena.memory, true);
+        tabled.tableLoads = &table;
+        const auto found = tabled.scan(d);
+        assert(found.size() == 2 && found[0].base == 0x10c00 && found[1].base == 0x12000 && found[1].size == 16);
+        assert(tabled.scalarLoads().size() == 1 && tabled.scalarLoads()[0].words == plain.scalarLoads()[0].words);
+        assert(tabled.images().size() == 1);
+        tabled.tableLoads = nullptr;
+        assert(!tabled.sameDraw(d) && tabled.scan(d).size() == 2 && tabled.lastRanges()[1].size == 0x1010);
+    }
     // A program that faults keeps what it found before; nothing is invented.
     PM4Draw lost = d; lost.vs = 0x40000; lost.ps = 0x40000;
     assert(scanDrawResources(arena.memory, lost).empty());

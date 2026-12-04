@@ -338,7 +338,8 @@ private:
     // pipeline leaves the program out and is shared by every such draw.
     std::map<std::uint64_t, bool> psMayKill_;
     // Each pixel program's scalar loads, by program address, sorted by pc.
-    struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; };
+    // `table`: the sites read from the table alone (from[0] set), sorted, for the scan.
+    struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
     // Translations by program and options (translationKey); emptied past 48 MB.
