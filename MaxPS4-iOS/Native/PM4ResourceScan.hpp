@@ -68,9 +68,40 @@ public:
     const std::vector<PM4Range>& scan(const PM4Draw& d) {
         checkCode(d.vs); checkCode(d.ps);
         if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
-        return scanDraw(d);
+        const auto& found = scanDraw(d);
+        last_ = inputs(d);
+        lastDraw_ = !indexBoundsUsed_; // a window around the draw's indices depends on all of them
+        return found;
     }
+    // The last scan was of a draw with the same inputs (programs, user SGPRs,
+    // first index, pixel inputs and scissor): its results stand for this one,
+    // as long as the memory it read did not change (the caller's to know).
+    bool sameDraw(const PM4Draw& d) const { return lastDraw_ && last_ == inputs(d); }
+    const std::vector<PM4Range>& lastRanges() const { return merged_; }
 private:
+    // What a draw's scan depends on, besides guest memory.
+    struct Inputs {
+        std::uint64_t vs = 0, ps = 0;
+        std::array<std::uint32_t, 16> vsUser{}, psUser{};
+        unsigned vsUserCount = 0, psUserCount = 0;
+        std::uint32_t first = 0, psInputAddr = 0;
+        std::array<unsigned, 4> scissor{};
+        bool operator==(const Inputs& o) const {
+            return vs == o.vs && ps == o.ps && vsUserCount == o.vsUserCount && psUserCount == o.psUserCount && first == o.first &&
+                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser;
+        }
+    };
+    static Inputs inputs(const PM4Draw& d) {
+        Inputs i;
+        i.vs = d.vs; i.ps = d.ps; i.vsUserCount = d.vsUserCount; i.psUserCount = d.psUserCount;
+        std::copy(d.vsUser, d.vsUser + 16, i.vsUser.begin()); std::copy(d.psUser, d.psUser + 16, i.psUser.begin());
+        i.first = d.indices.empty() ? 0 : d.indices.front();
+        i.psInputAddr = d.psInputAddr;
+        std::copy(d.scissor, d.scissor + 4, i.scissor.begin());
+        return i;
+    }
+    Inputs last_;
+    bool lastDraw_ = false, indexBoundsUsed_ = false;
     std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
     void checkCode(std::uint64_t address) {
         if (!address) return;
@@ -92,6 +123,7 @@ private:
     const std::uint32_t first = d.indices.empty() ? 0 : d.indices.front();
     std::uint32_t lowest = first, highest = first;
     bool indexBoundsKnown = false;
+    indexBoundsUsed_ = false;
     auto oversized = [&](bool vertex, std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
         if (bytes <= largest || base + bytes <= base) return;
         const std::uint64_t end = base + bytes;
@@ -104,7 +136,7 @@ private:
                     lowest = std::min(lowest, i);
                     highest = std::max(highest, i);
                 }
-                indexBoundsKnown = true;
+                indexBoundsKnown = indexBoundsUsed_ = true;
             }
             const std::uint64_t before = std::uint64_t(first - lowest) * stride;
             const std::uint64_t after = (std::uint64_t(highest) - first + 1) * stride;
@@ -182,6 +214,7 @@ public:
     // are not written; their resources are also given by stored(). Images
     // the program addresses are captured whatever captureImages.
     const std::vector<PM4Range>& scan(const PM4Dispatch& c) {
+        lastDraw_ = false; // its results replace the last draw's
         checkCode(c.program);
         found_.clear(); merged_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear(); stored_.clear(); dispatchError_.clear();
         constexpr std::uint64_t largest = 256ull << 20;

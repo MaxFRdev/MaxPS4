@@ -312,7 +312,7 @@ int main() {
             };
             // Every pixel of the target must be `bgra`; `draws` reached the GPU.
             unsigned lastPipelines = 0, lastShared = 0; // the last check's pipelines built, depth-only draws shared
-            unsigned lastReused = 0; // the last check's draws bound to the previous draw's copy
+            unsigned lastReused = 0, lastScans = 0; // the last check's draws on the previous draw's copy, and scan
             auto check = [&](const char* name, Scene& scene, const std::uint8_t (&bgra)[4], unsigned depthDraws, unsigned depthOnly) {
                 PM4DrawStats stats;
                 PM4DrawCollector sceneCollector(scene.arena.memory, stats);
@@ -338,7 +338,7 @@ int main() {
                 readPixels(device, queue, renderer.target(depthTarget), pixels);
                 assert(compare(name, pixels, expected));
                 lastPipelines = renderer.pipelinesBuilt; lastShared = renderer.depthOnlyShared;
-                lastReused = renderer.copiesReused;
+                lastReused = renderer.copiesReused; lastScans = renderer.scansReused;
             };
             const std::uint8_t green[4] = {0, 255, 0, 255}, red[4] = {0, 0, 255, 255};
             {
@@ -360,7 +360,13 @@ int main() {
                 again.ps(redPS); again.triangle(0.5f, forward);
                 again.ps(greenPS); again.st.words.insert(again.st.words.end(), {0xc0012d00U, 3, 2});
                 check("a draw on the previous one's copy", again, green, 0, 0);
-                assert(lastReused == 1);
+                assert(lastReused == 1 && lastScans == 0); // another pixel program: scanned again
+                // The same draw twice: the second takes the first one's scan too.
+                Scene twice;
+                twice.ps(greenPS); twice.triangle(0.5f, forward);
+                twice.st.words.insert(twice.st.words.end(), {0xc0012d00U, 3, 2});
+                check("a draw on the previous one's scan", twice, green, 0, 0);
+                assert(lastReused == 1 && lastScans == 1);
             }
             {
                 // A depth pre-pass with no colour and no pixel program (PS 0),

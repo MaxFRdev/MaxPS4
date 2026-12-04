@@ -243,6 +243,7 @@ public:
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
+    unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
     // set, a large range holding a T# is a no-copy buffer over them: the GPU
@@ -635,6 +636,11 @@ private:
         std::uint64_t writes = 0, total = 0;
         std::vector<PM4Range> ranges;
     } lastCopy_;
+    // The command buffer and guest write count of the last draw scan: a draw
+    // with the same scan inputs (PM4ResourceScanner::sameDraw) takes its results.
+    id<MTLCommandBuffer> scanCommands_ = nil;
+    std::uint64_t scanWrites_ = 0;
+    const std::vector<PM4Range>& scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands);
     static constexpr std::uint64_t sharedRangeBytes = 1ull << 20;
     struct Shared { id<MTLBuffer> buffer; std::uint64_t offset; }; // the range's first byte in `buffer`
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;

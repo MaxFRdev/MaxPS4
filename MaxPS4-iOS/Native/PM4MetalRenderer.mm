@@ -1655,6 +1655,19 @@ id<MTLSamplerState> PM4MetalRenderer::nativeSampler(const std::array<std::uint32
     return sampler;
 }
 
+// The draw's resource scan, or the previous draw's when its inputs were the same
+// (PM4ResourceScanner::sameDraw), in this command buffer, with no guest write
+// since: a mesh drawn again, a pass over the same programs and tables.
+const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands) {
+    if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d)) {
+        ++scansReused;
+        return scanner_.lastRanges();
+    }
+    Stopwatch watch{scanMs};
+    scanCommands_ = commands; scanWrites_ = guestWrites_;
+    return scanner_.scan(d);
+}
+
 bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     Stopwatch watch{encodeMs};
     ++encodedDraws;
@@ -1723,13 +1736,15 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     unsigned slotsUsed = 0;
     if (memory) {
         drawState.base = guestBase_; drawState.size = memory.length;
-        if (native_) { Stopwatch watch{scanMs}; scanner_.scan(d); } // only for its T#s
+        if (native_) scanDraw(d, commands); // only for its T#s
     } else {
         // Copies of the ranges this draw's programs read. Each starts at a buffer
         // offset congruent to its guest address modulo 256, so guest alignment
         // (up to 256 bytes) holds in the buffer: a T# base inside a merged range
         // stays aligned for a native texture view.
-        const auto& scanned = [&]() -> const auto& { Stopwatch watch{scanMs}; return scanner_.scan(d); }();
+        // The previous draw's scan when its inputs were the same, in this command
+        // buffer, with no guest write since (a mesh drawn again).
+        const auto& scanned = scanDraw(d, commands);
         // Memory a compute kernel stored and its results are not back yet
         // (takeFlushWanted): the caller waits for them and encodes this again.
         if (!pendingGuestWrites_.empty()) {

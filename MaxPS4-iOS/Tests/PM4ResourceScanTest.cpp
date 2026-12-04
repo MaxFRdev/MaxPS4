@@ -65,6 +65,22 @@ int main(int argc, char** argv) {
         const auto found = scanDrawResources(typed.memory, t);
         assert(found.size() == 1 && found[0].base == 0x1c900 && found[0].size == 64);
     }
+    { // sameDraw: the last scan's inputs (programs, user SGPRs, first index,
+      // pixel inputs, scissor), for a renderer that reuses its results.
+        PM4ResourceScanner again(arena.memory);
+        assert(!again.sameDraw(d));
+        const auto first = again.scan(d);
+        assert(again.sameDraw(d) && again.lastRanges().size() == first.size());
+        PM4Draw other = d; other.vsUser[2] += 16;
+        assert(!again.sameDraw(other));
+        other = d; other.indices = {1, 2, 0};
+        assert(!again.sameDraw(other)); // another first vertex
+        other = d; other.scissor[2] = 8;
+        assert(!again.sameDraw(other));
+        PM4Dispatch none; none.program = computeCS; none.userCount = 0;
+        again.scan(none);
+        assert(!again.sameDraw(d)); // a dispatch's results replaced the draw's
+    }
     // A program that faults keeps what it found before; nothing is invented.
     PM4Draw lost = d; lost.vs = 0x40000; lost.ps = 0x40000;
     assert(scanDrawResources(arena.memory, lost).empty());
