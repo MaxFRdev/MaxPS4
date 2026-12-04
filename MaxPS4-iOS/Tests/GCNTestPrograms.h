@@ -360,7 +360,19 @@ constexpr std::uint64_t randomCS = 0x18000, randomResults = 0x1a000, randomSourc
 #ifndef GCN_RANDOM_PROGRAMS
 #define GCN_RANDOM_PROGRAMS 16 // more for a longer search: -DGCN_RANDOM_PROGRAMS=1000 on both stages
 #endif
-constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 22;
+constexpr unsigned randomPrograms = GCN_RANDOM_PROGRAMS, randomCount = 160, randomRecord = 128, randomWords = 30;
+// Words 22-29 of a compute program's record: its image probes (22-25 a load,
+// 26-29 a sample, which filtering arithmetic may round its own way).
+constexpr unsigned randomImageWords = 22, randomSampleWords = 26;
+// Two image results as floats within a few ULP (filters weigh texels in
+// their own order), or two NaNs.
+inline bool randomClose(std::uint32_t a, std::uint32_t b) {
+    float x, y; std::memcpy(&x, &a, 4); std::memcpy(&y, &b, 4);
+    if (a == b || (x != x && y != y)) return true;
+    const float scale = std::max(1.0f, std::max(x < 0 ? -x : x, y < 0 ? -y : y));
+    const float d = x - y;
+    return (d < 0 ? -d : d) <= 2e-6f * scale;
+}
 inline bool randomFloats(unsigned program) { return program & 1; }
 // Integer programs 4 and 6 of every 8 exchange through LDS (randomLdsBytes),
 // one group of 64 lanes; 6 also branches, LDS phases (and their barriers)
@@ -812,6 +824,62 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
         else if (branches && r < (shared ? 17u : 9u)) { region(0); redefine(); }
         else alu(true);
     }
+    // Image probes (compute programs): a 2D image over randomSource (format,
+    // size, pitch, tiling and DST_SEL drawn per program), in s[44:51], read by
+    // image_load or image_load_mip at (lane & 15, lane >> 4), then sampled
+    // (point or bilinear filter, wrap, mirror or clamp, S# in s[52:55]) at a
+    // fractional coordinate per lane, scaled and offset so that it also falls
+    // outside [0, 1]. The results (v46..v53) are stored as words 22-29 and
+    // never read by the program.
+    if (!pixel) {
+        struct ImageFormat { unsigned dfmt, nfmt, bytes; };
+        static const ImageFormat formats[] = {
+            {1, 0, 1}, {1, 1, 1}, {1, 4, 1}, {1, 5, 1}, {1, 9, 1}, {2, 0, 2}, {2, 1, 2}, {2, 4, 2}, {2, 5, 2}, {2, 7, 2},
+            {3, 0, 2}, {3, 4, 2}, {3, 9, 2}, {4, 4, 4}, {4, 5, 4}, {4, 7, 4}, {5, 0, 4}, {5, 1, 4}, {5, 4, 4}, {5, 7, 4},
+            {10, 0, 4}, {10, 1, 4}, {10, 4, 4}, {10, 5, 4}, {10, 9, 4}, {11, 4, 8}, {11, 7, 8}, {12, 0, 8}, {12, 4, 8},
+            {12, 7, 8}, {14, 4, 16}, {14, 7, 16}, {16, 0, 2}, {9, 0, 4}, {6, 7, 4}, {7, 7, 4}};
+        const ImageFormat f = formats[random.below(sizeof formats / sizeof formats[0])];
+        static const unsigned tilings[] = {8, 8, 8, 5, 9, 13};
+        const unsigned tiling = tilings[random.below(6)];
+        const bool micro = tiling != 8;
+        const unsigned width = 1 + random.below(16);
+        const unsigned pitch = micro ? (width + 7) & ~7u : width + random.below(4);
+        unsigned height = 1 + random.below(16);
+        const unsigned rows = 4096 / (pitch * f.bytes); // that fit in randomSource
+        if (micro) height = std::min(height, rows & ~7u); else height = std::min(height, rows);
+        unsigned select = 0;
+        static const unsigned selects[] = {0, 1, 4, 5, 6, 7};
+        for (unsigned c = 0; c < 4; ++c) select |= selects[random.below(6)] << (3 * c);
+        const std::uint32_t image[8] = {std::uint32_t(randomSource >> 8), f.dfmt << 20 | f.nfmt << 26, (width - 1) | (height - 1) << 14,
+                                        select | tiling << 20 | 9u << 28, (pitch - 1) << 13, 0, 0, 0};
+        static const unsigned clamps[] = {0, 1, 2};
+        const unsigned clampX = clamps[random.below(3)], clampY = clamps[random.below(3)];
+        // GPU form: bilinear only where texels lie in [-1, 1] (UNORM, SNORM,
+        // sRGB): weights summed in another order differ by more than a few
+        // ULP of the result when large texels cancel.
+        unsigned filter = random.below(2);
+        if (gpu && f.nfmt != 0 && f.nfmt != 1 && f.nfmt != 9) filter = 0;
+        const std::uint32_t sampler[4] = {clampX | clampY << 3, 0, filter << 20 | filter << 22, 0};
+        for (unsigned k = 0; k < 8; ++k) { code.push_back(0xbe800000u | (44 + k) << 16 | 3u << 8 | lit); code.push_back(image[k]); }
+        for (unsigned k = 0; k < 4; ++k) { code.push_back(0xbe800000u | (52 + k) << 16 | 3u << 8 | lit); code.push_back(sampler[k]); }
+        for (unsigned k = 46; k <= 53; ++k) vop1(1, k, 128);   // v46..v53 = 0 (what a dmask leaves)
+        vop1(1, 41, 273);                                      // v_mov_b32 v41, v17: x
+        vop2(22, 42, 132, 256);                                // v_lshrrev_b32 v42, 4, v0: y
+        vop1(1, 43, 128);                                      // v43 = 0: mip
+        const unsigned dmask = 1 + random.below(15), loadOp = random.below(2); // image_load, image_load_mip
+        code.push_back(0xf0000000u | dmask << 8 | loadOp << 18);
+        code.push_back(11u << 16 | 46u << 8 | 41u);
+        static const float scales[] = {1.0f / 16, 1.3f / 16, 0.7f / 16, 2.5f / 16};
+        static const float offsets[] = {1.0f / 32, -0.2f, 0.47f, -1.3f};
+        for (unsigned k = 0; k < 2; ++k) {                     // v44 = x * scale + offset, v45 = y * scale + offset
+            const unsigned to = 44 + k, from = k ? 42 : 41;
+            vop1(6, to, 256 + from);                           // v_cvt_f32_u32
+            vop2(8, to, lit, 256 + to); code.push_back(bits(scales[random.below(4)]));  // v_mul_f32
+            vop2(3, to, lit, 256 + to); code.push_back(bits(offsets[random.below(4)])); // v_add_f32
+        }
+        code.push_back(0xf0000000u | (1 + random.below(15)) << 8 | 32u << 18); // image_sample
+        code.push_back(13u << 21 | 11u << 16 | 50u << 8 | 44u);
+    }
     // Results: v1..v12, s16..s23, s24 = SCC, then this lane's VCC bit.
     unsigned offset = 0;
     auto store = [&](unsigned reg) { code.push_back(0xe0702000u | offset); code.push_back(0x80010000u | reg << 8); offset += 4; };
@@ -835,6 +903,7 @@ inline void loadRandomCS(Arena& arena, unsigned program, unsigned limit = random
     code.push_back(0x85188081u);                               // s_cselect_b32 s24, 1, 0
     for (unsigned k = 16; k <= 24; ++k) { vop1(1, 13, k); store(13); }
     vop3(256, 13, 128, 129, vcc); store(13);                   // v_cndmask_b32 v13, 0, 1, vcc
+    for (unsigned k = 46; k <= 53; ++k) store(k);              // the image probes
     code.push_back(0xbf810000);                                // s_endpgm
     std::uint64_t at = randomCS;
     for (const auto w : code) { arena.put(at, w); at += 4; }

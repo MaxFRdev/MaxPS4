@@ -374,7 +374,7 @@ int main() {
                 const std::uint64_t at = randomResults + randomRecord * lane + 4 * k - Arena::start;
                 std::uint32_t got, by; std::memcpy(&got, memory.bytes.data() + at, 4); std::memcpy(&by, interpreted.bytes.data() + at, 4);
                 float fg, fb; std::memcpy(&fg, &got, 4); std::memcpy(&fb, &by, 4);
-                if (got != by && !(std::isnan(fg) && std::isnan(fb))) {
+                if (got != by && !(std::isnan(fg) && std::isnan(fb)) && !(k >= randomSampleWords && randomClose(got, by))) {
                     std::printf("FAIL random program %u (%s), lane %u, word %u: translated 0x%08x, interpreted 0x%08x\n",
                                 n, randomFloats(n) ? "floats" : "integers", lane, k, got, by);
                     return 1;

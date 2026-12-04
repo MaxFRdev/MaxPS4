@@ -423,6 +423,8 @@ int main() {
                     std::memcpy(&got, static_cast<const std::uint8_t*>(output.contents) + at, 4);
                     std::memcpy(&want, expected.bytes.data() + at, 4);
                     if (got == want || (randomFloats(n) && ((isNan(got) && isNan(want)) || (isTiny(got) && isTiny(want))))) continue;
+                    // Image results: format conversions and filters round their own way on the GPU.
+                    if (k >= randomImageWords && (randomClose(got, want) || (isTiny(got) && isTiny(want)))) continue;
                     if (!different++) std::printf("FAIL random program %u (%s), lane %u, word %u: GPU 0x%08x, interpreter 0x%08x\n",
                                                   n, randomFloats(n) ? "floats" : "integers", lane, k, got, want);
                 }

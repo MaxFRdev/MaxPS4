@@ -140,6 +140,9 @@ inline std::int32_t cvtI32(float f) {
 inline float fmin(float a, float b) { return a == b ? f32(u32(a) | u32(b)) : std::fmin(a, b); }
 inline float fmax(float a, float b) { return a == b ? f32(u32(a) & u32(b)) : std::fmax(a, b); }
 inline float med3(float a, float b, float c) { return fmax(fmin(a, b), fmin(fmax(a, b), c)); }
+// An sRGB channel to linear, in the shader runtime's terms (gcn_srgb_linear:
+// exp2 and log2, where std::pow rounds a last bit its own way).
+inline float srgbLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::exp2(2.4f * std::log2((c + 0.055f) / 1.055f)); }
 template <class T> T med3i(T a, T b, T c) { return std::max(std::min(a, b), std::min(std::max(a, b), c)); }
 inline unsigned popcount64(std::uint64_t v) { unsigned n = 0; for (; v; v &= v - 1) ++n; return n; }
 template <class F> bool compareF(unsigned cond, F a, F b) {
@@ -1239,7 +1242,7 @@ private:
             for (unsigned n = 0; n < 4; ++n) c[n] = unorm((raw >> (8 * n)) & 0xff, 8);
             // sRGB (NFMT 9): colour channels to linear, as the texture unit does.
             if (t.nfmt == 9)
-                for (unsigned n = 0; n < 3; ++n) c[n] = c[n] <= 0.04045f ? c[n] / 12.92f : std::pow((c[n] + 0.055f) / 1.055f, 2.4f);
+                for (unsigned n = 0; n < 3; ++n) c[n] = gcn_detail::srgbLinear(c[n]);
             break;
         case 16: c[0] = unorm(raw & 31, 5); c[1] = unorm((raw >> 5) & 63, 6); c[2] = unorm((raw >> 11) & 31, 5); break;
         case 17: c[0] = unorm(raw & 1, 1); c[1] = unorm((raw >> 1) & 31, 5); c[2] = unorm((raw >> 6) & 31, 5); c[3] = unorm((raw >> 11) & 31, 5); break;
@@ -1262,7 +1265,7 @@ private:
         default: return fail("image data format " + std::to_string(t.dfmt));
         }
         if (t.nfmt == 9 && t.dfmt >= 35 && t.dfmt <= 37) // sRGB BC1-3: colour to linear
-            for (unsigned n = 0; n < 3; ++n) c[n] = c[n] <= 0.04045f ? c[n] / 12.92f : std::pow((c[n] + 0.055f) / 1.055f, 2.4f);
+            for (unsigned n = 0; n < 3; ++n) c[n] = gcn_detail::srgbLinear(c[n]);
         // Other number formats (snorm, integers) read as their unorm or float
         // bits: approximate, where failing stopped the whole resource scan.
         for (unsigned n = 0; n < 4; ++n) {
@@ -1323,8 +1326,14 @@ private:
         const int left = x0 + dx, top = y0 + dy;
         float c00[4], c10[4], c01[4], c11[4];
         if (!fetchAt(left, top, c00) || !fetchAt(left + 1, top, c10) || !fetchAt(left, top + 1, c01) || !fetchAt(left + 1, top + 1, c11)) return false;
-        for (unsigned n = 0; n < 4; ++n)
-            out[n] = (c00[n] * (1 - ax) + c10[n] * ax) * (1 - ay) + (c01[n] * (1 - ax) + c11[n] * ax) * ay;
+        // Weighted taps summed in the runtime's order (gcn_sample_at), so that
+        // translated and interpreted samples round alike.
+        const float* taps[4] = {c00, c10, c01, c11};
+        for (unsigned n = 0; n < 4; ++n) out[n] = 0;
+        for (unsigned t = 0; t < 4; ++t) {
+            const float weight = ((t & 1) ? ax : 1.0f - ax) * ((t & 2) ? ay : 1.0f - ay);
+            for (unsigned n = 0; n < 4; ++n) out[n] += weight * taps[t][n];
+        }
         return true;
     }
     bool mimg(const GCNInstruction& i) {
