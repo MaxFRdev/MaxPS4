@@ -104,6 +104,8 @@ public:
         return true;
     }
     const std::vector<PM4Range>& lastRanges() const { return merged_; }
+    // The pixel lane leaves out what reaches no resource (gcnScanSkips); false for tests.
+    bool useSkips = true;
 private:
     // What a draw's scan depends on, besides guest memory: without its pixel
     // lane, nothing of the pixel program (depth passes of one mesh with
@@ -166,6 +168,15 @@ private:
         return known != heads_.end() && memory_.read(address, head.data(), sizeof head) && known->second == head;
     }
     std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
+    // Pixel programs' instructions the lane leaves out (gcnScanSkips), by
+    // address, dropped with the decoded instructions (checkCode).
+    std::unordered_map<std::uint64_t, GCNScanSkips> skips_;
+    const GCNScanSkips* skipsFor(std::uint64_t address) {
+        if (!useSkips) return nullptr;
+        auto found = skips_.find(address);
+        if (found == skips_.end()) found = skips_.emplace(address, gcnScanSkips(memory_, address)).first;
+        return &found->second;
+    }
     void checkCode(std::uint64_t address) {
         if (!address) return;
         std::array<std::uint32_t, 8> head{};
@@ -173,7 +184,7 @@ private:
         const auto known = heads_.find(address);
         if (known != heads_.end() && known->second == head) return;
         // Another program where one was: every decoded instruction may be stale.
-        if (known != heads_.end() || cache_.size() > (1u << 20)) { cache_.clear(); heads_.clear(); }
+        if (known != heads_.end() || cache_.size() > (1u << 20)) { cache_.clear(); heads_.clear(); skips_.clear(); }
         heads_[address] = head;
     }
     const std::vector<PM4Range>& scanDraw(const PM4Draw& d, bool pixel) {
@@ -254,6 +265,7 @@ private:
             reg += sizes[bit];
         }
         wave.attribute = [](unsigned, unsigned) { return GCNAttributePlane{}; };
+        wave.skips = d.ps ? skipsFor(d.ps) : nullptr;
         wave.scalarLoad = [this](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
             PM4ScalarLoad load{pc, address, count, {}};
             std::copy(words, words + count, load.words.begin());

@@ -104,6 +104,69 @@ int main(int argc, char** argv) {
         const auto all = depth.scan(d, true);
         assert(all.size() == 2 && !depth.images().empty() && !depth.sameDraw(d, false));
     }
+    { // gcnScanSkips: a one-lane run without the instructions it leaves out
+      // names the same resources, buffer accesses (addresses included), T#s,
+      // S#s and scalar loads, and ends with the same scalar registers, VCC,
+      // EXEC and SCC, over random compute and pixel programs (their loads,
+      // images, compares, kills and branches); stores dropped, as a scan's.
+        std::size_t left = 0, imagesNamedOnly = 0;
+        for (unsigned p = 0; p < 128; ++p)
+            for (const bool pixel : {false, true}) {
+                const unsigned program = pixel ? randomPixelBase + p : p;
+                Arena a;
+                loadRandomCS(a, program, randomCount, false, pixel);
+                const GCNMemory scan{a.memory.read, [](std::uint64_t, const void*, std::size_t) { return true; }};
+                const GCNScanSkips skips = gcnScanSkips(scan, randomCS);
+                auto run = [&](const GCNScanSkips* with) {
+                    GCNWave wave(scan, 1);
+                    wave.lenient = true; wave.tiledReadsZero = true;
+                    wave.ldsBytes = randomLdsBytes; wave.lds.assign(16384, 0x5eed1234u);
+                    std::string log;
+                    char line[160];
+                    wave.resource = [&](std::uint64_t base, std::uint64_t bytes) {
+                        std::snprintf(line, sizeof line, " r%llx+%llx", (unsigned long long)base, (unsigned long long)bytes); log += line; };
+                    wave.buffer = [&](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                        std::snprintf(line, sizeof line, " b%llx+%llx/%u@%llx", (unsigned long long)base, (unsigned long long)bytes, stride,
+                                      (unsigned long long)address); log += line; };
+                    wave.imageResource = [&](const std::array<std::uint32_t, 8>& t) {
+                        log += " i";
+                        for (const auto word : t) log += ' ' + std::to_string(word);
+                        for (const auto word : wave.imageSampler) log += ' ' + std::to_string(word);
+                    };
+                    wave.scalarLoad = [&](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
+                        std::snprintf(line, sizeof line, " s%llx@%llx", (unsigned long long)pc, (unsigned long long)address); log += line;
+                        for (unsigned k = 0; k < count; ++k) log += ' ' + std::to_string(words[k]);
+                    };
+                    for (unsigned k = 0; k < 16; ++k) wave.s[k] = randomSgprs[k];
+                    if (pixel) {
+                        wave.v(22, 0) = bits(randomI(0)); wave.v(23, 0) = bits(randomJ(0));
+                        wave.attribute = [](unsigned attr, unsigned chan) { return randomPlane(attr, chan); };
+                    }
+                    wave.skips = with;
+                    const bool ran = wave.run(randomCS);
+                    log += ran ? " ran " : " stopped ";
+                    log += wave.error + " scc " + std::to_string(wave.scc);
+                    for (unsigned k = 0; k < 128; ++k) log += ' ' + std::to_string(wave.s[k]);
+                    return log;
+                };
+                const std::string all = run(nullptr), part = run(&skips);
+                if (all != part) {
+                    std::printf("FAIL scan skips, %s program %u:\n  all  %s\n  part %s\n", pixel ? "pixel" : "compute", p, all.c_str(), part.c_str());
+                    return 1;
+                }
+                left += skips.left; imagesNamedOnly += skips.namedOnly;
+            }
+        std::printf("scan skips: %zu instructions left out, %zu images named only, over 256 random programs\n", left, imagesNamedOnly);
+        assert(left > 1000);
+        // The scanner's pixel lane with them finds what it finds without.
+        for (const bool use : {false, true}) {
+            PM4ResourceScanner withSkips(arena.memory, true);
+            withSkips.useSkips = use;
+            const auto found = withSkips.scan(d);
+            assert(found.size() == 2 && found[0].base == 0x10c00 && found[1].base == 0x12000 && found[1].size == 0x1010);
+            assert(withSkips.images().size() == 1 && withSkips.scalarLoads().size() == 1);
+        }
+    }
     // A program that faults keeps what it found before; nothing is invented.
     PM4Draw lost = d; lost.vs = 0x40000; lost.ps = 0x40000;
     assert(scanDrawResources(arena.memory, lost).empty());
