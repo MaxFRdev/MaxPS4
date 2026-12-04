@@ -244,6 +244,7 @@ public:
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
+    unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
     // set, a large range holding a T# is a no-copy buffer over them: the GPU
@@ -374,6 +375,7 @@ private:
         std::map<PipelineKey, Pending> pending;
         std::set<PipelineKey> refused;
         std::map<PipelineKey, id<MTLRenderPipelineState>> ready; // nil: refused
+        std::atomic<unsigned> readyAdds{0}; // builds put in `ready`, for pipeline()'s cache
         // Kernels whose default build finished, taken by the next dispatch (kernel()).
         std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernelsReady;
         // Default builds wait here until no size build is left, then run one at a time.
@@ -703,6 +705,21 @@ private:
     void copyGuest(std::uint64_t address, std::uint8_t* out, std::uint64_t size) const;
     // `format` MTLPixelFormatInvalid: no colour attachment (a depth-only draw).
     id<MTLRenderPipelineState> pipeline(const PM4Draw& draw, MTLPixelFormat format, MTLPixelFormat depth);
+    id<MTLRenderPipelineState> findPipeline(const PM4Draw& draw, MTLPixelFormat format, MTLPixelFormat depth, bool& depthOnly);
+    // What findPipeline keys a draw's pipeline by, raw (pipeline()'s cache).
+    struct PipelineInputs {
+        std::uint64_t vs, ps;
+        std::uint32_t words[10]; // fetch SGPRs, PS input address, formats, blend, mask, primitive, point size, colour
+        std::uint32_t inputCntl[32];
+        std::uint32_t more[7][5]; // colour targets 1-7: base, format, mask, blend
+        std::uint32_t spare;      // no padding: compared with memcmp
+    };
+    struct LastPipeline {
+        PipelineInputs inputs{};
+        unsigned readyAdds = 0; // AsyncPipelines::readyAdds when found
+        bool depthOnly = false;
+        id<MTLRenderPipelineState> state = nil;
+    } lastPipeline_;
     // `ranges`: (guest start, length, buffer offset) triples; none for the guest
     // window. An offset's bits 48 and up select slots[n - 1] instead of `memory`.
     id<MTLTexture> nativeTexture(const std::array<std::uint32_t, 8>& t, id<MTLBuffer> memory, id<MTLBuffer> const* slots,

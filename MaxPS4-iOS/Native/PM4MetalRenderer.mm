@@ -100,7 +100,46 @@ struct Stopwatch {
 };
 }
 
+// The previous draw's pipeline when everything findPipeline keys it by is the
+// same and no build finished since (a size build replaced by its default one):
+// most draws follow one with the same programs and state, and the key (a
+// string of the pixel inputs and targets) and its map lookups cost CoD's
+// draws microseconds each.
 id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixelFormat format, MTLPixelFormat depth) {
+    PipelineInputs inputs;
+    std::memset(&inputs, 0, sizeof inputs);
+    inputs.vs = d.vs; inputs.ps = d.ps;
+    inputs.words[0] = d.vsUser[0]; inputs.words[1] = d.vsUser[1]; inputs.words[2] = d.psInputAddr;
+    inputs.words[3] = unsigned(format); inputs.words[4] = unsigned(depth); inputs.words[5] = d.blend; inputs.words[6] = d.mask;
+    inputs.words[7] = d.primitive; inputs.words[8] = d.pointSize; inputs.words[9] = d.colour;
+    std::copy(d.inputCntl, d.inputCntl + 32, inputs.inputCntl);
+    for (unsigned k = 0; k < 7; ++k) {
+        const auto& t = d.more[k];
+        inputs.more[k][0] = std::uint32_t(t.base); inputs.more[k][1] = std::uint32_t(t.base >> 32);
+        inputs.more[k][2] = t.format | t.number << 8 | t.swap << 16; inputs.more[k][3] = t.mask; inputs.more[k][4] = t.blend;
+    }
+    const unsigned readyAdds = async_->readyAdds.load(std::memory_order_acquire);
+    if (lastPipeline_.state && lastPipeline_.readyAdds == readyAdds && std::memcmp(&inputs, &lastPipeline_.inputs, sizeof inputs) == 0) {
+        untranslated_ = false;
+        if (lastPipeline_.depthOnly) ++depthOnlyShared;
+        ++pipelinesRecalled;
+        return lastPipeline_.state;
+    }
+    bool depthOnly = false;
+    id<MTLRenderPipelineState> state = findPipeline(d, format, depth, depthOnly);
+    // Kept only if findPipeline would choose the same now: a depth-only draw
+    // whose pixel program was translated just now takes the shared pipeline next.
+    bool now = !d.colour && !d.ps;
+    if (!d.colour && d.ps) {
+        const auto known = psMayKill_.find(d.ps);
+        now = known != psMayKill_.end() && !known->second;
+    }
+    lastPipeline_.state = now == depthOnly ? state : nil;
+    if (lastPipeline_.state) { lastPipeline_.inputs = inputs; lastPipeline_.readyAdds = readyAdds; lastPipeline_.depthOnly = depthOnly; }
+    return state;
+}
+
+id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLPixelFormat format, MTLPixelFormat depth, bool& depthOnlyOut) {
     // A depth-only draw (shadow maps, depth prepasses: most of CoD's) runs no
     // pixel program unless it may discard: its pipeline is the vertex
     // program's alone, one for all its pixel programs. Known after the
@@ -111,6 +150,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
         depthOnly = known != psMayKill_.end() && !known->second;
     }
     if (depthOnly) ++depthOnlyShared;
+    depthOnlyOut = depthOnly;
     const PipelineKey key = depthOnly ?
         PipelineKey{d.vs, 0, d.vsUser[0], d.vsUser[1], 0, d.primitive == 1 ? std::to_string(d.pointSize) : std::string(), unsigned(format), 0u, 0u, unsigned(depth)} :
         PipelineKey{d.vs, d.ps, d.vsUser[0], d.vsUser[1], d.psInputAddr, inputKey(d), unsigned(format),
@@ -185,7 +225,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
             ++depthOnlyUntranslated;
             lastUntranslated = "PS (profondeur seule, dessinée sans) : " + ps.error;
         }
-        return pipeline(d, format, depth);
+        return findPipeline(d, format, depth, depthOnlyOut);
     }
     if (!vs || !ps) {
         char where[96];
@@ -313,6 +353,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
                 async->slowest = std::max(async->slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - built->second.since).count());
             async->pending.erase(key);
             async->ready[key] = state;
+            async->readyAdds.fetch_add(1, std::memory_order_release);
             if (!state) async->lastError = error ? error.localizedDescription.UTF8String : "unknown";
         };
         auto finished = [async, finish](id<MTLRenderPipelineState> state, NSError* error, bool fast) {
