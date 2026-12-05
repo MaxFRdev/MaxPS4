@@ -15,55 +15,248 @@
 #include "PM4DrawCollector.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
+#include <string>
+#include <map>
+#include <unordered_map>
 
 namespace maxps4::gpu {
 struct PM4Range { std::uint64_t base = 0, size = 0; };
+
+// Each copied range starts at the same offset modulo 256 as its guest
+// address so native texture views keep their required alignment.
+inline std::uint64_t appendPM4UploadRange(const PM4Range& range, std::uint64_t& end) {
+    const std::uint64_t offset = end + ((range.base - end) & 255);
+    end = offset + range.size;
+    return offset;
+}
+
+// At most `limit` ranges covering all of `ranges`: the two neighbours with the
+// smallest gap between them are joined (gap included) until few enough are
+// left. A draw's state holds 16 ranges; CoD's scene draws read more.
+inline std::vector<PM4Range> coalesceRanges(std::vector<PM4Range> ranges, std::size_t limit) {
+    std::sort(ranges.begin(), ranges.end(), [](const PM4Range& a, const PM4Range& b) { return a.base < b.base; });
+    while (limit && ranges.size() > limit) {
+        std::size_t best = 0;
+        std::uint64_t bestGap = UINT64_MAX;
+        for (std::size_t k = 0; k + 1 < ranges.size(); ++k) {
+            const std::uint64_t end = ranges[k].base + ranges[k].size;
+            const std::uint64_t gap = ranges[k + 1].base > end ? ranges[k + 1].base - end : 0;
+            if (gap < bestGap) { bestGap = gap; best = k; }
+        }
+        const std::uint64_t end = std::max(ranges[best].base + ranges[best].size, ranges[best + 1].base + ranges[best + 1].size);
+        ranges[best].size = end - ranges[best].base;
+        ranges.erase(ranges.begin() + std::ptrdiff_t(best) + 1);
+    }
+    return ranges;
+}
 
 struct PM4ScalarLoad { std::uint64_t pc, address; std::uint32_t count; std::array<std::uint32_t, 16> words; };
 
 class PM4ResourceScanner {
 public:
     explicit PM4ResourceScanner(const GCNMemory& memory, bool captureImages = false)
-        : memory_(memory), wave_(memory, 1, &cache_), captureImages_(captureImages) {}
+        : memory_(memory),
+          logged_{[this](std::uint64_t address, void* out, std::size_t size) {
+                      const bool read = memory_.read(address, out, size);
+                      if (logging_) noteRead(address, out, size, read);
+                      return read;
+                  }, memory.write},
+          wave_(logged_, 1, &cache_), captureImages_(captureImages) {
+        wave_.lenient = true; // an unsupported instruction must not hide the resources after it
+    }
     PM4ResourceScanner(const PM4ResourceScanner&) = delete;
     PM4ResourceScanner& operator=(const PM4ResourceScanner&) = delete;
     // Valid until the next scan. Only storage is reused: code, descriptors and
     // guest values are read again on every draw. Not a concurrent scanner.
-    const std::vector<PM4Range>& scan(const PM4Draw& d) {
+    // Decoded instructions are kept from draw to draw (CoD's missions: 44 us a
+    // draw, mostly re-reading and decoding the same programs through the guest
+    // memory reader); they are dropped when a program's first words change.
+    // `pixel` false: the draw's pipeline runs no pixel program (depth only,
+    // no discard), whose lane, resources and scalar loads are left out.
+    const std::vector<PM4Range>& scan(const PM4Draw& d, bool pixel = true) {
+        checkCode(d.vs);
+        if (pixel) checkCode(d.ps);
+        if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
+        reads_.clear(); readBytes_.clear(); readsOverflow_ = false;
+        logging_ = true;
+        const auto& found = scanDraw(d, pixel);
+        logging_ = false;
+        last_ = inputs(d, pixel);
+        // A window around the draw's indices depends on all of them.
+        lastDraw_ = !indexBoundsUsed_ && !readsOverflow_;
+        return found;
+    }
+    // The last scan was of a draw with the same inputs (programs, user SGPRs,
+    // first index, pixel inputs and scissor), and the guest bytes it read
+    // (descriptors, tables, constants, the lanes' loads) and its programs'
+    // first words are still the same: its results stand for this one. Reads
+    // them again, without interpreting anything.
+    bool sameDraw(const PM4Draw& d, bool pixel = true) {
+        if (!lastDraw_ || !(last_ == inputs(d, pixel))) return false;
+        if (!sameCode(d.vs) || (pixel && !sameCode(d.ps))) return false;
+        if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32)) return false;
+        for (const auto& r : reads_) {
+            again_.resize(r.size);
+            const bool read = memory_.read(r.address, again_.data(), r.size);
+            if (read != r.read || (read && std::memcmp(again_.data(), readBytes_.data() + r.at, r.size) != 0)) return false;
+        }
+        return true;
+    }
+    const std::vector<PM4Range>& lastRanges() const { return merged_; }
+    // The lanes leave out what reaches no resource (gcnScanSkips); false for
+    // tests. The vertex lane only when its exports are not wanted (a report's).
+    bool useSkips = true, vertexExportsWanted = true;
+    // The pixel program's scalar loads its translation reads from the draw's
+    // table (sorted addresses, GCNScalarSite::from set): their memory is not
+    // part of the ranges. Null: all are.
+    const std::vector<std::uint64_t>* tableLoads = nullptr;
+    unsigned skipsMissed = 0; // lanes run again whole: they reached what gcnScanSkips did not follow
+private:
+    // What a draw's scan depends on, besides guest memory: without its pixel
+    // lane, nothing of the pixel program (depth passes of one mesh with
+    // different materials share a scan).
+    struct Inputs {
+        std::uint64_t vs = 0, ps = 0;
+        std::array<std::uint32_t, 16> vsUser{}, psUser{};
+        unsigned vsUserCount = 0, psUserCount = 0;
+        std::uint32_t first = 0, psInputAddr = 0;
+        std::array<unsigned, 4> scissor{};
+        bool exports = false; // vertexExportsWanted
+        const void* table = nullptr; // tableLoads
+        bool operator==(const Inputs& o) const {
+            return vs == o.vs && ps == o.ps && vsUserCount == o.vsUserCount && psUserCount == o.psUserCount && first == o.first &&
+                   psInputAddr == o.psInputAddr && scissor == o.scissor && vsUser == o.vsUser && psUser == o.psUser && exports == o.exports &&
+                   table == o.table;
+        }
+    };
+    Inputs inputs(const PM4Draw& d, bool pixel) const {
+        Inputs i;
+        i.vs = d.vs; i.vsUserCount = d.vsUserCount; i.exports = vertexExportsWanted;
+        std::copy(d.vsUser, d.vsUser + 16, i.vsUser.begin());
+        i.first = d.indices.empty() ? 0 : d.indices.front();
+        if (pixel) {
+            i.ps = d.ps; i.psUserCount = d.psUserCount; i.psInputAddr = d.psInputAddr;
+            std::copy(d.psUser, d.psUser + 16, i.psUser.begin());
+            std::copy(d.scissor, d.scissor + 4, i.scissor.begin());
+            i.table = tableLoads;
+        }
+        return i;
+    }
+    Inputs last_;
+    bool lastDraw_ = false, indexBoundsUsed_ = false;
+    // What the last draw scan read through logged_, in order, a read that
+    // continues the previous one joining it, one that repeats it left out
+    // (instruction fetches only on a program's first scan: then decoded once
+    // in cache_); past the limits, not reusable.
+    struct Read { std::uint64_t address; std::uint32_t size, at; bool read; };
+    std::vector<Read> reads_;
+    std::vector<std::uint8_t> readBytes_, again_;
+    bool logging_ = false, readsOverflow_ = false;
+    static constexpr std::size_t readsMax = 512, readBytesMax = 32u << 10;
+    void noteRead(std::uint64_t address, const void* out, std::size_t size, bool read) {
+        if (readsOverflow_ || !size) return;
+        const auto* bytes = static_cast<const std::uint8_t*>(out);
+        if (readBytes_.size() + size > readBytesMax) { readsOverflow_ = true; return; }
+        if (!reads_.empty()) {
+            auto& last = reads_.back();
+            if (read == last.read && address == last.address && size <= last.size) return; // a texel read again, lane after lane
+            if (read && last.read && address == last.address + last.size && last.at + last.size == readBytes_.size()) {
+                last.size += std::uint32_t(size);
+                readBytes_.insert(readBytes_.end(), bytes, bytes + size);
+                return;
+            }
+        }
+        if (reads_.size() == readsMax) { readsOverflow_ = true; return; }
+        reads_.push_back({address, std::uint32_t(size), std::uint32_t(readBytes_.size()), read});
+        if (read) readBytes_.insert(readBytes_.end(), bytes, bytes + size);
+    }
+    bool sameCode(std::uint64_t address) const {
+        if (!address) return true;
+        std::array<std::uint32_t, 8> head{};
+        const auto known = heads_.find(address);
+        return known != heads_.end() && memory_.read(address, head.data(), sizeof head) && known->second == head;
+    }
+    std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
+    // Pixel programs' instructions the lane leaves out (gcnScanSkips), by
+    // address, dropped with the decoded instructions (checkCode).
+    std::map<std::pair<std::uint64_t, std::uint64_t>, GCNScanSkips> skips_; // by program and fetch shader
+    const GCNScanSkips* skipsFor(std::uint64_t address, std::uint64_t call) {
+        if (!useSkips) return nullptr;
+        auto found = skips_.find({address, call});
+        if (found == skips_.end()) found = skips_.emplace(std::make_pair(address, call), gcnScanSkips(memory_, address, call)).first;
+        return found->second.at.empty() ? nullptr : &found->second;
+    }
+    void checkCode(std::uint64_t address) {
+        if (!address) return;
+        std::array<std::uint32_t, 8> head{};
+        if (!memory_.read(address, head.data(), sizeof head)) return;
+        const auto known = heads_.find(address);
+        if (known != heads_.end() && known->second == head) return;
+        // Another program where one was: every decoded instruction may be stale.
+        if (known != heads_.end() || cache_.size() > (1u << 20)) { cache_.clear(); heads_.clear(); skips_.clear(); }
+        heads_[address] = head;
+    }
+    const std::vector<PM4Range>& scanDraw(const PM4Draw& d, bool pixel) {
     constexpr std::uint64_t largest = 256ull << 20;
-    found_.clear(); merged_.clear(); cache_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear();
+    found_.clear(); merged_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear();
     auto note = [&](std::uint64_t base, std::uint64_t bytes) {
         if (bytes && bytes <= largest && base + bytes > base) found_.push_back({base, bytes});
     };
     auto& wave = wave_;
-    std::uint32_t first = d.indices.empty() ? 0 : d.indices[0], lowest = first, highest = first;
-    for (const auto i : d.indices) { lowest = std::min(lowest, i); highest = std::max(highest, i); }
-    auto oversized = [&](bool vertex) {
-        return [&, vertex](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
-            if (bytes <= largest || base + bytes <= base) return;
-            const std::uint64_t end = base + bytes;
-            std::uint64_t from, to;
-            if (vertex && stride) {
-                const std::uint64_t before = std::uint64_t(first - lowest) * stride, after = std::uint64_t(highest - first + 1) * stride;
-                from = address - base >= before ? address - before : base;
-                to = end - address >= after ? address + after : end;
-            } else {
-                from = address - base >= window ? address - window : base;
-                to = end - address >= window ? address + window : end;
+    const std::uint32_t first = d.indices.empty() ? 0 : d.indices.front();
+    std::uint32_t lowest = first, highest = first;
+    bool indexBoundsKnown = false;
+    indexBoundsUsed_ = false;
+    auto oversized = [&](bool vertex, std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+        if (bytes <= largest || base + bytes <= base) return;
+        const std::uint64_t end = base + bytes;
+        std::uint64_t from, to;
+        if (vertex && stride) {
+            // Bounded descriptors already name their complete range. Walk
+            // the index list only if a V# needs a window around the vertices.
+            if (!indexBoundsKnown) {
+                for (const auto i : d.indices) {
+                    lowest = std::min(lowest, i);
+                    highest = std::max(highest, i);
+                }
+                indexBoundsKnown = indexBoundsUsed_ = true;
             }
-            if (to > from) note(from, std::min<std::uint64_t>(to - from, largest));
-        };
+            const std::uint64_t before = std::uint64_t(first - lowest) * stride;
+            const std::uint64_t after = (std::uint64_t(highest) - first + 1) * stride;
+            from = address - base >= before ? address - before : base;
+            to = end - address >= after ? address + after : end;
+        } else {
+            from = address - base >= window ? address - window : base;
+            to = end - address >= window ? address + window : end;
+        }
+        if (to > from) note(from, std::min<std::uint64_t>(to - from, largest));
     };
+    // What a lane found, dropped when it runs again whole (GCNWave::skipsMissed).
+    struct Mark { std::size_t found, images, loads; };
+    auto mark = [&] { return Mark{found_.size(), images_.size(), scalarLoads_.size()}; };
+    auto back = [&](const Mark& m) { found_.resize(m.found); images_.resize(m.images); samplers_.resize(m.images); scalarLoads_.resize(m.loads); };
     {
-        wave.reset();
-        wave.resource = note;
-        wave.tiledReadsZero = true;
-        wave.buffer = oversized(true);
-        if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
-        for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
-        wave.v(0, 0) = d.indices.empty() ? 0 : d.indices[0];
-        vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
+        // Its exports (positions, parameters) are wanted only for a report:
+        // without them, the arithmetic that only reaches them is left out.
+        const std::uint64_t fetch = d.vsUserCount >= 2 ? std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32 : 0;
+        auto vertexLane = [&](const GCNScanSkips* skips) {
+            wave.reset();
+            wave.resource = note;
+            wave.tiledReadsZero = true;
+            wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                oversized(true, base, bytes, stride, address);
+            };
+            if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
+            for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
+            wave.v(0, 0) = first;
+            wave.skips = skips;
+            vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
+        };
+        const Mark before = mark();
+        vertexLane(vertexExportsWanted || !d.vs ? nullptr : skipsFor(d.vs, fetch));
+        if (wave.skipsMissed) { back(before); ++skipsMissed; vertexLane(nullptr); }
         vsError_ = wave.error;
         vsExports_.clear();
         for (const auto& e : wave.exports) {
@@ -71,35 +264,45 @@ public:
             vsExports_.push_back(x);
         }
     }
-    {
-        wave.reset();
-        wave.resource = note;
-        wave.tiledReadsZero = true;
-        wave.buffer = oversized(false);
-        if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
-        for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
+    psUserCount_ = 0;
+    psError_.clear();
+    if (pixel && d.ps) { // a depth-only draw may have no pixel program
         std::copy(d.psUser, d.psUser + 16, psUser_.begin());
         psUserCount_ = d.psUserCount;
-        const float x = float(d.scissor[0] + d.scissor[2]) / 2, y = float(d.scissor[1] + d.scissor[3]) / 2;
-        static const unsigned sizes[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
-        unsigned reg = 0;
-        for (unsigned bit = 0; bit < 16; ++bit) {
-            if (!((d.psInputAddr >> bit) & 1)) continue;
-            float value[3] = {1.0f / 3, 1.0f / 3, 1.0f / 3};
-            if (bit == 8) value[0] = x + 0.5f;
-            else if (bit == 9) value[0] = y + 0.5f;
-            for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, 0) = gcn_detail::u32(value[k]);
-            reg += sizes[bit];
-        }
-        wave.attribute = [](unsigned, unsigned) { return GCNAttributePlane{}; };
-        wave.scalarLoad = [this](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
-            PM4ScalarLoad load{pc, address, count, {}};
-            std::copy(words, words + count, load.words.begin());
-            scalarLoads_.push_back(load);
+        auto pixelLane = [&](const GCNScanSkips* skips) {
+            wave.reset();
+            wave.resource = note;
+            wave.tiledReadsZero = true;
+            wave.buffer = [&oversized](std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address) {
+                oversized(false, base, bytes, stride, address);
+            };
+            if (captureImages_) wave.imageResource = [this](const auto& descriptor) { image(descriptor); };
+            for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
+            const float x = float(d.scissor[0] + d.scissor[2]) / 2, y = float(d.scissor[1] + d.scissor[3]) / 2;
+            static const unsigned sizes[16] = {2, 2, 2, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+            unsigned reg = 0;
+            for (unsigned bit = 0; bit < 16; ++bit) {
+                if (!((d.psInputAddr >> bit) & 1)) continue;
+                float value[3] = {1.0f / 3, 1.0f / 3, 1.0f / 3};
+                if (bit == 8) value[0] = x + 0.5f;
+                else if (bit == 9) value[0] = y + 0.5f;
+                for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, 0) = gcn_detail::u32(value[k]);
+                reg += sizes[bit];
+            }
+            wave.attribute = [](unsigned, unsigned) { return GCNAttributePlane{}; };
+            wave.scalarLoad = [this](std::uint64_t pc, std::uint64_t address, const std::uint32_t* words, unsigned count) {
+                PM4ScalarLoad load{pc, address, count, {}};
+                std::copy(words, words + count, load.words.begin());
+                scalarLoads_.push_back(load);
+            };
+            wave.skips = skips;
+            wave.tableLoads = tableLoads;
+            wave.run(d.ps);
         };
-        // A depth-only draw may have no pixel program.
-        if (d.ps) wave.run(d.ps);
-        psError_ = d.ps ? wave.error : std::string();
+        const Mark before = mark();
+        pixelLane(skipsFor(d.ps, 0));
+        if (wave.skipsMissed) { back(before); ++skipsMissed; pixelLane(nullptr); }
+        psError_ = wave.error;
     }
     // Sorted, with overlapping or nearly adjacent (4 KiB) ranges merged.
     wave.resource = {}; // Do not retain the callback to this scan's stack.
@@ -112,11 +315,14 @@ public:
     }
     return merged_;
     }
+public:
     // A dispatch: one lane (group 0, thread 0) of its program, whose stores
     // are not written; their resources are also given by stored(). Images
     // the program addresses are captured whatever captureImages.
     const std::vector<PM4Range>& scan(const PM4Dispatch& c) {
-        found_.clear(); merged_.clear(); cache_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear(); stored_.clear(); dispatchError_.clear();
+        lastDraw_ = false; // its results replace the last draw's
+        checkCode(c.program);
+        found_.clear(); merged_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear(); stored_.clear(); dispatchError_.clear();
         constexpr std::uint64_t largest = 256ull << 20;
         auto& wave = wave_;
         wave.reset();
@@ -169,6 +375,12 @@ public:
             std::copy(load.words.begin(), load.words.begin() + load.count, table.begin() + site->offset + 2);
             any = true;
         }
+        // A straight-line shader's loads already supplied the whole table.
+        // Reconstructing the scalar registers only helps on paths not scanned.
+        if (scalarLoads_.size() >= sites.size() && std::all_of(sites.begin(), sites.end(), [&](const GCNScalarSite& site) {
+            return table[site.offset] || table[site.offset + 1];
+        })) return any;
+
         std::array<std::uint32_t, 128> s{};
         std::copy(psUser_.begin(), psUser_.begin() + std::min<std::size_t>(psUserCount_, 16), s.begin());
         for (const auto& site : sites) {
@@ -194,11 +406,17 @@ public:
                     const std::uint32_t stride = (s[base + 1] >> 16) & 0x3fff;
                     limit = stride ? std::uint64_t(s[base + 2]) * stride : s[base + 2];
                 } else address = ((std::uint64_t(s[base]) | std::uint64_t(s[base + 1]) << 32) & 0xffffffffffffull) + offset;
+                auto* values = table.data() + site.offset + 2;
+                const auto bytes = 4ull * site.count;
                 bool readable = address != 0;
-                for (unsigned n = 0; readable && n < site.count; ++n) {
-                    std::uint32_t value = 0;
-                    readable = offset + 4 * n + 4 > limit || memory_.read(address + 4 * n, &value, 4);
-                    table[site.offset + 2 + n] = value;
+                // The guest reader may refuse a multiword span even when
+                // its individual words are mapped. Retain the word fallback.
+                if (readable && (site.count == 1 || offset + bytes > limit || !memory_.read(address, values, bytes))) {
+                    for (unsigned n = 0; readable && n < site.count; ++n) {
+                        std::uint32_t value = 0;
+                        readable = offset + 4 * n + 4 > limit || memory_.read(address + 4 * n, &value, 4);
+                        values[n] = value;
+                    }
                 }
                 if (!readable) { std::fill_n(table.begin() + site.offset, 2 + site.count, 0u); continue; }
                 table[site.offset] = std::uint32_t(address);
@@ -222,6 +440,7 @@ private:
     static constexpr std::uint64_t window = 1ull << 20;
     GCNCodeCache cache_;
     const GCNMemory& memory_;
+    GCNMemory logged_; // memory_ for the lanes, noting a draw scan's reads (see sameDraw)
     GCNWave wave_;
     std::vector<PM4Range> found_, merged_, stored_;
     std::string dispatchError_;

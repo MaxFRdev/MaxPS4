@@ -1,4 +1,5 @@
 #include "../Native/maxps4_ps4_libkernel.h"
+#include "../Native/maxps4_ps4_http_uri.h"
 #include "GuestELFFixture.h"
 #include <cassert>
 #include <cstdio>
@@ -58,6 +59,77 @@ int main() {
     assert(call(S::lseek, fd, 0, 1) == 6); // Positioned I/O preserves the offset.
     assert(call(S::pread, fd, 0x11100, 6, 0) == 6);
     assert(memory.read(0x11100, bytes, 6) && std::memcmp(bytes, "ababef", 6) == 0);
+    // writev and readv: the buffers in turn, a short read ends the list.
+    {
+        auto iovecs = [&](std::initializer_list<std::pair<uint64_t, uint64_t>> list) {
+            uint64_t at = 0x11400;
+            for (auto [base, length] : list) {
+                uint8_t vec[16]; put_le(vec, 0, base, 8); put_le(vec, 8, length, 8);
+                assert(memory.write(at, vec, 16)); at += 16;
+            }
+        };
+        iovecs({{0x11000, 2}, {0x11000, 0}, {0x11004, 2}});
+        assert(call(S::writev, fd, 0x11400, 3) == 4 && call(S::lseek, fd, 0, 0) == 0);
+        iovecs({{0x11200, 3}, {0x11300, 20}, {0x11200, 1}});
+        assert(call(S::readv, fd, 0x11400, 3) == 10);
+        char got[8]{};
+        assert(memory.read(0x11200, got, 3) && std::memcmp(got, "aba", 3) == 0);
+        assert(memory.read(0x11300, got, 7) && std::memcmp(got, "befabef", 7) == 0);
+        assert(call(S::readv, fd, 0x11400, 1025) == kernel_error(inval));
+        assert(call(S::ftruncate, fd, 6) == 0 && call(S::lseek, fd, 6, 0) == 6);
+        assert(call(S::sysconf, 47) == 16384 && call(S::sysconf, 9999) == kernel_error(inval));
+        assert(resolve_libkernel("VAzswvTOCzI", "libScePosix", "libScePosix", 1) == S::unlink);
+        assert(resolve_libkernel("8XGijEoThE0", "libSceVideoOut", "libSceVideoOut", 1) == S::video_resolution);
+        assert(resolve_libkernel("Ek+VR4lcJQI", "libSceVideoOut", "libSceVideoOut", 1) == S::video_add_vblank);
+        assert(resolve_libkernel("d1AjT2uZJn0", "libSceVideoOut", "libSceVideoOut", 1) == S::video_vblank_status);
+        assert(resolve_libkernel("6c3rCVE-fTU", "libkernel", "libkernel", 1) == S::open);
+        // preadv and pwritev: from the offset on, buffer after buffer; the file offset stays.
+        iovecs({{0x11200, 2}, {0x11300, 3}});
+        assert(call(S::preadv, fd, 0x11400, 2, 1) == 5);
+        assert(memory.read(0x11200, got, 2) && std::memcmp(got, "ba", 2) == 0);
+        assert(memory.read(0x11300, got, 3) && std::memcmp(got, "bef", 3) == 0);
+        iovecs({{0x11000, 1}, {0x11002, 1}});
+        assert(call(S::pwritev, fd, 0x11400, 2, 0) == 2 && call(S::lseek, fd, 0, 1) == 6);
+        assert(call(S::pread, fd, 0x11200, 6, 0) == 6 && memory.read(0x11200, got, 6) && std::memcmp(got, "acabef", 6) == 0);
+        assert(call(S::pwrite, fd, 0x11000, 2, 0) == 2); // "ababef" again
+        assert(call(S::preadv, fd, 0x11400, 2, uint64_t(-1)) == kernel_error(inval));
+    }
+    // Signal sets and masks: no signal is ever delivered, the calls keep their outputs right.
+    {
+        auto word = [&](uint64_t address) { uint8_t w[4]{}; assert(memory.read(address, w, 4)); return get_le(w, 4); };
+        assert(memory.write(0x11e00, "0123456789abcdef", 16));
+        assert(call(S::sigset_empty, 0x11e00) == 0 && word(0x11e00) == 0 && word(0x11e0c) == 0);
+        assert(call(S::sigset_add, 0x11e00, 2) == 0 && call(S::sigset_add, 0x11e00, 128) == 0);
+        assert(word(0x11e00) == 2 && word(0x11e0c) == 0x80000000U);
+        assert(call(S::sigset_member, 0x11e00, 2) == 1 && call(S::sigset_member, 0x11e00, 3) == 0);
+        assert(call(S::sigset_del, 0x11e00, 2) == 0 && call(S::sigset_member, 0x11e00, 2) == 0);
+        assert(call(S::sigset_add, 0x11e00, 0) == kernel_error(inval) && call(S::sigset_member, 0x11e00, 129) == kernel_error(inval));
+        assert(memory.write(0x11e20, "0123456789abcdef0123456789abcdef", 32));
+        assert(call(S::sig_mask, 1, 0x11e00, 0x11e20) == 0 && word(0x11e20) == 0 && word(0x11e2c) == 0);
+        assert(call(S::sig_mask, 7, 0x11e00, 0) == kernel_error(inval) && call(S::sig_mask, 7, 0, 0) == 0);
+        assert(memory.write(0x11e20, "0123456789abcdef0123456789abcdef", 32));
+        assert(call(S::sig_action, 11, 0, 0x11e20) == 0 && word(0x11e20) == 0 && word(0x11e3c) == 0);
+        assert(call(S::sig_action, 9, 0, 0x11e20) == kernel_error(inval) && call(S::sig_action, 0, 0, 0) == kernel_error(inval));
+        assert(call(S::sig_altstack, 0, 0x11e20) == 0 && word(0x11e30) == 4); // SS_DISABLE
+        // Thread and attribute calls: affinity, old cancel state.
+        assert(call(S::affinity_np, 0, 16, 0x11e20) == 0 && word(0x11e20) == 0x7f && word(0x11e2c) == 0);
+        assert(call(S::affinity_np, 0, 0, 0x11e20) == kernel_error(inval));
+        assert(memory.write(0x11e40, "xxxx", 4) && call(S::optional_zero, 1, 0x11e40) == 0 && word(0x11e40) == 0);
+        assert(call(S::optional_zero, 1, 0) == 0);
+        // sceKernelError, Gettimezone, GetOpenPsId, GetAllowedSdkVersionOnSystem.
+        assert(call(S::kernel_error_code, 0) == 0 && call(S::kernel_error_code, 5) == signed32(0x80020005U));
+        assert(memory.write(0x11e40, "xxxxxxxx", 8) && call(S::kernel_timezone, 0x11e40) == 0 && word(0x11e40) == 0 && word(0x11e44) == 0);
+        assert(call(S::open_psid, 0x11e40) == 0 && word(0x11e40) == 0x04030201U && word(0x11e4c) == 0x100f0e0dU);
+        assert(call(S::allowed_sdk, 0x11e40) == 0 && word(0x11e40) == 0x09008fffU && call(S::allowed_sdk, 0) == kernel_error(inval));
+        // Aliases of services already bound.
+        assert(resolve_libkernel("aPcyptbOiZs", "libkernel", "libkernel", 1) == S::sig_mask); // sigprocmask
+        assert(resolve_libkernel("Jmi+9w9u0E4", "libScePosix", "libScePosix", 1) == S::thread_create); // pthread_create_name_np
+        assert(resolve_libkernel("4SbrhCozqQU", "libScePosix", "libScePosix", 1) == S::psem_timedwait); // sem_reltimedwait_np
+        assert(resolve_libkernel("o69RpYO-Mu0", "libkernel", "libkernel", 1) == S::cond_broadcast); // scePthreadCondSignalto
+        assert(resolve_libkernel("kc+LEEIYakc", "libkernel", "libkernel", 1) == S::flexible_map); // MapNamedSystemFlexibleMemory
+        assert(resolve_libkernel("n1-v6FgU7MQ", "libkernel", "libkernel", 1) == S::flexible_available); // ConfiguredFlexibleMemorySize
+        assert(resolve_libkernel("ZzzC3ZGVAkc", "libkernel", "libkernel", 1) == S::module_list); // GetModuleList2
+    }
     // AIO reads complete at submission: the result holds the size, state 3 (completed).
     {
         uint8_t request[40]{};
@@ -73,6 +145,13 @@ int main() {
         assert(call(S::aio_read, 0x11400, 1, 0, 0x11460) == 0); // A bad descriptor aborts that request only.
         assert(memory.read(0x11440, result, 12) && int64_t(get_le(result, 8)) == kernel_error(badf) && get_le(result + 8, 4) == 4);
         assert(call(S::aio_read, 0x11400, 1, 0, 0) == kernel_error(fault));
+        // Two requests at once (SubmitReadCommandsMultiple): an id each; their states all done.
+        put_le(request, 32, uint64_t(fd), 4); assert(memory.write(0x11300, request, sizeof(request)) && memory.write(0x11328, request, sizeof(request)));
+        assert(call(S::aio_read_multiple, 0x11300, 2, 0, 0x11470) == 0);
+        uint8_t ids[8]{}; assert(memory.read(0x11470, ids, 8) && get_le(ids, 4) != get_le(ids + 4, 4));
+        uint8_t states[8]{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        assert(memory.write(0x11478, states, 8) && call(S::aio_states, 0x11470, 2, 0x11478) == 0);
+        assert(memory.read(0x11478, states, 8) && get_le(states, 4) == 3 && get_le(states + 4, 4) == 3);
     }
     assert(call(S::pread, fd, 0x11100, 1, UINT64_MAX) == kernel_error(inval));
     assert(call(S::pwrite, fd, 0x11000, 1, UINT64_MAX) == kernel_error(inval));
@@ -324,6 +403,16 @@ int main() {
     assert(call(S::msg_term) == 0 && call(S::msg_status) == 0);
     assert(call(S::error_init) == 0 && call(S::error_open, 0) == 0 && call(S::error_status) == 3 && call(S::error_term) == 0);
     assert(call(S::netctl_state, 0x11900) == 0 && value32(0x11900) == 0);
+    // scePadOpenExt: its parameter (not Open's, which must be zero) is not checked.
+    {
+        const uint8_t param[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        assert(memory.write(0x11980, param, 8) && call(S::pad_init) == 0);
+        const auto handle = call(S::pad_open_ext, 1, 0, 0, 0x11980);
+        assert(handle > 0 && call(S::pad_close, uint64_t(handle)) == 0);
+        assert(resolve_libkernel("WFIiSfXGUq8", "libScePad", "libScePad", 1) == S::pad_open_ext);
+        assert(resolve_libkernel("5Wf4q349s+Q", "libScePad", "libScePad", 1) == S::pad_read_state);
+        assert(resolve_libkernel("+lxqIKeU9UY", "libSceNetCtl", "libSceNetCtl", 1) == S::netctl_state);
+    }
     assert(call(S::netctl_info, 1, 0x11c80) == signed32(0x80412108U));
     assert(call(S::netctl_callback, 0, 0, 0x11900) == 0 && value32(0x11900) == 1);
     assert(call(S::audio_port_state, 1, 0x11c80) == 0 && value32(0x11c80) == (1 | 2 << 16));
@@ -435,6 +524,7 @@ int main() {
         assert(value32(0x11a00) == 0x20 && value32(0x11a08) == 0 && value32(0x11a1c) == 0 && value32(0x11a20) == 0xffffffffU);
         assert(value32(0x11a88) == 0 && value32(0x11aa0) == 0xffffffffU);
         assert(memory.write(0x11a00, details, sizeof(details)) && call(S::trophy_unlock_state, 1, 1, 0x11a00, 0x11a10) == 0);
+        assert(call(S::trophy_no_icon, 1, 1, 0, 0x11a10) == signed32(0x80551614U));
         assert(value32(0x11a00) == 0 && value32(0x11a0c) == 0 && value32(0x11a10) == 0);
     }
     // MutexReltimedlockNp locks, or times out while another owner holds it.
@@ -446,6 +536,599 @@ int main() {
     {
         uint8_t date[16]{}; put_le(date, 0, 2000, 2); put_le(date, 2, 1, 2); put_le(date, 4, 1, 2); put_le(date, 10, 1, 2);
         assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_time_t, 0x11a00, 0x11a40) == 0 && value32(0x11a40) == 946684801U);
+    }
+    // sceRtc tick arithmetic and date checks.
+    {
+        auto tick_at = [&](uint64_t address) { uint8_t w[8]{}; assert(memory.read(address, w, 8)); return get_le(w, 8); };
+        auto set_tick = [&](uint64_t address, uint64_t value) { uint8_t w[8]; put_le(w, 0, value, 8); assert(memory.write(address, w, 8)); };
+        auto date_tick = [&](unsigned y, unsigned m, unsigned d) {
+            uint8_t date[16]{}; put_le(date, 0, y, 2); put_le(date, 2, m, 2); put_le(date, 4, d, 2); put_le(date, 6, 7, 2);
+            assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_get_tick, 0x11a00, 0x11a20) == 0);
+            return tick_at(0x11a20);
+        };
+        const uint64_t jan31 = date_tick(2024, 1, 31);
+        assert(call(S::rtc_add_seconds, 0x11a30, 0x11a20, uint64_t(-5)) == 0 && tick_at(0x11a30) == jan31 - 5000000);
+        assert(call(S::rtc_add_days, 0x11a30, 0x11a20, 0xffffffffULL) == 0 && tick_at(0x11a30) == jan31 - 86400000000ULL); // int32 -1
+        assert(call(S::rtc_add_weeks, 0x11a30, 0x11a20, 2) == 0 && tick_at(0x11a30) == jan31 + 14 * 86400000000ULL);
+        assert(call(S::rtc_add_micro, 0x11a30, 0x11a20, 7) == 0 && tick_at(0x11a30) == jan31 + 7);
+        // A month after January 31st of a leap year is February 29th, at the same time; a year after that, February 28th.
+        assert(call(S::rtc_add_months, 0x11a30, 0x11a20, 1) == 0 && tick_at(0x11a30) == date_tick(2024, 2, 29));
+        set_tick(0x11a40, tick_at(0x11a20));
+        assert(call(S::rtc_add_years, 0x11a30, 0x11a40, 1) == 0 && tick_at(0x11a30) == date_tick(2025, 2, 28));
+        set_tick(0x11a40, jan31);
+        assert(call(S::rtc_add_months, 0x11a30, 0x11a40, 0xfffffff3ULL) == 0 && tick_at(0x11a30) == date_tick(2022, 12, 31)); // -13
+        assert(call(S::rtc_add_years, 0x11a30, 0x11a40, 0xffffeffaULL) == signed32(0x80b50008U)); // Before year 1.
+        set_tick(0x11a50, jan31 + 1);
+        assert(call(S::rtc_compare, 0x11a40, 0x11a50) == 1 && call(S::rtc_compare, 0x11a50, 0x11a40) == 0 && call(S::rtc_compare, 0x11a40, 0x11a40) == 1);
+        assert(call(S::rtc_day_of_week, 2024, 1, 31) == 3 && call(S::rtc_day_of_week, 1, 1, 1) == 1 && call(S::rtc_day_of_week, 2023, 2, 29) == signed32(0x80b5000aU));
+        assert(call(S::rtc_days_in_month, 2024, 2) == 29 && call(S::rtc_days_in_month, 1900, 2) == 28 && call(S::rtc_days_in_month, 2024, 13) == signed32(0x80b50009U));
+        assert(call(S::rtc_leap_year, 2000) == 1 && call(S::rtc_leap_year, 2100) == 0 && call(S::rtc_leap_year, 0) == signed32(0x80b50008U));
+        uint8_t date[16]{}; put_le(date, 0, 2023, 2); put_le(date, 2, 2, 2); put_le(date, 4, 28, 2); put_le(date, 6, 23, 2);
+        assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == 0);
+        put_le(date, 4, 29, 2); assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == signed32(0x80b5000aU));
+        put_le(date, 4, 1, 2); put_le(date, 8, 60, 2); assert(memory.write(0x11a00, date, sizeof(date)) && call(S::rtc_check_valid, 0x11a00) == signed32(0x80b5000cU));
+        // UTC to local and back; time_t and FILETIME round trips.
+        assert(call(S::rtc_utc_to_local, 0x11a40, 0x11a50) == 0 && call(S::rtc_local_to_utc, 0x11a50, 0x11a30) == 0 && tick_at(0x11a30) == jan31);
+        assert(call(S::rtc_set_time_t, 0x11a00, 946684801) == 0 && call(S::rtc_time_t, 0x11a00, 0x11a40) == 0 && value32(0x11a40) == 946684801U);
+        assert(call(S::rtc_get_filetime, 0x11a00, 0x11a40) == 0 && tick_at(0x11a40) == 125911584010000000ULL); // 2000-01-01 00:00:01
+        assert(call(S::rtc_set_filetime, 0x11a60, 125911584010000000ULL) == 0);
+        uint8_t a[16], b[16]; assert(memory.read(0x11a00, a, 16) && memory.read(0x11a60, b, 16) && !std::memcmp(a, b, 16));
+        assert(resolve_libkernel("HWxHOdbM-Pg", "libSceRtc", "libSceRtc", 1) == S::rtc_current_tick);
+        assert(resolve_libkernel("CL6y9q-XbuQ", "libSceRtc", "libSceRtc", 1) == S::rtc_add_months);
+        // RFC 3339 and RFC 2822 text; DOS time both ways. 2024-01-31 07:00:00.123456 UTC.
+        set_tick(0x11a40, jan31 + 123456);
+        char text[48]{};
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, 0) == 0 && memory.read(0x11b00, text, 24) && !std::strcmp(text, "2024-01-31T07:00:00.12Z"));
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, uint64_t(-330)) == 0 && memory.read(0x11b00, text, 29) && !std::strcmp(text, "2024-01-31T01:30:00.12-05:30"));
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 120) == 0 && memory.read(0x11b00, text, 32) && !std::strcmp(text, "Wed, 31 Jan 2024 09:00:00 +0200"));
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 0) == 0 && memory.read(0x11b00, text, 32) && !std::strcmp(text, "Wed, 31 Jan 2024 07:00:00 +0000"));
+        assert(call(S::rtc_format_3339, 0, 0x11a40, 0) == signed32(0x80b50001U) && call(S::rtc_format_3339_local, 0x11b00, 0) == 0);
+        uint8_t dos_date[16]{};
+        put_le(dos_date, 0, 2024, 2); put_le(dos_date, 2, 1, 2); put_le(dos_date, 4, 31, 2); put_le(dos_date, 6, 7, 2); put_le(dos_date, 8, 30, 2); put_le(dos_date, 10, 59, 2);
+        assert(memory.write(0x11b40, dos_date, 16) && call(S::rtc_get_dos, 0x11b40, 0x11b60) == 0);
+        const uint32_t dos = uint32_t(value32(0x11b60));
+        assert(dos == (29u | 30u << 5 | 7u << 11 | 31u << 16 | 1u << 21 | 44u << 25));
+        assert(call(S::rtc_set_dos, 0x11b80, dos) == 0);
+        uint8_t back_dos[16];
+        assert(memory.read(0x11b80, back_dos, 16) && get_le(back_dos, 2) == 2024 && get_le(back_dos + 4, 2) == 31 && get_le(back_dos + 10, 2) == 58);
+        put_le(dos_date, 2, 13, 2);
+        assert(memory.write(0x11b40, dos_date, 16) && call(S::rtc_get_dos, 0x11b40, 0x11b60) == signed32(0x80b50009U));
+        // Parsing RFC 3339 and RFC 2822 back to UTC ticks; malformed text is a parse error.
+        auto parse = [&](S service, const char* string) {
+            assert(memory.write(0x11b00, string, std::strlen(string) + 1));
+            return call(service, 0x11a50, 0x11b00);
+        };
+        assert(parse(S::rtc_parse_3339, "2024-01-31T07:00:00.12Z") == 0 && tick_at(0x11a50) == jan31 + 120000);
+        assert(parse(S::rtc_parse_3339, "2024-01-31T01:30:00.123456-05:30") == 0 && tick_at(0x11a50) == jan31 + 123456);
+        assert(parse(S::rtc_parse_3339, "2024-01-31t07:00:00z") == 0 && tick_at(0x11a50) == jan31);
+        assert(parse(S::rtc_parse_any, "Wed, 31 Jan 2024 09:00:00 +0200") == 0 && tick_at(0x11a50) == jan31);
+        assert(parse(S::rtc_parse_any, "Wed, 1 Feb 2024 07:00:00 GMT") == 0 && tick_at(0x11a50) == jan31 + 86400000000ULL);
+        assert(parse(S::rtc_parse_any, "2024-01-31T07:00:00Z") == 0 && tick_at(0x11a50) == jan31);
+        for (const char* bad : {"", "garbage", "2024-13-01T00:00:00Z", "2023-02-29T00:00:00Z", "2024-01-31T07:00:00", "2024-01-31T07:00:00.Z",
+                                "2024-01-31T07:00:00Z junk", "Wed, 31 Foo 2024 07:00:00 +0000", "Wed, 31 Jan 2024 07:00:00 +2400"})
+            assert(parse(S::rtc_parse_any, bad) == signed32(0x80b50007U));
+        assert(parse(S::rtc_parse_3339, "Wed, 31 Jan 2024 07:00:00 +0000") == signed32(0x80b50007U)); // RFC 3339 only
+        assert(call(S::rtc_parse_3339, 0, 0x11b00) == signed32(0x80b50001U));
+        // What the format calls write parses back.
+        set_tick(0x11a40, jan31 + 340000);
+        assert(call(S::rtc_format_3339, 0x11b00, 0x11a40, uint64_t(-90)) == 0 && call(S::rtc_parse_3339, 0x11a50, 0x11b00) == 0 && tick_at(0x11a50) == jan31 + 340000);
+        assert(call(S::rtc_format_2822, 0x11b00, 0x11a40, 600) == 0 && call(S::rtc_parse_any, 0x11a50, 0x11b00) == 0 && tick_at(0x11a50) == jan31);
+    }
+    // Timed locks take a deadline (CLOCK_REALTIME timespec) or a relative time in microseconds.
+    {
+        assert(resolve_libkernel("Io9+nTKXZtA", "libScePosix", "libScePosix", 1) == S::mutex_timedlock_abs);
+        // pthread_cond_timedwait: the FEX gate turns its absolute deadline into microseconds (pthread_token).
+        assert(resolve_libkernel("27bAgiJmOh0", "libkernel", "libkernel", 1) == S::cond_timedwait);
+        assert(resolve_libkernel("BmMjYxmew1w", "libkernel", "libkernel", 1) == S::cond_timedwait);
+        assert(resolve_libkernel("dYv-+If2GPk", "libkernel", "libkernel", 1) == S::rwlock_rd_us);
+        // A deadline in 1970 has passed: an unlocked mutex is taken at once, a held one is not waited for.
+        uint8_t past[16]{}; put_le(past, 0, 1, 8);
+        assert(memory.write(0x11f00, past, sizeof(past)));
+        assert(call(S::mutex_init, 0x11f20) == 0);
+        assert(call(S::mutex_timedlock_abs, 0x11f20, 0x11f00) == 0);
+        const auto held = call(S::mutex_timedlock_abs, 0x11f20, 0x11f00);
+        assert(held == kernel_error(timedout) || held == kernel_error(deadlk));
+        assert(call(S::mutex_unlock, 0x11f20) == 0 && call(S::mutex_destroy, 0x11f20) == 0);
+        // Attributes: a new one reports SCHED_OTHER and a 4 KiB guard.
+        assert(call(S::attr_getpolicy, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 2);
+        assert(call(S::attr_getinherit, 0x11b40, 0x11f40) == 0 && value32(0x11f40) == 4);
+    }
+    // libSceZlib: a zlib stream (Python's zlib.compress(level 9) of 150 lines,
+    // 2400 bytes) inflated into a game buffer, its id given by WaitForDone.
+    {
+        static const char stream[] =
+            "\x78\xda\x5d\xd5\xbb\x4d\x04\x41\x14\x45\x41\x9f\x28\x36\x84\xb9\xdd\xaf\x7f\x41\xac\x84\x44\x04\x8b\x87\x44\x00\x88\xe8\xc1\x9d"
+            "\x32\x8f\x57\xde\x79\xbe\x7e\xde\x3f\xea\xf1\xfb\xfd\xf5\xf9\xb8\xae\xeb\xed\x79\xeb\xd0\x8d\xee\x74\xd1\x83\x9e\xf4\xa2\x37\x7d"
+            "\xee\x1d\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\x17\x7c\xc1\xd7\xf0\x35\x7c\x0d\x5f\xc3\xd7\xf0\x35\x7c\x0d\x5f\xc3\xd7\xf0"
+            "\x35\x7c\x1d\x5f\xc7\xd7\xf1\x75\x7c\x1d\x5f\xc7\xd7\xf1\x75\x7c\x1d\x5f\xc7\x57\xf8\x0a\x5f\xe1\x2b\x7c\x85\xaf\xf0\x15\xbe\xc2"
+            "\x57\xf8\x0a\xdf\xc0\x37\xf0\x0d\x7c\x03\xdf\xc0\x37\xf0\x0d\x7c\x03\xdf\xc0\x37\xf0\x4d\x7c\x13\xdf\xc4\x37\xf1\x4d\x7c\x13\xdf"
+            "\xc4\x37\xf1\x4d\x7c\x13\xdf\xc2\xb7\xf0\x2d\x7c\x0b\xdf\xc2\xb7\xf0\x2d\x7c\x0b\xdf\xc2\xb7\xf0\x6d\x7c\x1b\xdf\xc6\xb7\xf1\x6d"
+            "\x7c\x1b\xdf\xc6\xb7\xf1\x6d\x7c\x1b\xdf\xc1\x77\xf0\x1d\x7c\x07\xdf\xc1\x77\xf0\x1d\x7c\x07\xdf\xc1\x77\xee\xbe\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f"
+            "\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xf0\x8f\xfc\xff"
+            "\xe3\x0f\xc1\x28\xac\xca";
+        constexpr uint32_t stream_size = sizeof(stream) - 1;
+        static_assert(stream_size == 326, "the stream above");
+        std::string expected;
+        for (int line = 0; line < 150; ++line) {
+            char text[32];
+            std::snprintf(text, sizeof(text), "MaxPS4 zlib %03d\n", line);
+            expected += text;
+        }
+        assert(expected.size() == 2400);
+        constexpr uint64_t source = 0x10400, out = 0x11000, id = 0x10f00, waited = 0x10f08, length = 0x10f10, status = 0x10f14, timeout = 0x10f18;
+        auto inflate = [&](uint64_t from, uint32_t size, uint32_t room) { return kernel.invoke(S::zlib_inflate, {from, size, out, room, id}); };
+        auto word64 = [&](uint64_t address) { uint8_t w[8]{}; assert(memory.read(address, w, 8)); return get_le(w, 8); };
+        assert(memory.write(source, stream, stream_size));
+        assert(inflate(source, stream_size, 0x1000) == signed32(0x81120032U)); // not initialized
+        assert(call(S::zlib_init, 0, 0) == 0 && call(S::zlib_init, 0, 0) == signed32(0x81120033U));
+        // Whole: 2400 bytes in a 4 KiB buffer.
+        assert(inflate(source, stream_size, 0x1000) == 0 && word64(id) == 1);
+        uint8_t ten_ms[4]; put_le(ten_ms, 0, 10, 4);
+        assert(memory.write(timeout, ten_ms, 4));
+        assert(call(S::zlib_wait, waited, timeout) == 0 && word64(waited) == 1);
+        assert(call(S::zlib_result, 1, length, status) == 0 && value32(length) == 2400 && value32(status) == 0);
+        std::string got(2400, '\0');
+        assert(memory.read(out, got.data(), got.size()) && got == expected);
+        assert(call(S::zlib_wait, waited, timeout) == signed32(0x81120027U)); // nothing more: timed out
+        // Too small: 2 KiB filled, then no space.
+        assert(inflate(source, stream_size, 0x800) == 0 && word64(id) == 2);
+        assert(call(S::zlib_wait, waited, 0) == 0 && word64(waited) == 2);
+        assert(call(S::zlib_result, 2, length, status) == 0 && value32(length) == 0x800 && value32(status) == 0x8112001CU);
+        // A game may pass more than its stream: the unmapped rest is not read.
+        assert(inflate(source, 0x40000, 0x1000) == 0 && call(S::zlib_wait, waited, 0) == 0);
+        assert(call(S::zlib_result, word64(waited), length, status) == 0 && value32(length) == 2400 && value32(status) == 0);
+        // A damaged stream fails (the Adler-32 checksum at least); a bad size is refused.
+        char damaged[sizeof(stream)];
+        std::memcpy(damaged, stream, sizeof(stream));
+        damaged[100] = char(damaged[100] ^ 0x10);
+        assert(memory.write(source, damaged, stream_size));
+        assert(inflate(source, stream_size, 0x1000) == 0 && call(S::zlib_wait, waited, 0) == 0);
+        assert(call(S::zlib_result, word64(waited), length, status) == 0 && value32(status) == 0x811200FFU);
+        assert(inflate(source, stream_size, 0x1001) == signed32(0x81120016U) && inflate(source, stream_size, 0x10800) == signed32(0x81120016U));
+        assert(call(S::zlib_result, 99, length, status) == signed32(0x81120002U)); // not found
+        assert(call(S::zlib_finalize) == 0 && call(S::zlib_finalize) == signed32(0x81120032U));
+        assert(resolve_libkernel("TLar1HULv1Q", "libSceZlib", "libSceZlib", 1) == S::zlib_inflate);
+        assert(general_only(S::zlib_wait));
+    }
+    // libScePngDec: a 3x2 RGB image (its second row filtered Up) and a 2x2
+    // two-bit palette image, Adam7-interlaced, entry 0 transparent (pixels as
+    // libpng gives them).
+    {
+        static const char rgb[] =
+            "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x03\x00\x00\x00\x02\x08\x02\x00\x00\x00\x12\x16\xf1"
+            "\x4d\x00\x00\x00\x15\x49\x44\x41\x54\x78\xda\x63\xe0\x12\x91\xd3\x30\xb2\x71\x0b\x88\x62\x8a\x82\x01\x00\x28\x00\x04\xef\x06\x5b"
+            "\xfb\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        static const char palette[] =
+            "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x02\x00\x00\x00\x02\x02\x03\x00\x00\x01\x78\xdf\xd5"
+            "\x21\x00\x00\x00\x09\x50\x4c\x54\x45\xff\x00\x00\x00\xff\x00\x00\x00\xff\x2d\x4a\xcd\x8a\x00\x00\x00\x01\x74\x52\x4e\x53\x00\x40"
+            "\xe6\xd8\x66\x00\x00\x00\x0e\x49\x44\x41\x54\x78\xda\x63\x60\x60\x70\x60\x98\x00\x00\x01\x56\x00\xd1\xc6\x68\x7a\x52\x00\x00\x00"
+            "\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+        static_assert(sizeof(rgb) - 1 == 78 && sizeof(palette) - 1 == 105, "the files above");
+        constexpr uint64_t file = 0x10400, image = 0x11000, create = 0x10f00, handle = 0x10f10, param = 0x10f20, info = 0x10f40;
+        auto word = [&](uint64_t address) { uint8_t w[4]{}; assert(memory.read(address, w, 4)); return uint32_t(get_le(w, 4)); };
+        auto half = [&](uint64_t address) { uint8_t w[2]{}; assert(memory.read(address, w, 2)); return unsigned(get_le(w, 2)); };
+        uint8_t create_param[12]{};
+        put_le(create_param, 0, 12, 4); put_le(create_param, 8, 4096, 4);
+        assert(memory.write(create, create_param, sizeof(create_param)));
+        assert(call(S::png_query, create) == 16 && call(S::png_query, 0) == signed32(0x80690003U));
+        assert(call(S::png_create, create, 0x10e00, 16, handle) == 0 && word(handle) == 0x10e00);
+        auto decode = [&](const char* data, uint32_t size, uint32_t format, uint32_t alpha, uint32_t pitch, uint32_t room) {
+            assert(memory.write(file, data, size));
+            uint8_t wire[32]{};
+            put_le(wire, 0, file, 8); put_le(wire, 8, image, 8); put_le(wire, 16, size, 4); put_le(wire, 20, room, 4);
+            put_le(wire, 24, format, 2); put_le(wire, 26, alpha, 2); put_le(wire, 28, pitch, 4);
+            assert(memory.write(param, wire, sizeof(wire)));
+            return call(S::png_decode, 0x10e00, param, info);
+        };
+        // RGB with the caller's alpha, rows 16 bytes apart: the padding is left alone.
+        std::vector<uint8_t> fill(64, 0xee);
+        assert(memory.write(image, fill.data(), fill.size()));
+        assert(decode(rgb, 78, 0, 0x80, 16, 64) == (3 << 16 | 2));
+        const uint8_t want_rgb[2][16] = {{10, 20, 30, 0x80, 40, 50, 60, 0x80, 70, 80, 90, 0x80, 0xee, 0xee, 0xee, 0xee},
+                                         {100, 110, 120, 0x80, 130, 140, 150, 0x80, 160, 170, 180, 0x80, 0xee, 0xee, 0xee, 0xee}};
+        uint8_t got[32];
+        assert(memory.read(image, got, 32) && !std::memcmp(got, want_rgb, 32));
+        assert(word(info) == 3 && word(info + 4) == 2 && half(info + 8) == 3 && half(info + 10) == 8 && word(info + 12) == 0);
+        // BGRA swaps red and blue; a buffer too small is refused.
+        assert(decode(rgb, 78, 1, 0xff, 0, 24) == (3 << 16 | 2));
+        assert(memory.read(image, got, 4) && got[0] == 30 && got[1] == 20 && got[2] == 10 && got[3] == 0xff);
+        assert(decode(rgb, 78, 0, 0xff, 0, 23) == signed32(0x80690002U));
+        // Palette, interlaced, tRNS: CLUT, 2 bits, flags Adam7 | tRNS.
+        assert(decode(palette, 105, 0, 0xff, 0, 16) == (2 << 16 | 2));
+        const uint8_t want_palette[16] = {255, 0, 0, 0, 0, 255, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255};
+        assert(memory.read(image, got, 16) && !std::memcmp(got, want_palette, 16));
+        assert(half(info + 8) == 4 && half(info + 10) == 2 && word(info + 12) == 3);
+        // ParseHeader alone; a damaged signature is invalid data.
+        uint8_t parse[16]{};
+        put_le(parse, 0, file, 8); put_le(parse, 8, 105, 4);
+        assert(memory.write(param, parse, sizeof(parse)) && memory.write(info, fill.data(), 16));
+        assert(call(S::png_parse_header, param, info) == 0 && word(info) == 2 && word(info + 12) == 3);
+        assert(memory.write(file, "\x89PNX", 4) && call(S::png_parse_header, param, info) == signed32(0x80690010U));
+        assert(call(S::png_delete, 0x10e00) == 0 && call(S::png_decode, 0, param, info) == signed32(0x80690004U));
+        assert(resolve_libkernel("WC216DD3El4", "libScePngDec", "libScePngDec", 1) == S::png_decode);
+    }
+    // sceAudioOutGetLastOutputTime: 0 before any output, then the process time of
+    // the last buffer's start (here the output just made).
+    {
+        assert(call(S::audio_init) == 0);
+        const auto port = kernel.invoke(S::audio_open, {1, 0, 0, 256, 48000, 1});
+        assert(port > 0);
+        uint8_t when[8]; put_le(when, 0, ~0ull, 8);
+        assert(memory.write(0x10f00, when, 8) && call(S::audio_last_time, uint64_t(port), 0x10f00) == 0);
+        assert(memory.read(0x10f00, when, 8) && get_le(when, 8) == 0);
+        const auto before = call(S::process_time);
+        assert(call(S::audio_output, uint64_t(port), 0) == 0);
+        assert(call(S::audio_last_time, uint64_t(port), 0x10f00) == 0 && memory.read(0x10f00, when, 8));
+        assert(int64_t(get_le(when, 8)) >= before && int64_t(get_le(when, 8)) <= call(S::process_time));
+        assert(call(S::audio_last_time, 99, 0x10f00) == signed32(0x80260003U) && call(S::audio_last_time, uint64_t(port), 0) == signed32(0x80260004U));
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::audio_system_state, 0x10f00) == 0);
+        assert(memory.read(0x10f00, when, 8) && get_le(when, 8) == 0);
+        // A buffer output: the samples sent (frames x channels); Outputs: the frames per buffer.
+        assert(call(S::audio_output, uint64_t(port), 0x11000) == 512);
+        uint8_t entries[16] = {};
+        put_le(entries, 0, uint64_t(port), 4); put_le(entries, 8, 0x11000, 8);
+        assert(memory.write(0x10f40, entries, sizeof(entries)) && call(S::audio_outputs, 0x10f40, 1) == 256);
+        assert(call(S::audio_close, uint64_t(port)) == 0);
+        assert(resolve_libkernel("Ptlts326pds", "libSceAudioOut", "libSceAudioOut", 1) == S::audio_last_time);
+    }
+    // Save dialog status follows UpdateStatus; user colors; the foreground user.
+    {
+        assert(call(S::save_dialog_init) == 0 && resolve_libkernel("ERKzksauAJA", "libSceSaveDataDialog", "libSceSaveDataDialog", 1) == S::save_dialog_update);
+        assert(call(S::save_dialog_update) == 1 && call(S::save_dialog_open, 0) == 0 && call(S::save_dialog_update) == 3 && call(S::save_dialog_term) == 0);
+        assert(call(S::answer_true) == 1 && resolve_libkernel("en7gNVnh878", "libSceSaveDataDialog", "libSceSaveDataDialog", 1) == S::answer_true);
+        assert(call(S::user_color, 1, 0x10f00) == 0 && value32(0x10f00) == 0 && call(S::user_color, 2, 0x10f00) == 0 && value32(0x10f00) == 1);
+        assert(call(S::user_color, 4, 0x10f00) == 0 && value32(0x10f00) == 3 && call(S::user_color, 1, 0) == signed32(0x80960005U));
+        assert(resolve_libkernel("eNb53LQJmIM", "libSceUserService", "libSceUserService", 1) == S::user_initial);
+    }
+    // pthread_mutex_isowned_np: 1 for the holder only; reltimedwait_np on its own service.
+    {
+        assert(call(S::mutex_init, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 0);
+        assert(call(S::mutex_lock, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 1);
+        assert(call(S::mutex_unlock, 0x10f20) == 0 && call(S::mutex_isowned, 0x10f20) == 0 && call(S::mutex_destroy, 0x10f20) == 0);
+        assert(call(S::mutex_isowned, 0x10f60) == 0); // no mutex there
+        assert(resolve_libkernel("K953PF5u6Pc", "libScePosix", "libScePosix", 1) == S::cond_reltimedwait && general_only(S::cond_reltimedwait));
+        assert(resolve_libkernel("W6OrTBO95UY", "libkernel", "libkernel", 1) == S::mutex_isowned);
+    }
+    // What Call of Duty: Modern Warfare Remastered called unbound: pool statistics
+    // (zeros), party members (not in a party).
+    {
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::pool_stats, 1, 0x10f00) == 0);
+        assert(value32(0x10f00) == 0 && value32(0x10f1c) == 0 && call(S::pool_stats, 1, 0) == 0);
+        assert(call(S::np_party_members, 0x10f00) == signed32(0x80552506U));
+        assert(call(S::np_party_state, 0x10f00) == 0 && (value32(0x10f00) & 0xffff) == 2);
+        for (auto [nid, library] : {std::pair{"16sMmVuOvgU", "libSceHttp"}, {"-PoIzr3PEk0", "libSceSsl"}, {"3OnubUs02UM", "libSceNpWebApi"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::pool_stats);
+        assert(resolve_libkernel("T2UOKf00ZN0", "libSceNpParty", "libSceNpParty", 1) == S::np_party_members);
+        // Then its WebApi context and callbacks with nothing to report.
+        assert(resolve_libkernel("G3AnLNdRBjE", "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool && call(S::net_pool, 1, 0x10000) > 0);
+        assert(resolve_libkernel("htyBOoWeS58", "libSceHttp", "libSceHttp", 1) == S::succeed);
+        for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4", "KswxLxk4c1Y", "aJZyCcHxzu4", "mjjTXh+NHWY",
+                                "xViqJdDgKl0", "cRILAEvn+9M", "-QglDeRr8D8", "OzKvTvg3ZYU"})
+            assert(resolve_libkernel(nid, "libSceNpManager", "libSceNpManager", 1) == S::succeed);
+        assert(resolve_libkernel("C0gNCiRIi4U", "libSceNpManager", "libSceNpManager", 1) == S::np_signed_out);
+        for (const char* nid : {"39iV5E1HoCk", "ynFKQ5bfGks"}) assert(resolve_libkernel(nid, "libSceSysmodule", "libSceSysmodule", 1) == S::succeed);
+        assert(resolve_libkernel("+g+UP8Pyfmo", "libkernel", "libkernel", 1) == S::succeed);
+        assert(resolve_libkernel("1Odcw19nADw", "libScePad", "libScePad", 1) == S::pad_info);
+        for (const char* nid : {"u-WrYDaJA3k", "gThZqM5PYlQ", "JXRC5n0RQls", "GZB2v0XnG0k", "-tbc2SxQD60", "l4Q2dWEH6UM", "U-+7HsswcIs",
+                                "uBIN24Tv2MI", "nPzb7Ly-VjE"})
+            assert(resolve_libkernel(nid, "libSceNgs2", "libSceNgs2", 1) == S::succeed);
+        // sceNgs2SystemGetUserData: none kept.
+        assert(resolve_libkernel("4lFaRxd-aLs", "libSceNgs2", "libSceNgs2", 1) == S::ngs2_user_data);
+        assert(memory.write(0x10f00, "0123456789abcdef", 16) && call(S::ngs2_user_data, 0x1234, 0x10f00) == 0 && value32(0x10f00) == 0 && value32(0x10f04) == 0);
+        assert(call(S::ngs2_user_data, 0, 0x10f00) == signed32(0x804A0230U));
+        // Dialog progress bars, exception handlers, sync, mutex spin counts, the light bar, the clock.
+        for (auto [nid, library] : {std::pair{"Gc5k1qcK4fs", "libSceMsgDialog"}, {"6H-71OdrpXM", "libSceMsgDialog"}, {"wTpfglkmv34", "libSceMsgDialog"},
+                                    {"fH46Lag88XY", "libSceSaveDataDialog"}, {"V-uEeFKARJU", "libSceSaveDataDialog"}, {"hay1CfTmLyA", "libSceSaveDataDialog"},
+                                    {"WkwEd3N7w0Y", "libkernel"}, {"Qhv5ARAoOEc", "libkernel"}, {"Y2OqwJQ3lr8", "libScePosix"}, {"5-ncLMtL5+g", "libScePosix"},
+                                    {"frFuGprJmPc", "libkernel"}, {"iHuOWdvQVpg", "libScePad"}, {"d4fHLCGmY80", "libSceRtc"}, {"qhDBtIo+auw", "libSceRtc"},
+                                    {"sV2tK+yOhBU", "libSceRtc"}, {"VLDUPKmw5L8", "libSceRtc"}, {"fFLgmNUpChg", "libSceRtc"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
+        assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
+        assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
+    }
+    // Save data memory sync and backup, PlayGo's to-do list, another title's
+    // save (not found), entitlement keys (none), the mutex kind.
+    {
+        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"}})
+            assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
+        assert(resolve_libkernel("WAzWTZm1H+I", "libSceSaveData", "libSceSaveData", 1) == S::save_transfer_mount);
+        assert(call(S::save_transfer_mount, 0x10f00, 0x10f40) == signed32(0x809F0008U) && call(S::save_transfer_mount, 0, 0x10f40) == signed32(0x809F0000U));
+        assert(resolve_libkernel("XTWR0UXvcgs", "libSceAppContent", "libSceAppContent", 1) == S::entitlement_key);
+        assert(call(S::entitlement_key, 1, 0x10f00, 0x10f40) == signed32(0x80D90007U) && call(S::entitlement_key, 1, 0, 0x10f40) == signed32(0x80D90002U));
+        assert(resolve_libkernel("J9rlRuQ8H5s", "libScePosix", "libScePosix", 1) == S::mutexattr_settype);
+    }
+    // libSceNet offline: datagrams refused, random words, process time, sleep.
+    {
+        for (const char* nid : {"304ooNZxWDY", "gvD1greCu0A", "ghqRRVQxqKo", "Nd91WaWmG2w", "nCL0NyZsd5A"})
+            assert(resolve_libkernel(nid, "libSceNet", "libSceNet", 1) == S::net_unavailable);
+        assert(resolve_libkernel("G3O2j9f5z00", "libSceNet", "libSceNet", 1) == S::net_random);
+        bool differs = false;
+        uint32_t first = 0;
+        for (int k = 0; k < 8; ++k) {
+            assert(call(S::net_random, 0x10f00) == 0);
+            const uint32_t word = uint32_t(value32(0x10f00));
+            if (!k) first = word; else differs = differs || word != first;
+        }
+        assert(differs && call(S::net_random, 0) == signed32(0x80410116U));
+        assert(memory.write(0x10f00, "0123456789abcdef", 16) && call(S::net_system_time, 0x10f00) == 0 && value32(0x10f04) < 0x100);
+        assert(call(S::net_usleep, uint64_t(uint32_t(-5))) == signed32(0x80410116U) && call(S::net_usleep, 100) == 0);
+    }
+    // No camera, Move controller or VR headset.
+    {
+        assert(resolve_libkernel("p6n3Npi3YY4", "libSceCamera", "libSceCamera", 1) == S::succeed);
+        assert(resolve_libkernel("BHn83xrF92E", "libSceCamera", "libSceCamera", 1) == S::camera_not_connected);
+        assert(call(S::camera_not_connected) == signed32(0x802E0010U));
+        assert(resolve_libkernel("HzC60MfjJxU", "libSceMove", "libSceMove", 1) == S::move_open && call(S::move_open) > 0);
+        assert(resolve_libkernel("ttU+JOhShl4", "libSceMove", "libSceMove", 1) == S::answer_true);
+        assert(resolve_libkernel("d2g5Ij7EUzo", "libSceHmd", "libSceHmd", 1) == S::hmd_disconnected && call(S::hmd_disconnected) == signed32(0x81110004U));
+        assert(resolve_libkernel("thDt9upZlp8", "libSceHmd", "libSceHmd", 1) == S::hmd_device_info);
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::hmd_device_info, 0x10f00) == 0);
+        assert(value32(0x10f00) == 2 && value32(0x10f04) == 0 && value32(0x10f1c) == 0 && call(S::hmd_device_info, 0) == signed32(0x81110008U));
+    }
+    // libSceNpCommon: libkernel's mutexes and conditions, NpId comparisons.
+    {
+        assert(resolve_libkernel("uEwag-0YZPc", "libSceNpCommon", "libSceNpCommon", 1) == S::np_mutex_init);
+        assert(resolve_libkernel("18j+qk6dRwk", "libSceNpCommon", "libSceNpCommon", 1) == S::mutex_lock);
+        assert(resolve_libkernel("fhJ5uKzcn0w", "libSceNpCommon", "libSceNpCommon", 1) == S::np_thread_create);
+        assert(resolve_libkernel("EjMsfO3GCIA", "libSceNpCommon", "libSceNpCommon", 1) == S::thread_join);
+        assert(general_only(S::np_thread_create) && general_only(S::np_cond_timedwait));
+        size_t count = 0, compat = 0;
+        const auto* exports = libkernel_exports(count);
+        for (size_t k = 0; k < count; ++k)
+            if (!std::strcmp(exports[k].library, "libSceNpCommonCompat")) {
+                ++compat;
+                assert(exports[k].module && !std::strcmp(exports[k].module, "libSceNpCommon"));
+            }
+        assert(compat == 22);
+        const uint64_t mutex = 0x10f00, recursive = 0x10f08, cond = 0x10f10;
+        assert(call(S::np_mutex_init, mutex, path("np", 0x10f80), 0) == 0);
+        assert(call(S::np_mutex_init, recursive, 0, 1) == 0);
+        assert(call(S::mutex_lock, recursive) == 0 && call(S::mutex_lock, recursive) == 0); // recursive
+        assert(call(S::mutex_unlock, recursive) == 0 && call(S::mutex_unlock, recursive) == 0);
+        assert(call(S::mutex_lock, mutex) == 0 && call(S::mutex_lock, mutex) == kernel_error(deadlk)); // error check
+        assert(call(S::np_cond_init, cond, 0, 0) == 0);
+        const auto started = std::chrono::steady_clock::now();
+        assert(call(S::np_cond_timedwait, cond, mutex, 20000) == signed32(0x8055800BU));
+        assert(std::chrono::steady_clock::now() - started >= std::chrono::milliseconds(15));
+        assert(call(S::mutex_unlock, mutex) == 0 && call(S::cond_destroy, cond) == 0 && call(S::mutex_destroy, mutex) == 0);
+        // SceNpId: text[16], terminator, padding[3], opt[8], reserved[8].
+        uint8_t a[36]{}, b[36]{};
+        std::memcpy(a, "player_one", 10); std::memcpy(b, "player_one", 10);
+        b[14] = 'x'; // after the terminator: not compared
+        assert(memory.write(0x11000, a, 36) && memory.write(0x11040, b, 36));
+        assert(call(S::np_cmp_npid, 0x11000, 0x11040) == 0 && call(S::np_cmp_online_id, 0x11000, 0x11040) == 0);
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 0);
+        b[30] = 1; // reserved
+        assert(memory.write(0x11040, b, 36) && call(S::np_cmp_npid, 0x11000, 0x11040) == signed32(0x80550609U));
+        assert(call(S::np_cmp_online_id, 0x11000, 0x11040) == 0);
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 0xffffffffu);
+        assert(call(S::np_cmp_npid_order, 0x11040, 0x11000, 0x11080) == 0 && value32(0x11080) == 1);
+        b[3] = 'Z'; // "plaZer_one" < "player_one"
+        assert(memory.write(0x11040, b, 36) && call(S::np_cmp_online_id, 0x11000, 0x11040) == signed32(0x80550609U));
+        assert(call(S::np_cmp_npid_order, 0x11000, 0x11040, 0x11080) == 0 && value32(0x11080) == 1);
+        assert(call(S::np_cmp_npid, 0, 0x11040) == signed32(0x80550003U) && call(S::np_cmp_npid_order, 0x11000, 0x11040, 0) == signed32(0x80550003U));
+        // Platform from opt[4..7]; online IDs.
+        assert(call(S::np_platform_type, 0x11000) == 0);
+        std::memcpy(a + 24, "ps4", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == 3);
+        std::memcpy(a + 24, "psp2", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == 2);
+        std::memcpy(a + 24, "pc\0\0", 4);
+        assert(memory.write(0x11000, a, 36) && call(S::np_platform_type, 0x11000) == signed32(0x80550004U));
+        assert(call(S::np_valid_online_id, 0x11000) == 1);
+        a[0] = '_';
+        assert(memory.write(0x11000, a, 36) && call(S::np_valid_online_id, 0x11000) == 0);
+        a[0] = 'p'; a[16] = 1; // unterminated
+        assert(memory.write(0x11000, a, 36) && call(S::np_valid_online_id, 0x11000) == 0);
+        assert(memory.write(0x11000, "ab\0", 3) && call(S::np_valid_online_id, 0x11000) == 0);
+        assert(call(S::np_sdk_version, 0x11000) == 0 && memory.read(0x11000, a, 5) && !std::memcmp(a, "9.00", 5));
+        assert(call(S::np_clock_usec, 0x11000) == 0 && call(S::np_clock_usec, 0) == kernel_error(fault));
+        // What NpToolkit registers with the system; sceImeParamInit.
+        assert(resolve_libkernel("wuI7c7UNk0A", "libSceUserService", "libSceUserService", 1) == S::succeed);
+        assert(resolve_libkernel("WmYDzdC4EHI", "libSceIme", "libSceIme", 1) == S::ime_param_init);
+        std::vector<uint8_t> param(100, 0x5a);
+        assert(memory.write(0x11000, param.data(), param.size()) && call(S::ime_param_init, 0x11000) == 0);
+        assert(memory.read(0x11000, param.data(), param.size()) && get_le(param.data(), 4) == 0xffffffffu);
+        assert(param[4] == 0 && param[95] == 0 && param[96] == 0x5a && call(S::ime_param_init, 0) == 0);
+    }
+    // Audio3d speaker arrays and a debug-only GNM query.
+    {
+        assert(resolve_libkernel("kEqqyDkmgdI", "libSceAudio3d", "libSceAudio3d", 1) == S::audio3d_speaker_size);
+        assert(call(S::audio3d_speaker_size, 8, 1) == 32 + 8 * 64 && call(S::audio3d_speaker_size, 2, 0) == 32 + 2 * 32);
+        uint8_t parameters[32]{};
+        put_le(parameters, 0, 0x11400, 8); put_le(parameters, 8, 4, 4);
+        assert(memory.write(0x11300, parameters, sizeof parameters));
+        assert(call(S::audio3d_speaker_create, 0x11380, 0x11300) == 0);
+        const uint64_t array = uint64_t(value32(0x11380)) | uint64_t(value32(0x11384)) << 32;
+        assert(array && call(S::audio3d_speaker_mix, array, 0x11390, 4) == 0);
+        float gains[4]{};
+        assert(memory.read(0x11390, gains, sizeof gains) && gains[0] == 0.5f && gains[3] == 0.5f);
+        assert(call(S::audio3d_speaker_mix, array, 0x11390, 3) == signed32(0x80EA0004U)); // count must match
+        assert(call(S::audio3d_speaker_delete, array) == 0 && call(S::audio3d_speaker_delete, array) == signed32(0x80EA0004U));
+        assert(call(S::audio3d_speaker_mix, array, 0x11390, 4) == signed32(0x80EA0004U));
+        put_le(parameters, 8, 17, 4);
+        assert(memory.write(0x11300, parameters, sizeof parameters) && call(S::audio3d_speaker_create, 0x11380, 0x11300) == signed32(0x80EA0004U));
+        assert(call(S::gnm_debug_failure) == signed32(0x8EEE00FFU));
+    }
+    // libSceHttp's URI and response helpers (maxps4_ps4_http_uri.h).
+    {
+        assert(resolve_libkernel("IWalAn-guFs", "libSceHttp", "libSceHttp", 1) == S::http_uri_parse);
+        assert(resolve_libkernel("Qq8SfuJJJqE", "libSceHttp", "libSceHttp", 1) == S::http_parse_status);
+        assert(resolve_libkernel("hPTXo3bICzI", "libSceHttp", "libSceHttp", 1) == S::http_parse_header);
+        auto invoke = [&](S service, PS4KernelCall c) { return kernel.invoke(service, c); };
+        auto text = [&](uint64_t at) { char t[512]{}; assert(memory.read_cstring(at, t, sizeof t)); return std::string(t); };
+        auto u64 = [&](uint64_t at) { uint8_t b[8]{}; assert(memory.read(at, b, 8)); return get_le(b, 8); };
+        uint8_t element[80]{};
+        auto field = [&](size_t k) { return text(get_le(element + 8 + 8 * k, 8)); };
+        // Its size first, then into a pool: the path swept, the query and fragment with their marks.
+        const uint64_t uri = path("https://user:pw@Example.com:8443/a/./b/../c?x=1#top", 0x11400);
+        assert(invoke(S::http_uri_parse, {0, uri, 0, 0x11500, 0}) == 0 && u64(0x11500) == 6 + 5 + 3 + 12 + 5 + 5 + 5);
+        assert(invoke(S::http_uri_parse, {0, uri, 0, 0, 0}) == http::invalid_value);
+        assert(invoke(S::http_uri_parse, {0x11600, uri, 0x11700, 0, 40}) == http::out_of_memory);
+        assert(invoke(S::http_uri_parse, {0x11600, uri, 0x11700, 0, 41}) == 0 && memory.read(0x11600, element, 80));
+        assert(element[0] == 0 && get_le(element + 64, 2) == 8443 && get_le(element + 8, 8) == 0x11700);
+        assert(field(0) == "https" && field(1) == "user" && field(2) == "pw" && field(3) == "Example.com");
+        assert(field(4) == "/a/c" && field(5) == "?x=1" && field(6) == "#top");
+        // Built back, whole or in part; the scheme's own port is left out.
+        assert(invoke(S::http_uri_build, {0x11800, 0x11500, 256, 0x11600, http::with_all}) == 0);
+        assert(text(0x11800) == "https://user:pw@Example.com:8443/a/c?x=1#top" && u64(0x11500) == 45);
+        assert(invoke(S::http_uri_build, {0x11800, 0, 44, 0x11600, http::with_all}) == http::out_of_memory);
+        uint8_t port[2] = {0xbb, 0x01}; // 443
+        assert(memory.write(0x11600 + 64, port, 2));
+        assert(invoke(S::http_uri_build, {0x11800, 0, 256, 0x11600, http::with_scheme | http::with_hostname | http::with_port | http::with_path}) == 0);
+        assert(text(0x11800) == "https://Example.com/a/c");
+        // A copy into another pool.
+        assert(invoke(S::http_uri_copy, {0x11a00, 0x11600, 0x11b00, 0x11500, 256}) == 0 && u64(0x11500) == 41);
+        assert(memory.read(0x11a00, element, 80) && get_le(element + 8, 8) == 0x11b00 && field(3) == "Example.com");
+        assert(field(4) == "/a/c" && get_le(element + 64, 2) == 443);
+        // Default ports, mailto (opaque), IPv6, bad ports.
+        assert(invoke(S::http_uri_parse, {0x11600, path("HTTP://h/", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && get_le(element + 64, 2) == 80 && field(4) == "/");
+        assert(invoke(S::http_uri_parse, {0x11600, path("mailto:a@b.c", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && element[0] == 1 && field(1) == "a" && field(3) == "b.c");
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://[::1]:8080/p", 0x11400), 0x11700, 0, 256}) == 0);
+        assert(memory.read(0x11600, element, 80) && field(3) == "::1" && get_le(element + 64, 2) == 8080);
+        assert(invoke(S::http_uri_build, {0x11800, 0, 256, 0x11600, http::with_all}) == 0 && text(0x11800) == "http://[::1]:8080/p");
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://h:99999/", 0x11400), 0x11700, 0, 256}) == http::invalid_url);
+        assert(invoke(S::http_uri_parse, {0x11600, path("http://h:80x", 0x11400), 0x11700, 0, 256}) == http::invalid_url);
+        assert(invoke(S::http_uri_parse, {0x11600, 0, 0x11700, 0, 256}) == http::invalid_url);
+        // Escapes, sizes asked with no output.
+        const uint64_t raw = path("a b/\xc3\xbc~", 0x11400);
+        assert(invoke(S::http_uri_escape, {0, 0x11500, 0, raw}) == 0 && u64(0x11500) == 16);
+        assert(invoke(S::http_uri_escape, {0x11800, 0, 15, raw}) == http::out_of_memory);
+        assert(invoke(S::http_uri_escape, {0x11800, 0, 16, raw}) == 0 && text(0x11800) == "a%20b%2F%C3%BC~");
+        assert(invoke(S::http_uri_unescape, {0x11800, 0x11500, 64, path("a%20b%2f%zz%4", 0x11400)}) == 0);
+        assert(text(0x11800) == "a b/%zz%4" && u64(0x11500) == 10 && invoke(S::http_uri_unescape, {0x11800, 0, 64, 0}) == http::invalid_value);
+        // Dot segments of an absolute path; any other path as is.
+        assert(invoke(S::http_uri_sweep, {0x11800, path("/a/b/../../../c/./d/.", 0x11400), 22}) == 0 && text(0x11800) == "/c/d/");
+        assert(invoke(S::http_uri_sweep, {0x11800, path("x/../y", 0x11400), 7}) == 0 && text(0x11800) == "x/../y");
+        assert(invoke(S::http_uri_sweep, {0x11800, path("/a/b", 0x11400), 3}) == 0 && text(0x11800) == "/a"); // size bounds the source
+        assert(invoke(S::http_uri_sweep, {0, 0x11400, 3}) == http::invalid_value && invoke(S::http_uri_sweep, {0, 0, 0}) == 0);
+        // References resolved against a base (RFC 3986 section 5.2).
+        const uint64_t base = path("http://h.com/dir/page.html?q", 0x11300);
+        auto merged = [&](const char* relative) {
+            const int64_t r = invoke(S::http_uri_merge, {0x11800, base, path(relative, 0x11400), 0x11500, 256, 0});
+            assert(r == 0 && u64(0x11500) == text(0x11800).size() + 1);
+            return text(0x11800);
+        };
+        assert(merged("../img/a.png") == "http://h.com/img/a.png" && merged("other.html") == "http://h.com/dir/other.html");
+        assert(merged("//cdn.net/x") == "http://cdn.net/x" && merged("https://z.org/") == "https://z.org/");
+        assert(merged("?k=v") == "http://h.com/dir/page.html?k=v" && merged("#f") == "http://h.com/dir/page.html?q#f");
+        assert(merged("/top/./x") == "http://h.com/top/x");
+        assert(invoke(S::http_uri_merge, {0x11800, base, path("x", 0x11400), 0x11500, 4, 0}) == http::out_of_memory);
+        assert(invoke(S::http_uri_merge, {0, base, path("x", 0x11400), 0, 0, 0}) == http::invalid_value);
+        // A status line: the bytes up to its '\n', the reason as the firmware gives it.
+        const char status[] = "HTTP/1.1 404 Not Found\r\nServer: x\r\n";
+        assert(memory.write(0x11400, status, sizeof status - 1));
+        uint8_t stack[16]{};
+        put_le(stack, 8, 0x11e40, 8);
+        assert(memory.write(0x11e00, stack, sizeof stack));
+        PS4KernelCall line{0x11400, sizeof status - 1, 0x11e10, 0x11e14, 0x11e18, 0x11e20, 0x11e00};
+        assert(invoke(S::http_parse_status, line) == 24);
+        uint8_t got[64]{};
+        assert(memory.read(0x11e10, got, sizeof got) && get_le(got, 4) == 1 && get_le(got + 4, 4) == 1 && get_le(got + 8, 4) == 404);
+        assert(get_le(got + 16, 8) == 0x11400 + 12 && get_le(got + 48, 8) == 10);
+        line.rsi = 12; // no '\n'
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_response);
+        assert(memory.write(0x11400, "HTTX/1.1 200 OK\n", 16));
+        line.rsi = 16;
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_response);
+        line.r9 = 0;
+        assert(invoke(S::http_parse_status, line) == http::parse_invalid_value);
+        // Header fields: any case, at a line's start, folded lines kept, "\r" left out.
+        const char header[] = "Content-Type: text/html\r\nX-Long:  a\r\n b\r\ncontent-length: 42\r\nEmpty:\r\nTail: end";
+        assert(memory.write(0x11400, header, sizeof header - 1));
+        auto look = [&](const char* name) {
+            return invoke(S::http_parse_header, {0x11400, sizeof header - 1, path(name, 0x11300), 0x11e20, 0x11e28});
+        };
+        assert(look("Content-Length") == 61 && u64(0x11e20) == 0x11400 + 57 && u64(0x11e28) == 2);
+        assert(look("x-long") == 41 && u64(0x11e20) == 0x11400 + 34 && u64(0x11e28) == 5);
+        assert(look("Empty") == 0 && u64(0x11e20) == 0 && u64(0x11e28) == 0);
+        assert(look("Tail") == int64_t(sizeof header - 1) && u64(0x11e28) == 3);
+        assert(look("Type") == http::parse_not_found && look("Missing") == http::parse_not_found);
+        assert(invoke(S::http_parse_header, {0x11400, sizeof header - 1, 0, 0x11e20, 0x11e28}) == http::parse_invalid_value);
+    }
+    // sceImeDialog: accepted at once with the game's text, its placeholder, or "Player".
+    {
+        assert(resolve_libkernel("NUeBrN7hzf0", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_init);
+        assert(resolve_libkernel("bX4H+sxPI-o", "libSceImeDialog", "libSceImeDialog", 1) == S::ime_dialog_abort);
+        const uint64_t param = 0x10e00, text = 0x10d00, hint = 0x10c00, result = 0x10ca0;
+        auto open = [&](uint32_t limit, uint64_t placeholder, const std::u16string& initial) {
+            uint8_t wire[96] = {};
+            put_le(wire, 36, limit, 4); put_le(wire, 40, text, 8); put_le(wire, 64, placeholder, 8);
+            assert(memory.write(param, wire, sizeof wire));
+            std::u16string with = initial; with.push_back(0);
+            assert(memory.write(text, with.data(), 2 * with.size()));
+            return call(S::ime_dialog_init, param, 0);
+        };
+        auto typed = [&]() { char16_t out[32] = {}; assert(memory.read(text, out, sizeof out)); return std::u16string(out); };
+        assert(call(S::ime_dialog_result, result) == signed32(0x80BC0107U) && call(S::ime_dialog_term) == signed32(0x80BC0107U));
+        assert(call(S::ime_dialog_init, 0) == signed32(0x80BC0031U));
+        const std::u16string name = u"Name";
+        assert(memory.write(hint, name.c_str(), 2 * (name.size() + 1)));
+        assert(open(16, hint, u"") == 0 && typed() == u"Name" && call(S::ime_dialog_status) == 2);
+        assert(open(16, hint, u"") == signed32(0x80BC0001U)); // busy
+        assert(memory.write(result, "0123456789abcdef", 16) && call(S::ime_dialog_result, result) == 0 && value32(result) == 0);
+        assert(call(S::ime_dialog_term) == 0 && call(S::ime_dialog_status) == 0);
+        assert(open(16, hint, u"Bob") == 0 && typed() == u"Bob" && call(S::ime_dialog_term) == 0);
+        assert(open(3, 0, u"") == 0 && typed() == u"Pla");
+        assert(call(S::ime_dialog_abort) == 0 && call(S::ime_dialog_result, result) == 0 && value32(result) == 2 && call(S::ime_dialog_term) == 0);
+        assert(call(S::ime_dialog_abort) == signed32(0x80BC0105U));
+    }
+    // HTTP stays unavailable whichever way a connection or request is made.
+    for (const char* nid : {"Kiwv9r4IZCc", "tsGVru3hCe8", "rGNm+FjIXKk", "Cnp77podkCU", "6381dWF+xsQ", "qISjDHrxONc", "aCYPMSUIaP8"})
+        assert(resolve_libkernel(nid, "libSceHttp", "libSceHttp", 1) == S::net_unavailable);
+    // No mouse or keyboard: a disconnected mouse, no key down.
+    {
+        assert(kernel.invoke(S::mouse_open, {1, 1, 0, 0}) == signed32(0x80DF0001U) && kernel.invoke(S::mouse_open, {1, 0, 2, 0}) == signed32(0x80DF0001U));
+        assert(kernel.invoke(S::mouse_open, {1, 0, 0, 0}) == 0 && kernel.invoke(S::mouse_open, {1, 0, 0, 0}) == signed32(0x80DF0004U));
+        uint8_t merged = 1;
+        assert(memory.write(0x10f80, &merged, 1) && kernel.invoke(S::mouse_open, {1, 0, 1, 0x10f80}) == signed32(0x80DF0004U));
+        std::vector<uint8_t> junk(96, 0x77);
+        assert(memory.write(0x10f00, junk.data(), junk.size()));
+        assert(call(S::mouse_read, 0, 0x10f00, 8) == 1);
+        uint8_t mouse[40];
+        assert(memory.read(0x10f00, mouse, 40) && mouse[8] == 0 && get_le(mouse + 12, 4) == 0 && get_le(mouse + 16, 4) == 0 && mouse[39] == 0);
+        assert(call(S::mouse_read, 0, 0x10f00, 65) == signed32(0x80DF0001U) && call(S::mouse_read, 1, 0x10f00, 1) == signed32(0x80DF0003U));
+        assert(call(S::mouse_close, 0) == 0 && call(S::mouse_read, 0, 0x10f00, 1) == signed32(0x80DF0003U));
+        assert(call(S::keyboard_open) == 1 && memory.write(0x10f00, junk.data(), junk.size()) && call(S::keyboard_read, 1, 0x10f00) == 0);
+        uint8_t keys[96];
+        assert(memory.read(0x10f00, keys, 96) && get_le(keys + 16, 4) == 1 && get_le(keys + 20, 4) == 0 && keys[95] == 0);
+        assert(call(S::keyboard_read, 2, 0x10f00) == signed32(0x80DA0003U));
+        assert(resolve_libkernel("x8qnXqh-tiM", "libSceMouse", "libSceMouse", 1) == S::mouse_read);
+    }
+    // libSceAudioIn without a microphone: silence, one block per block duration.
+    {
+        auto open = [&](uint32_t samples, uint32_t rate, uint32_t format) { return kernel.invoke(S::audioin_open, {1, 0, 0, samples, rate, format}); };
+        assert(open(0, 48000, 0) == signed32(0x80260102U) && open(256, 44100, 0) == signed32(0x80260103U) && open(256, 48000, 1) == signed32(0x80260106U));
+        const auto handle = open(256, 16000, 2); // 16 ms of stereo per block
+        assert(handle == 0x30000000);
+        std::vector<uint8_t> noise(1024, 0x5a);
+        assert(memory.write(0x11000, noise.data(), noise.size()));
+        const auto started = std::chrono::steady_clock::now();
+        for (int block = 0; block < 4; ++block) assert(call(S::audioin_input, uint64_t(handle), 0x11000) == 256);
+        const auto took = std::chrono::steady_clock::now() - started;
+        assert(took >= std::chrono::milliseconds(60) && took < std::chrono::milliseconds(1000)); // ~64 ms, not at once
+        std::vector<uint8_t> got(1024, 1);
+        assert(memory.read(0x11000, got.data(), got.size()) && got == std::vector<uint8_t>(1024, 0));
+        assert(call(S::audioin_silent, uint64_t(handle)) == 1 && call(S::audioin_input, uint64_t(handle), 0) == signed32(0x80260105U));
+        for (int port = 1; port < 7; ++port) assert(open(128, 48000, 0) == 0x30000000 + port);
+        assert(open(128, 48000, 0) == signed32(0x80260107U)); // seven ports
+        assert(call(S::audioin_close, uint64_t(handle)) == 0 && call(S::audioin_close, uint64_t(handle)) == signed32(0x80260109U));
+        assert(call(S::audioin_input, 0x12345678) == signed32(0x80260101U));
+        assert(resolve_libkernel("LozEOU8+anM", "libSceAudioIn", "libSceAudioIn", 1) == S::audioin_input);
+    }
+    // No save is ever backed up: CheckBackupData and RestoreBackupData find none.
+    {
+        uint8_t check[24]{};
+        assert(memory.write(0x10f00, check, sizeof(check)));
+        assert(call(S::save_no_backup, 0x10f00) == signed32(0x809f0000U)); // no directory name
+        put_le(check, 16, 0x10f40, 8);
+        assert(memory.write(0x10f00, check, sizeof(check)) && memory.write(0x10f40, "SAVE0001", 9));
+        assert(call(S::save_no_backup, 0x10f00) == signed32(0x809f0008U) && call(S::save_no_backup, 0) == signed32(0x809f0000U));
+        assert(resolve_libkernel("RQOqDbk3bSU", "libSceSaveData", "libSceSaveData", 1) == S::save_no_backup);
     }
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();

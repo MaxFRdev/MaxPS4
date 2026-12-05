@@ -223,7 +223,7 @@ struct MaxPS4MetalDiagnosticView: View {
                             running.toggle()
                             status = running ? "Soumission du rendu Metal…" : "Rendu arrêté"
                         }
-                        .buttonStyle(.borderedProminent)
+                        .maxGlassButton(prominent: true)
                         .disabled(failed)
                         .accessibilityIdentifier("maxps4.metalToggle")
                         Text(running && scenePhase != .active ? "Rendu suspendu en arrière-plan" : status)

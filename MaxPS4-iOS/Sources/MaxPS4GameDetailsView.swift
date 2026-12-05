@@ -32,7 +32,7 @@ struct MaxPS4GameDetailsView: View {
                             dismiss(); play()
                         } label: {
                             Label("Jouer", systemImage: "play.fill").frame(maxWidth: .infinity).padding(.vertical, 6)
-                        }.buttonStyle(.borderedProminent).tint(.cyan)
+                        }.maxGlassButton(prominent: true).tint(.cyan)
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(info.indices, id: \.self) { index in
                                 HStack(alignment: .firstTextBaseline) {
@@ -43,7 +43,7 @@ struct MaxPS4GameDetailsView: View {
                             }
                         }
                         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                        .maxGlass(RoundedRectangle(cornerRadius: 14), fallback: 0.06)
                         if let update {
                             VStack(alignment: .leading, spacing: 8) {
                                 Label("Mise à jour", systemImage: "arrow.down.circle").font(.headline)
@@ -55,7 +55,7 @@ struct MaxPS4GameDetailsView: View {
                                     }
                             }
                             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                            .maxGlass(RoundedRectangle(cornerRadius: 14), fallback: 0.06)
                         }
                         if !addons.isEmpty {
                             VStack(alignment: .leading, spacing: 8) {
@@ -65,7 +65,7 @@ struct MaxPS4GameDetailsView: View {
                                 }
                             }
                             .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                            .maxGlass(RoundedRectangle(cornerRadius: 14), fallback: 0.06)
                         }
                         VStack(alignment: .leading, spacing: 8) {
                             Label("Sauvegardes", systemImage: "externaldrive").font(.headline)
@@ -81,7 +81,7 @@ struct MaxPS4GameDetailsView: View {
                             }
                         }
                         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                        .maxGlass(RoundedRectangle(cornerRadius: 14), fallback: 0.06)
                     }.padding(20)
                 }
             }

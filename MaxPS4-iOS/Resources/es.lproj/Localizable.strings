@@ -201,3 +201,7 @@
 "iOS laisse le jeu utiliser plus de RAM." = "iOS deja que el juego use más RAM.";
 "Mémoire disponible pour l’app : %@" = "Memoria disponible para la app: %@";
 "Lu dans la signature installée : SideStore ou LiveContainer peuvent retirer ou remplacer des autorisations." = "Leído de la firma instalada: SideStore o LiveContainer pueden quitar o sustituir permisos.";
+"Copier" = "Copiar";
+"Copié" = "Copiado";
+"Partager" = "Compartir";
+"Capturer 2 images" = "Capturar 2 imágenes";

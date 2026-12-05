@@ -1,5 +1,6 @@
 #import "PM4GameMetalBridge.h"
 #include "PM4MetalRenderer.h"
+#include "PM4Capture.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -78,6 +79,7 @@ struct GameMetalState {
     id<MTLSharedEvent> displayEvent;
     std::atomic<uint64_t> displayEventValue{0};
     std::string error;
+    std::string drawRefusal;
     // Keep at most two render submissions ahead of the GPU. Metal preserves
     // queue order; upload buffers remain owned by their command buffers.
     std::deque<id<MTLCommandBuffer>> inflight;
@@ -85,12 +87,68 @@ struct GameMetalState {
     // Display copies: flipped buffers found among the colour targets or not
     // (then what the game shows was never drawn by Metal), and the last one.
     unsigned shown = 0, absent = 0;
-    uint64_t lastShown = 0;
+    uint64_t lastShown = 0, otherShown = 0; // The last flipped buffer, and the one before it.
+    // Display copies, reused in turn (a new 8 MB texture every frame cost
+    // milliseconds of CPU): three, as a swap chain, while their size holds.
+    id<MTLTexture> displayRing[3] = {nil, nil, nil};
+    unsigned displayNext = 0;
     // Compute dispatches run as kernels, or refused (and skipped) with the last reason.
     unsigned computeRun = 0, computeRefused = 0;
+    std::map<std::string, unsigned> computeReasons; // refusals by reason (addresses removed)
     // Waits for compute results inside submissions, and how long batches took.
     unsigned barriers = 0, batchBarriers = 0, mostBarriers = 0, batches = 0, slowBatches = 0;
     double barrierMs = 0;
+    // Where the submissions' time goes: the whole collector pass, and inside
+    // it the draw and dispatch callbacks (encoding, copies, waits included).
+    double executeMs = 0, drawCallMs = 0, dispatchCallMs = 0;
+    // Inside "lecture des commandes" (the collector's own time): its reads of
+    // guest memory (index buffers, indirect buffers, DMA sources), and the
+    // compute stores written back when a submission ends. `inCallback`:
+    // reads during a draw or dispatch callback are the renderer's, not counted.
+    double commandReadMs = 0, endFlushMs = 0;
+    std::uint64_t commandReads = 0, commandReadBytes = 0;
+    int inCallback = 0;
+    bool collecting = false; // inside collector.execute (the submission thread, under `mutex`)
+    // A capture (PM4Capture.hpp): armed until the next displayed frame, then
+    // recording until `captureFrames` more were displayed. Under `mutex`.
+    std::unique_ptr<PM4CaptureWriter> capture;
+    // Reads, during a capture, what every draw's programs read (descriptors,
+    // scalar tables), as the renderer does only for the draws it encodes.
+    // Its lanes' stores are dropped, as the renderer's scanner's are.
+    GCNMemory captureScanMemory{[this](uint64_t a, void* d, size_t n) { return memory.read(a, d, n); },
+                                [](uint64_t, const void*, size_t) { return true; }};
+    std::unique_ptr<PM4ResourceScanner> captureScanner;
+    std::string capturePath, captureState;
+    unsigned captureFrames = 0, captureFlips = 0;
+    bool captureArmed = false;
+    MaxPS4GameMemoryReader captureReader = nil;
+    void endCapture(const std::string& why) {
+        if (!capture) return;
+        if (!why.empty()) capture->note(why);
+        const bool ok = capture->ok();
+        const double megabytes = double(capture->bytes()) / (1 << 20);
+        capture->close();
+        capture.reset();
+        captureScanner.reset();
+        char text[160];
+        std::snprintf(text, sizeof text, "%s%.1f Mo, %u images%s%s", ok ? "terminée : " : "échouée (écriture) : ", megabytes, captureFlips,
+                      why.empty() ? "" : " · ", why.c_str());
+        captureState = text;
+    }
+    // Before the renderer sees it (it may wait for its pipeline, or be left
+    // out after a refused draw): the draw's whole programs and what they read.
+    void captureDraw(const PM4Draw& d) {
+        if (!capture || !captureScanner) return;
+        capture->program(d.vs);
+        capture->program(d.ps);
+        if (d.vsUserCount >= 2) capture->program(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32); // fetch shader
+        captureScanner->scan(d);
+    }
+    void captureDispatch(const PM4Dispatch& c) {
+        if (!capture || !captureScanner) return;
+        capture->program(c.program);
+        captureScanner->scan(c);
+    }
     std::string programCosts; // GPU time per pixel program in the last timed batch.
     Clock::time_point nextTiming{};
     bool programProfiling = false;
@@ -116,42 +174,123 @@ struct GameMetalState {
     std::atomic<unsigned> phaseDraw{0};
     std::atomic<unsigned long long> phasePS{0};
     void enter(int p) { phase = p; phaseSince = Clock::now().time_since_epoch().count(); }
+    // The report (thousands of lines with program listings) was rebuilt on
+    // every submission and every displayed frame, under the lock: ~12 ms a
+    // frame. It is rebuilt at most every 250 ms, and at once after a failure.
+    Clock::time_point reportAt{};
+    bool reportDue() {
+        const auto now = Clock::now();
+        if (error.empty() && now - reportAt < std::chrono::milliseconds(250)) return false;
+        reportAt = now; return true;
+    }
+    // The report's C++ strings hold UTF-8 (accents, "·"): %s read them in the
+    // system's C string encoding and printed "test√©s"; they go through %@.
+    static NSString* U(const std::string& text) { return [NSString stringWithUTF8String:text.c_str()] ?: @""; }
     NSString* report() const {
         const unsigned* m = renderer.nativeMisses;
         NSString* native = nativeTextures ? [NSString stringWithFormat:
-            @"\nTextures natives : %u dessins, %u textures (%u images rendues par le GPU) · refus : %u sans T#, %u format, %u hors plage, %u alignement, %u vue Metal%@%s",
-            renderer.nativeDraws, renderer.nativeViews, renderer.targetReads, m[0], m[1], m[2], m[3], m[4],
-            renderer.nativeLastMiss.empty() ? @"" : @"\nDernier refus : ", renderer.nativeLastMiss.c_str()] : @"";
+            @"\nTextures natives : %u dessins, %u textures (%u images rendues par le GPU, %u liaisons réutilisées) · refus : %u sans T#, %u format, %u hors plage, %u alignement, %u vue Metal%@%@",
+            renderer.nativeDraws, renderer.nativeViews, renderer.targetReads, renderer.nativeArgumentsShared, m[0], m[1], m[2], m[3], m[4],
+            renderer.nativeLastMiss.empty() ? @"" : @"\nDernier refus : ", U(renderer.nativeLastMiss)] : @"";
         const std::string refusal = renderer.pipelineError();
         const std::string pending = renderer.pipelineStatus();
-        native = [NSString stringWithFormat:@"\nPipelines : %u construits, %u remplacés, %u en cours, %u refusés · %u dessins reportés · lectures directes %u sur %u%s%s%s%@",
-            renderer.pipelinesBuilt, renderer.pipelinesReplaced, renderer.pipelinesPending(), renderer.pipelinesRefused(), renderer.drawsDeferred,
+        native = [NSString stringWithFormat:@"\nPipelines : %u construits, %u remplacés, %u en cours, %u refusés · %u dessins reportés · %u dessins de profondeur sans programme pixel (%u programmes non traduits) · traduction GCN %.0f ms, %u réutilisées, %u remises à plus tard%@ · lectures directes %u sur %u%@%@%@%@",
+            renderer.pipelinesBuilt, renderer.pipelinesReplaced, renderer.pipelinesPending(), renderer.pipelinesRefused(), renderer.drawsDeferred, renderer.depthOnlyShared, renderer.depthOnlyUntranslated,
+            renderer.translateMs, renderer.translationsReused, renderer.translationsPutOff,
+            renderer.encodedDraws ? [NSString stringWithFormat:@"\nCoût CPU par dessin : %.0f µs (analyse %.0f µs : %u dessins sur celle du précédent, %u sans programme pixel, %u voies relancées, copies %.0f µs : %u dessins sur la copie du précédent, nouveaux buffers %.0f µs, textures décodées %.0f µs : %u, pipelines %.0f µs : %u dessins sur celui du précédent, textures natives %.0f µs : recherche %.0f ms, %u vues linéaires, %u reprises) sur %u dessins, %.1f s en tout",
+                1000 * renderer.encodeMs / renderer.encodedDraws, 1000 * renderer.scanMs / renderer.encodedDraws, renderer.scansReused, renderer.scansWithoutPixel, renderer.scanLanesAgain(),
+                1000 * renderer.copyMs / renderer.encodedDraws, renderer.copiesReused, 1000 * renderer.allocateMs / renderer.encodedDraws,
+                1000 * renderer.textureMs / renderer.encodedDraws, renderer.texturesDecoded,
+                1000 * renderer.pipelineMs / renderer.encodedDraws, renderer.pipelinesRecalled, 1000 * renderer.nativeMs / renderer.encodedDraws,
+                renderer.nativeLookupMs, renderer.nativeViewsMade, renderer.nativeViewsReused,
+                renderer.encodedDraws, renderer.encodeMs / 1000] : @"",
             renderer.scalarLoadsDirect, renderer.scalarLoadsAll,
-            refusal.empty() ? "" : " · dernier refus : ", refusal.c_str(), pending.c_str(), native];
-        native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot) · remplissages %u (%u refus%s%s) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%s%s%@",
-            barriers, mostBarriers, renderer.fillsDone, renderer.fillsRefused, renderer.fillRefusal.empty() ? "" : ", dernier : ", renderer.fillRefusal.c_str(), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20),
+            U(refusal.empty() ? "" : " · dernier refus : "), U(refusal), U(pending), native];
+        if (renderer.untranslatedDraws)
+            native = [NSString stringWithFormat:@"\nProgrammes non traduits : %u dessins écartés · dernier : %@ · par raison :%@%@",
+                renderer.untranslatedDraws, U(renderer.lastUntranslated), U(renderer.untranslatedSummary()), native];
+        native = [NSString stringWithFormat:@"\nSoumissions : %.0f ms en tout · lecture des commandes %.0f ms (dont lectures de la mémoire du jeu %.0f ms : %llu, %.0f Mio ; stockages des calculs rendus en fin de lot %.0f ms) · dessins %.0f ms · calculs %.0f ms (attentes comprises : analyse des ressources %.0f ms, remplissages %.0f ms, kernels %.0f ms, zones partagées %.0f ms, copies %.0f ms)%@",
+            executeMs, std::max(0.0, executeMs - drawCallMs - dispatchCallMs), commandReadMs, (unsigned long long)commandReads,
+            double(commandReadBytes) / (1 << 20), endFlushMs, drawCallMs, dispatchCallMs,
+            renderer.dispatchScanMs, renderer.dispatchFillMs, renderer.dispatchKernelMs, renderer.dispatchPlaceMs, renderer.dispatchCopyMs, native];
+        native = [NSString stringWithFormat:@"\nBarrières compute : %u (%u au plus par lot, %u pour une lecture, %u lectures en place sans attente) · remplissages %u (%u refus%@%@) · attente GPU %.0f ms · entrée %.0f ms (%.0f Mio, %u zones en place) · sortie %.0f ms (%.0f Mio) · lots : %u, dont %u de plus de 33 ms%@%@%@",
+            barriers, mostBarriers, renderer.flushesWanted, renderer.readsInPlace, renderer.fillsDone, renderer.fillsRefused, U(renderer.fillRefusal.empty() ? "" : ", dernier : "), U(renderer.fillRefusal), barrierMs, renderer.dispatchCopyMs, double(renderer.dispatchCopyBytes) / (1 << 20), renderer.computeInPlace(),
             renderer.writebackMs, double(renderer.writebackBytes) / (1 << 20), batches, slowBatches,
-            programCosts.empty() ? "" : "\nGPU par programme, un lot :", programCosts.c_str(), native];
-        return [NSString stringWithFormat:@"Metal : %u dessins, %u rendus, %u échecs, %u passes, %u buffers créés, %u réutilisés, %u grandes zones partagées (%u lues sans copie)\nIgnorés : %u dessins sans cible couleur · %zu cibles\nCalculs : %u reçus, %u exécutés, %u sans effet visible, %u refusés%s%s · %u kernels · %u images synchronisées · dernier : %s\nPixel central affiché : R %u V %u B %u A %u\nPixel central des cibles (octets dans l'ordre de la texture) :%s\nÉchantillons dessinés par dessin (dernier lot) :%s\nDessins du dernier lot :%s\nProgrammes des premiers dessins :%s\nDernier ignoré : %s\nDernier calcul : %s\nAffichage : %u images copiées, %u sans cible Metal (dernière 0x%llx)\nDernier lot : CPU %.2f ms · GPU %@ ms · attente %.2f ms\nCopie image : CPU %.2f ms · GPU %@ ms%@%@",
-            stats.draws, stats.rendered, stats.failed, renderer.renderPasses, renderer.buffersBuilt, renderer.buffersReused, renderer.rangesShared, renderer.rangesMapped,
+            U(programCosts.empty() ? "" : "\nGPU par programme, un lot :"), U(programCosts), native];
+        native = [NSString stringWithFormat:@"\nDerniers dessins dans l'image affichée 0x%llx :%@%@",
+            (unsigned long long)lastShown, U(renderer.drawsInto(lastShown)), native];
+        if (renderer.coalescedDraws || renderer.rangeRefusedDraws)
+            native = [NSString stringWithFormat:@"\nDessins de plus de 16 zones mémoire : %u avec zones jointes, %u écartés (plus de 8 Mio à copier en trop)%@",
+                renderer.coalescedDraws, renderer.rangeRefusedDraws, native];
+        if (renderer.nativeOnlyPrograms)
+            native = [NSString stringWithFormat:@"\nProgrammes sans échantillonnage logiciel (%zu échantillons ou plus) : %u%@",
+                renderer.manySamples, renderer.nativeOnlyPrograms, native];
+        if (const std::string probes = renderer.gpuProbes(); !probes.empty())
+            native = [NSString stringWithFormat:@"\nPixel central lu sur le GPU après chaque dessin (octets de la texture) :%@%@", U(probes), native];
+        if (!renderer.fades.empty()) {
+            std::string fades;
+            for (const auto& line : renderer.fades) fades += line;
+            native = [NSString stringWithFormat:@"\nQuads plein écran au fil du temps :%@%@", U(fades), native];
+        }
+        if (otherShown)
+            native = [NSString stringWithFormat:@"\nDerniers dessins dans l'image affichée avant 0x%llx :%@%@",
+                (unsigned long long)otherShown, U(renderer.drawsInto(otherShown)), native];
+        // What most likely keeps the image from showing, first: the rest of the
+        // report is hundreds of lines.
+        std::string summary;
+        auto point = [&](const std::string& text) { summary += "\n  - " + text; };
+        if (renderer.pipelinesPending() > 50 || renderer.drawsDeferred > 10000)
+            point("compilation Metal en retard : " + std::to_string(renderer.pipelinesPending()) + " pipelines en attente, " +
+                  std::to_string(renderer.drawsDeferred) + " dessins reportés (la scène manque tant qu'ils compilent)");
+        if (renderer.untranslatedDraws)
+            point(std::to_string(renderer.untranslatedDraws) + " dessins écartés, programme non traduit : " + renderer.lastUntranslated);
+        if (computeRefused) {
+            std::string reasons;
+            for (const auto& [why, count] : computeReasons) reasons += "\n      " + std::to_string(count) + " × " + why;
+            point(std::to_string(computeRefused) + " calculs refusés, par raison :" + reasons);
+        }
+        if (const std::string lost = stats.ignoredReport(); !lost.empty()) point("paquets PM4 sans effet" + lost);
+        if (targetPixels.find(" 224 7 63 252") != std::string::npos || targetPixels.find(" 0 126 0 126") != std::string::npos)
+            point("une cible contient des NaN (une passe a lu des constantes ou une image à zéro)");
+        if (renderer.rangeRefusedDraws) point(std::to_string(renderer.rangeRefusedDraws) + " dessins écartés : trop de mémoire à copier");
+        if (!error.empty()) point("rendu arrêté : " + error);
+        NSString* head = summary.empty() ? @"" : [NSString stringWithFormat:@"À regarder d'abord :%@\n", U(summary)];
+        return [head stringByAppendingString:[NSString stringWithFormat:@"Metal : %u dessins, %u rendus, %u échecs, %u passes, %u buffers créés, %u réutilisés, %u grandes zones partagées (%u lues sans copie) · %llu Mio alloués par Metal\nIgnorés : %u dessins sans cible couleur · %zu cibles\nCalculs : %u reçus, %u exécutés, %u sans effet visible, %u refusés%@%@ · %u kernels (%u avec LDS, %u optimisés ensuite, premières compilations attendues %.1f s, au plus %.1f s) · %u images synchronisées · dernier : %@\nPixel central affiché : R %u V %u B %u A %u\nPixel central des cibles (octets dans l'ordre de la texture) :%@\nÉchantillons dessinés par dessin (dernier lot) :%@\nDessins du dernier lot :%@\nProgrammes des premiers dessins :%@\nDernier ignoré : %@\nDernier calcul : %@\nAffichage : %u images copiées, %u sans cible Metal (dernière 0x%llx)\nDernier lot : CPU %.2f ms · GPU %@ ms · attente %.2f ms\nCopie image : CPU %.2f ms · GPU %@ ms%@%@",
+            stats.draws, stats.rendered, stats.failed, renderer.renderPasses, renderer.buffersBuilt, renderer.buffersReused, renderer.rangesShared, renderer.rangesMapped, (unsigned long long)(renderer.metalBytes() >> 20),
             stats.skipped, renderer.targetCount(), stats.dispatches, computeRun - renderer.dispatchesWithoutEffect,
             renderer.dispatchesWithoutEffect, computeRefused,
-            computeError.empty() ? "" : " : ", computeError.c_str(), renderer.kernelsBuilt, renderer.targetsSynced,
-            renderer.lastDispatchNote().empty() ? "aucun détail" : renderer.lastDispatchNote().c_str(),
-            (centre >> (centreBGRA ? 16 : 0)) & 0xff, (centre >> 8) & 0xff, (centre >> (centreBGRA ? 0 : 16)) & 0xff, centre >> 24, targetPixels.c_str(),
-            samples.c_str(), lastDraws.empty() ? " aucun" : lastDraws.c_str(), renderer.programListings.c_str(), (stats.lastSkipped + stats.depthReport() + renderer.depthReport() + stats.ignoredReport()).c_str(), stats.lastDispatch.c_str(), shown, absent, (unsigned long long)lastShown,
+            U(computeError.empty() ? "" : " : "), U(computeError), renderer.kernelsBuilt, renderer.ldsKernelsBuilt, renderer.kernelsUpgraded, renderer.kernelCompileMs / 1000, renderer.kernelCompileMaxMs / 1000, renderer.targetsSynced,
+            U(renderer.lastDispatchNote().empty() ? std::string("aucun détail") : renderer.lastDispatchNote()),
+            (centre >> (centreBGRA ? 16 : 0)) & 0xff, (centre >> 8) & 0xff, (centre >> (centreBGRA ? 0 : 16)) & 0xff, centre >> 24, U(targetPixels),
+            U(samples), U(lastDraws.empty() ? std::string(" aucun") : lastDraws), U(renderer.programListings), U(stats.lastSkipped + stats.depthReport() + renderer.depthReport() + stats.ignoredReport()), U(stats.lastDispatch), shown, absent, (unsigned long long)lastShown,
             encodeMs, gpuText(renderGpuMs), waitMs, copyMs, gpuText(copyGpuMs), native,
             // Why rendering stopped (the draw that failed is in no batch list).
-            error.empty() ? @"" : [NSString stringWithFormat:@"\nÉchec Metal : %s", error.c_str()]];
+            error.empty() ? (drawRefusal.empty() ? @"" : [NSString stringWithFormat:@"\nDernier dessin écarté : %@", U(drawRefusal)])
+                          : [NSString stringWithFormat:@"\nÉchec Metal : %@", U(error)]]];
     }
     GameMetalState(id<MTLDevice> device, MaxPS4GameMemoryReader reader,
                    MaxPS4GameMemoryWriter writer, bool nativeTextures)
-        : memory{[reader](uint64_t a, void* d, size_t n) { return bool(reader(a,d,n)); }, {}},
+        : memory{[this, reader](uint64_t a, void* d, size_t n) {
+                     const bool counted = collecting && inCallback == 0;
+                     const auto started = counted ? Clock::now() : Clock::time_point{};
+                     const bool read = reader(a,d,n);
+                     if (read && capture) capture->touch(a, n); // the page as it was at its first read
+                     if (counted) { commandReadMs += elapsedMs(started); ++commandReads; commandReadBytes += n; }
+                     return read; },
+                 // DMA_DATA packets copy guest memory in submission order (PM4DrawCollector::dmaData).
+                 // The renderer's copies of what they overwrite are dropped.
+                 writer ? std::function<bool(uint64_t, const void*, size_t)>([this, writer](uint64_t a, const void* d, size_t n) {
+                     uint64_t failed = 0;
+                     if (writer(a, d, n, &failed) != 0) return false;
+                     renderer.guestWritten(a, n);
+                     return true; }) : std::function<bool(uint64_t, const void*, size_t)>{}},
           collector(memory, stats), renderer(device, memory, nil, 0, nativeTextures,
               writer ? std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>([writer](uint64_t a, const void* d, size_t n, uint64_t* f) { return int32_t(writer(a,d,n,f)); }) :
                        std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>{}), device(device),
           queue([device newCommandQueue]), displayEvent([device newSharedEvent]), nativeTextures(nativeTextures) {
+        captureReader = reader;
         collector.depthOnlyDraws = true; // Depth pre-passes and clears reach the renderer.
+        renderer.manySamples = 1; // Every textured program native only: see PM4MetalRenderer::manySamples.
         collector.otherTargetFormats = true; // 16-bit float and other targets too.
     }
 };
@@ -199,10 +338,28 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         if (!state_->queue) return nil;
         if (view) {
             MaxPS4GameMemoryView held = [view copy];
-            state_->renderer.hostView = [held](uint64_t a, size_t n) { return held(a, n); };
+            GameMetalState* state = state_.get();
+            state_->renderer.hostView = [held, state](uint64_t a, size_t n) {
+                if (state->capture) state->capture->touch(a, n); // read in place: recorded as now
+                return held(a, n);
+            };
         }
     }
     return self;
+}
+- (void)startCaptureAtPath:(NSString*)path frames:(uint32_t)frames {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.endCapture("remplacée par une nouvelle capture");
+    s.capturePath = path.UTF8String;
+    s.captureFrames = std::max(1u, frames);
+    s.captureArmed = true;
+    s.captureState = "en attente de la prochaine image";
+}
+- (NSString*)captureState {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return [NSString stringWithUTF8String:s.captureState.c_str()];
 }
 - (int32_t)submit:(const uint32_t*)words count:(size_t)count {
     @autoreleasepool {
@@ -238,6 +395,10 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.enter(2);
         std::lock_guard<std::mutex> lock(s.mutex);
         if (!s.error.empty()) return -EIO;
+        if (s.capture) {
+            s.capture->submission(words, count);
+            if (s.capture->full()) s.endCapture("limite de mémoire atteinte");
+        }
         s.waitMs = 0;
         s.throttleMs = 0;
         const bool captureFrameTiming = s.frameTimingProfiling;
@@ -260,6 +421,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         id<MTLCommandBuffer> command = [s.queue commandBuffer];
         if (!command) { s.error = "Metal command buffer allocation"; return -ENOMEM; }
         const unsigned failed = s.stats.failed;
+        bool encodeFailure = false;
         const unsigned rendered = s.stats.rendered;
         bool segmentEncoded = false;
         bool barrierFailure = false;
@@ -305,6 +467,8 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             [command commit];
             [command waitUntilCompleted];
             if (gpuMs(command) >= 0) { drawCosts[program].first += gpuMs(command); ++drawCosts[program].second; }
+            // Its upload buffers are free again once it completed: pending stores go back now.
+            if (!s.renderer.writebackGuestWrites()) { s.error = s.renderer.error; barrierFailure = true; return; }
             command = [s.queue commandBuffer];
             if (!command) { s.error = "Metal command buffer allocation after a timed draw"; barrierFailure = true; return; }
             segmentEncoded = false;
@@ -314,27 +478,67 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.phaseDraw = 0; s.phasePS = 0;
         s.batchBarriers = 0;
         s.enter(3);
+        const auto executeStarted = Clock::now();
+        s.collecting = true;
         s.collector.execute(words, count, [&](const PM4Draw& draw) {
+            struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDraw{s.drawCallMs, s.inCallback};
             ++s.phaseDraw; s.phasePS = draw.ps;
-            if (s.stats.failed != failed || barrierFailure) return;
-            if (s.renderer.encode(draw, command)) { ++s.stats.rendered; segmentEncoded = true; if (timing) timeDraw(draw.ps); }
+            if (s.capture) s.captureDraw(draw);
+            // After a refused draw the rest of this submission is left out too:
+            // its state may be misread, and the next one starts afresh.
+            if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
+            // It reads what a compute kernel stored: wait for those results, then encode it.
+            bool encoded = s.renderer.encode(draw, command);
+            if (!encoded && s.renderer.takeFlushWanted()) {
+                flushComputeWrites();
+                if (barrierFailure) return;
+                encoded = s.renderer.encode(draw, command);
+            }
+            if (encoded) { ++s.stats.rendered; segmentEncoded = true; if (timing) timeDraw(draw.ps); }
             else {
                 char where[96];
                 std::snprintf(where, sizeof where, " (VS 0x%llx, PS 0x%llx, cible 0x%llx)", (unsigned long long)draw.vs,
                               (unsigned long long)draw.ps, (unsigned long long)draw.target);
                 s.stats.fail(s.renderer.error + where);
+                encodeFailure = true;
             }
         }, [&](const PM4Dispatch& dispatch) {
+            struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDispatch{s.dispatchCallMs, s.inCallback};
+            if (s.capture) s.captureDispatch(dispatch);
             // A dispatch that cannot run is skipped, as before compute support.
-            if (s.stats.failed != failed || barrierFailure) return;
+            // After a refused draw the rest of this submission is left out too:
+            // its state may be misread, and the next one starts afresh.
+            if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
             const unsigned encodedBefore = s.renderer.dispatchesEncoded;
-            if (s.renderer.dispatch(dispatch, command)) {
+            // Its guest-memory stores go back when something reads them, or
+            // at the end of the submission (PM4MetalRenderer::takeFlushWanted).
+            bool ran = s.renderer.dispatch(dispatch, command);
+            if (!ran && s.renderer.takeFlushWanted()) {
+                flushComputeWrites();
+                if (barrierFailure) return;
+                ran = s.renderer.dispatch(dispatch, command);
+            }
+            if (ran) {
                 ++s.computeRun;
                 if (s.renderer.dispatchesEncoded != encodedBefore) segmentEncoded = true;
-                if (s.renderer.hasPendingGuestWrites()) flushComputeWrites();
             }
-            else { ++s.computeRefused; s.computeError = s.renderer.error; }
+            else {
+                ++s.computeRefused; s.computeError = s.renderer.error;
+                std::string reason = s.renderer.error;
+                if (const auto at = reason.find(" at 0x"); at != std::string::npos) reason.erase(at);
+                if (s.computeReasons.size() < 32 || s.computeReasons.count(reason)) ++s.computeReasons[reason];
+            }
         });
+        // Stores still pending go back before the queue retires the submission's labels.
+        if (!barrierFailure && s.renderer.hasPendingGuestWrites()) {
+            const auto flushStarted = Clock::now();
+            ++s.inCallback; // its reads are the renderer's
+            flushComputeWrites();
+            --s.inCallback;
+            s.endFlushMs += elapsedMs(flushStarted);
+        }
+        s.collecting = false;
+        s.executeMs += elapsedMs(executeStarted);
         s.enter(4);
         s.renderer.endBatch();
         if (!s.renderer.batchDraws.empty()) s.lastDraws = s.renderer.batchDraws;
@@ -351,7 +555,13 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }
         }
         if (barrierFailure) return -EIO;
-        if (s.stats.failed != failed) { s.error = s.stats.error; return -ENOTSUP; }
+        // A draw that cannot be collected or encoded is left out and the game
+        // keeps running (CoD's loading screens ended on one unreadable index
+        // buffer); the report keeps the latest reason.
+        // A failed encode can leave the Metal encoder half built: that stays
+        // fatal, as before; only draws refused before encoding are left out.
+        if (encodeFailure) { s.error = s.stats.last; return -ENOTSUP; }
+        if (s.stats.failed != failed) s.drawRefusal = s.stats.last;
         const double encoding = elapsedMs(encodingStarted);
         const bool hasRenderWork = segmentEncoded || s.stats.rendered != rendered;
         if (hasRenderWork) {
@@ -366,7 +576,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                     if (captureFrameTiming && state.frameTimingProfiling &&
                         state.frameTimingGeneration == frameTimingGeneration)
                         state.frameTimings.recordGPU(gpuMs(completed));
-                    self.lastReport = state.report();
+                    if (state.reportDue()) self.lastReport = state.report();
                 }});
             }];
             s.inflight.push_back(command);
@@ -379,7 +589,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         ++s.batches; s.slowBatches += submit > 33.3;
         s.mostBarriers = std::max(s.mostBarriers, s.batchBarriers);
         self.submitMilliseconds += submit;
-        self.lastReport = s.report();
+        if (s.reportDue()) self.lastReport = s.report();
         // The native queue retires synchronization packets only after this return.
         return 0;
     }
@@ -391,19 +601,42 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
     std::unique_lock<std::mutex> lock(s.mutex);
     if (!s.error.empty() || !width || !height || width > 1920 || height > 1080) return nil;
     id<MTLTexture> source = s.renderer.target(address);
+    s.renderer.noteShown(address);
+    // A capture starts on a displayed frame and ends captureFrames later.
+    if (s.capture) {
+        s.capture->flip(address, width, height);
+        if (++s.captureFlips >= s.captureFrames) s.endCapture("");
+    } else if (s.captureArmed) {
+        s.captureArmed = false;
+        MaxPS4GameMemoryReader reader = s.captureReader;
+        s.capture = std::make_unique<PM4CaptureWriter>(s.capturePath, [reader](uint64_t a, void* d, size_t n) { return bool(reader(a, d, n)); });
+        if (!s.capture->ok()) { s.capture.reset(); s.captureState = "échouée : fichier impossible à créer"; }
+        else {
+            s.captureScanner = std::make_unique<PM4ResourceScanner>(s.captureScanMemory, true);
+            s.capture->state(s.collector.persistentState());
+            s.capture->flip(address, width, height);
+            s.captureFlips = 0;
+            s.captureState = "en cours";
+        }
+    }
+    if (s.lastShown != address) s.otherShown = s.lastShown;
     s.lastShown = address;
     if (!source || source.width < width || source.height < height) {
         ++s.absent;
-        self.lastReport = s.report();
+        if (s.reportDue()) self.lastReport = s.report();
         return nil;
     }
     ++s.shown;
     const auto started = Clock::now();
-    auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
-        width:width height:height mipmapped:NO];
-    descriptor.usage = MTLTextureUsageShaderRead;
-    descriptor.storageMode = MTLStorageModePrivate;
-    id<MTLTexture> texture = [s.device newTextureWithDescriptor:descriptor];
+    __strong id<MTLTexture>& slot = s.displayRing[s.displayNext++ % 3];
+    if (!slot || slot.width != width || slot.height != height || slot.pixelFormat != source.pixelFormat) {
+        auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
+            width:width height:height mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        descriptor.storageMode = MTLStorageModePrivate;
+        slot = [s.device newTextureWithDescriptor:descriptor];
+    }
+    id<MTLTexture> texture = slot;
     id<MTLCommandBuffer> command = [s.queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = texture && command ? [command blitCommandEncoder] : nil;
     if (!blit) { s.error = "Metal display copy allocation"; return nil; }
@@ -444,12 +677,12 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 } else {
                     recordDisplayCopy(state, completed, started, source, targets, pixel);
                 }
-                self.lastReport = state.report();
+                if (state.reportDue()) self.lastReport = state.report();
             }});
         }];
         [command commit];
         s.copyMs = elapsedMs(started); // CPU encoding only; GPU completion is asynchronous.
-        self.lastReport = s.report();
+        if (s.reportDue()) self.lastReport = s.report();
         return texture;
     }
 
@@ -462,7 +695,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.error = "Metal display copy failed"; return nil;
     }
     recordDisplayCopy(s, command, started, source, targets, pixel);
-    self.lastReport = s.report();
+    if (s.reportDue()) self.lastReport = s.report();
     return texture;
 }
 - (id<MTLSharedEvent>)displayEvent { return state_->displayEvent; }
@@ -482,8 +715,19 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                                          "attente du GPU (écritures compute)", "écriture en mémoire du jeu"};
     static const char* const work[] = {"", " · compilation MSL", " · création du pipeline", " · traduction GCN"};
     const int compiling = s.renderer.compiling;
-    return [NSString stringWithFormat:@"Soumission en cours depuis %.1f s : %s, dessin %u (PS 0x%llx)%s\n%@", seconds, phases[phase],
-            s.phaseDraw.load(), s.phasePS.load(), compiling > 0 && compiling < 4 ? work[compiling] : "", self.lastReport];
+    // UTF-8 C strings go through %@ (see GameMetalState::U).
+    return [NSString stringWithFormat:@"Soumission en cours depuis %.1f s : %@, dessin %u (PS 0x%llx)%@\n%@", seconds,
+            [NSString stringWithUTF8String:phases[phase]], s.phaseDraw.load(), s.phasePS.load(),
+            [NSString stringWithUTF8String:compiling > 0 && compiling < 4 ? work[compiling] : ""], self.lastReport];
+}
+- (BOOL)displayProbes { return state_->renderer.displayProbes; }
+- (void)setDisplayProbes:(BOOL)enabled {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->renderer.displayProbes = enabled;
+}
+- (void)refreshReport {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    self.lastReport = state_->report();
 }
 - (BOOL)asynchronousPipelines { return state_->renderer.asyncPipelines; }
 - (void)setAsynchronousPipelines:(BOOL)asynchronous {
