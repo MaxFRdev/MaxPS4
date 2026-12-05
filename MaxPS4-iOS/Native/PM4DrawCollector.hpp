@@ -211,6 +211,14 @@ public:
     void execute(const std::uint32_t* words, std::size_t count, Draw&& draw, Dispatch&& dispatch) {
         const auto parsed = decodePM4Type3(words, count, std::size_t(1) << 18, std::size_t(1) << 20);
         if (!parsed) { stats_.fail("unframed PM4 stream"); return; }
+        executeFramed(words, parsed.packets, draw, dispatch);
+    }
+
+private:
+    // Both submissions and indirect buffers are fully framed before they
+    // apply any packets. Use that result for execution at either level.
+    template <class Draw, class Dispatch>
+    void executeFramed(const std::uint32_t* words, const std::vector<PM4Packet>& packets, Draw& draw, Dispatch& dispatch) {
         // The submission's constant engine stream comes first, in NOPs marked
         // ceMarker (PS4GnmQueue). Without a DE wait on it, it runs up front
         // (the CE runs ahead); otherwise each wait runs it to its next counter.
@@ -218,7 +226,7 @@ public:
         if (top) {
             ce_.clear(); cePos_ = 0;
             bool waits = false;
-            for (const auto& packet : parsed.packets) {
+            for (const auto& packet : packets) {
                 const std::uint32_t* data = words + packet.payloadWord;
                 if (packet.opcode == 0x10 && packet.payloadCount >= 1 && data[0] == ceMarker)
                     ce_.insert(ce_.end(), data + 1, data + packet.payloadCount);
@@ -226,7 +234,7 @@ public:
             }
             if (!ce_.empty() && !waits) runConstantEngine(false);
         }
-        for (const auto& packet : parsed.packets) {
+        for (const auto& packet : packets) {
             const std::uint32_t* data = words + packet.payloadWord;
             const std::size_t n = packet.payloadCount;
             switch (packet.opcode) {
@@ -353,7 +361,7 @@ public:
                     break;
                 }
                 ++depth_; ++stats_.indirectBuffers;
-                execute(nested.data(), size, draw, dispatch);
+                executeFramed(nested.data(), framed.packets, draw, dispatch);
                 --depth_;
                 break;
             }
@@ -366,6 +374,8 @@ public:
         }
         if (top && !ce_.empty()) { runConstantEngine(false); ce_.clear(); }
     }
+
+public:
     // First word of the NOPs carrying a submission's constant engine stream.
     static constexpr std::uint32_t ceMarker = 0x4543584d; // "MXCE"
     // Registers by offset from their bank base (context 0xa000, shader 0x2c00, uconfig 0xc000).
@@ -565,16 +575,17 @@ private:
     // callback, instead of a new vector per draw (allocated and zeroed each
     // time; a large mesh's list, pages mapped anew).
     std::vector<std::uint32_t> indexStore_;
-    // 16-bit indices to 32 bits plus `offset`; true if one equals `marker`.
-    // Separate buffers (restrict) and no early exit: the compiler widens
-    // several indices per instruction.
+    // Widen 16-bit indices and add the offset. Look for the restart marker
+    // only when the caller must reject it. Fans and strips handle it while
+    // expanding the raw indices.
+    template <bool CheckMarker>
     static bool widen16(const std::uint8_t* __restrict from, std::uint32_t* __restrict to, std::uint32_t count,
                         std::uint32_t marker, std::uint32_t offset) {
         std::uint32_t hits = 0;
         for (std::uint32_t k = 0; k < count; ++k) {
             std::uint16_t value;
             std::memcpy(&value, from + 2 * std::size_t(k), 2);
-            hits |= std::uint32_t(value == marker);
+            if constexpr (CheckMarker) hits |= std::uint32_t(value == marker);
             to[k] = std::uint32_t(value) + offset;
         }
         return hits != 0;
@@ -706,6 +717,7 @@ private:
         const bool fan = d.primitive == 5 || d.primitive == 0x15;
         const bool restart = indexed && (context_[0x2a5] & 1);
         const bool split = restart && (fan || d.primitive == 6);
+        const bool checkMarker = restart && !split;
         const std::uint32_t marker = context_[0x103] & (indexBytes_ == 2 ? 0xffffu : 0xffffffffu);
         if (fan || split) {
             const std::size_t triangles = count >= 3 ? count - 2 : 0;
@@ -715,9 +727,9 @@ private:
         // Capacity kept from earlier draws: the values are all written below.
         if (d.indices.capacity() < count) { d.indices.clear(); d.indices.reserve(std::max<std::size_t>(count, 4096)); }
         d.indices.resize(count);
-        // One pass over the indices: VGT_INDX_OFFSET added (fans and split
-        // strips add it as they expand) and the restart marker looked for in
-        // the raw values; a pass each was three over a large mesh's indices.
+        // Add VGT_INDX_OFFSET while reading the indices (fans and split strips
+        // add it as they expand). Where a marker must be rejected, compare the
+        // raw values before applying the offset.
         const std::uint32_t offset = indexed && !(fan || split) ? context_[0x102] : 0;
         bool marked = false;
         if (indexed) {
@@ -742,13 +754,16 @@ private:
             }
             if (indexBytes_ == 4) {
                 if (from != reinterpret_cast<const std::uint8_t*>(d.indices.data())) std::memcpy(d.indices.data(), from, bytes);
-                if (restart || offset)
+                if (checkMarker)
                     for (auto& value : d.indices) { marked |= value == marker; value += offset; }
-            } else marked = widen16(from, d.indices.data(), count, marker, offset);
+                else if (offset)
+                    for (auto& value : d.indices) value += offset;
+            } else if (checkMarker) marked = widen16<true>(from, d.indices.data(), count, marker, offset);
+            else widen16<false>(from, d.indices.data(), count, marker, offset);
         } else for (std::uint32_t k = 0; k < count; ++k) d.indices[k] = k;
         // A retained enable bit alone does not invalidate other topologies.
         // Refuse an actual restart there until their assembly rules are supported.
-        if (restart && !split && marked) {
+        if (marked) {
             stats_.fail("primitive restart topology"); return;
         }
         if (fan || split) {

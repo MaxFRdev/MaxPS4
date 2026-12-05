@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 
 using namespace maxps4::gpu;
 namespace {
@@ -48,6 +49,28 @@ int main(int argc, char** argv) {
         assert(f.full.size() == 1 && f.full[0].indices.size() == 3);
         assert(f.stats.indirectBuffers == 1 && f.stats.ignored[0x3f] == 1 && f.stats.failed == 0);
         std::puts("PASS INDIRECT_BUFFER calls run their buffer in order");
+    }
+    {
+        Fixture f;
+        f.bytes.resize(128);
+        const std::uint32_t outer[] = {
+            0xc0012d00, 5, 2,
+            0xc0023f00, 0x10030, 0, 3,
+            0xc0012d00, 7, 2,
+        };
+        const std::uint32_t inner[] = {0xc0012d00, 6, 2};
+        const std::uint32_t truncated[] = {0xc0012d00, 11, 2, 0xc0012d00, 13};
+        std::memcpy(f.bytes.data(), outer, sizeof outer);
+        std::memcpy(f.bytes.data() + 0x30, inner, sizeof inner);
+        std::memcpy(f.bytes.data() + 0x40, truncated, sizeof truncated);
+        f.run({0xc0023f00, 0x10040, 0, std::size(truncated),
+               0xc0023f00, 0x10000, 0, std::size(outer),
+               0xc0012d00, 8, 2});
+        assert(f.stats.ignored[0x3f] == 1 && f.stats.indirectBuffers == 2 && f.stats.failed == 0);
+        assert(f.stats.indirectFailure.find("paquet tronqué") != std::string::npos);
+        assert(f.draws.size() == 4);
+        for (unsigned i = 0; i < f.draws.size(); ++i) assert(f.draws[i].size() == i + 5);
+        std::puts("PASS nested command buffers keep order and a truncated tail prevents all of its draws");
     }
     {
         // DMA_DATA copies and fills guest memory in order; GDS stays ignored.
@@ -456,6 +479,22 @@ int main(int argc, char** argv) {
         f.run({0xc0016900, 0x103, 99, 0xc0016900, 0x2a5, 1, 0xc0042700, 3, 0x10000, 0, 3, 0});
         assert(f.stats.failed == 0 && f.draws.size() == 1); // No marker: an enabled triangle list still draws.
     }
+    for (const unsigned width : {2u, 4u}) {
+        Fixture f;
+        const std::uint32_t marker = width == 2 ? 0xffffu : 0xffffffffu;
+        const std::uint32_t indices[] = {marker - 1, 2, 3};
+        for (unsigned i = 0; i < std::size(indices); ++i) std::memcpy(f.bytes.data() + width * i, &indices[i], width);
+        const std::vector<std::uint32_t> draw = {0xc0042700, 3, 0x10000, 0, 3, 0};
+        f.run({0xc0002a00, width == 4 ? 1u : 0u, 0xc0016900, 0x103, marker, 0xc0016900, 0x102, 1, 0xc0016900, 0x2a5, 1});
+        f.run(draw); // The offset produces a marker, but the raw index is valid.
+        assert((f.stats.failed == 0 && f.draws[0] == std::vector<std::uint32_t>{marker, 3, 4}));
+        std::memcpy(f.bytes.data(), &marker, width);
+        f.run(draw); // A raw marker is refused on a triangle list.
+        assert(f.stats.failed == 1 && f.stats.error == "primitive restart topology" && f.draws.size() == 1);
+        f.run({0xc0016900, 0x2a5, 0});
+        f.run(draw);
+        assert((f.draws.size() == 2 && f.draws[1] == std::vector<std::uint32_t>{marker + 1, 3, 4}));
+    }
     {
         // Points, with PA_SU_POINT_SIZE: one vertex each.
         Fixture f;
@@ -496,18 +535,13 @@ int main(int argc, char** argv) {
     b.run({0xc0033500, 3, 0, 3, 0});
     assert(a.stats.failed == 0 && b.stats.error == "index offset draw range");
     std::puts("PASS PM4 index-offset draws: 16/32-bit indices, persistent 48-bit bases, vertex offsets, bounds and isolation");
-    // --benchmark: what collecting an indexed draw costs (16-bit indices, a
-    // few register writes per draw, as a game's stream), per draw and index.
-    if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
+    // Measure the same indexed draws in a direct stream or through an IB.
+    const bool benchIndirect = argc > 1 && std::strcmp(argv[1], "--benchmark-indirect") == 0;
+    if (benchIndirect || (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0)) {
         for (const unsigned count : {300u, 3000u, 30000u}) {
             std::vector<std::uint8_t> indices(count * 2);
             for (unsigned k = 0; k < count; ++k) { const std::uint16_t v = std::uint16_t(k * 7 % 5000); std::memcpy(indices.data() + 2 * k, &v, 2); }
-            const std::uint64_t base = 0x10000;
-            GCNMemory memory{[&](std::uint64_t a, void* out, std::size_t n) {
-                if (a < base || a - base + n > indices.size()) return false;
-                std::memcpy(out, indices.data() + (a - base), n); return true; }, {}};
-            PM4DrawStats stats;
-            PM4DrawCollector collector{memory, stats};
+            constexpr std::uint64_t base = 0x10000, ibBase = 0x40000;
             std::vector<std::uint32_t> words = targetState;
             words.insert(words.end(), {0xc0002a00, 0}); // 16-bit indices
             // A depth buffer tested and written, as most of CoD's draws.
@@ -520,13 +554,29 @@ int main(int argc, char** argv) {
                 words.insert(words.end(), {0xc0016900, 0x206, 0x43f});                        // PA_CL_VTE_CNTL
                 words.insert(words.end(), {0xc0042700, count, std::uint32_t(base), 0, count, 0}); // DRAW_INDEX_2
             }
+            const std::uint32_t ib[] = {0xc0023f00, std::uint32_t(ibBase), 0, std::uint32_t(words.size())};
+            GCNMemory memory{[&](std::uint64_t a, void* out, std::size_t n) {
+                if (a == ibBase && n == words.size() * sizeof(words[0])) {
+                    std::memcpy(out, words.data(), n);
+                    return true;
+                }
+                if (a < base || a - base > indices.size() || n > indices.size() - (a - base)) return false;
+                std::memcpy(out, indices.data() + (a - base), n); return true; }, {}};
+            PM4DrawStats stats;
+            PM4DrawCollector collector{memory, stats};
             std::uint64_t sink = 0;
+            constexpr unsigned passes = 12;
             const auto started = std::chrono::steady_clock::now();
-            for (int pass = 0; pass < 3; ++pass)
-                collector.execute(words.data(), words.size(), [&](const PM4Draw& draw) { sink += draw.indices.size() + draw.indices[draw.indices.size() / 2]; });
-            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / (3.0 * draws);
-            if (stats.failed || !sink) { std::printf("FAIL collect benchmark: %s (%u failed)\n", stats.error.c_str(), stats.failed); return 1; }
-            std::printf("PM4 COLLECT benchmark: %u 16-bit indices, %.2f us/draw (%.2f ns/index)\n", count, us, us * 1000 / count);
+            for (unsigned pass = 0; pass < passes; ++pass)
+                collector.execute(benchIndirect ? ib : words.data(), benchIndirect ? std::size(ib) : words.size(),
+                                  [&](const PM4Draw& draw) { sink += draw.indices.size() + draw.indices[draw.indices.size() / 2]; });
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - started).count() / (passes * draws);
+            const std::uint64_t expected = std::uint64_t(passes) * draws * (count + (count / 2) * 7 % 5000);
+            if (stats.failed || sink != expected || stats.indirectBuffers != (benchIndirect ? passes : 0)) {
+                std::printf("FAIL collect benchmark: %s (%u failed)\n", stats.error.c_str(), stats.failed); return 1;
+            }
+            std::printf("PM4 %s benchmark: %u 16-bit indices, %.3f us/draw (%.2f ns/index)\n",
+                        benchIndirect ? "INDIRECT" : "COLLECT", count, us, us * 1000 / count);
         }
     }
 }
