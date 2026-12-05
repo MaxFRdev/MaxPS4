@@ -2,10 +2,61 @@
 #include "../Native/maxps4_ps4_gnm.h"
 #include "GuestELFFixture.h"
 #include <cassert>
+#include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 using namespace maxps4;
-int main() {
+namespace {
+void benchmark() {
+    GuestELF image;
+    auto file = guest_test::elf(40, 2, true);
+    guest_test::put(file, 0x20000, 160, 8);
+    assert(image.load(file.data(), file.size(), 6) == 0);
+    PS4GuestMemory memory(image);
+    constexpr uint64_t addresses = 0x10000, sizes = 0x10080, stream = 0x11000;
+    auto put = [&](uint64_t at, uint64_t value, size_t bytes) {
+        uint8_t wire[8]{};
+        ps4::put_le(wire, 0, value, bytes);
+        assert(memory.write(at, wire, bytes));
+    };
+    for (const unsigned packets : {64u, 1000u}) for (const unsigned buffers : {1u, 4u}) {
+        const unsigned bytes = packets * 12;
+        std::vector<uint8_t> commands(bytes);
+        for (unsigned i = 0; i < packets; ++i) {
+            ps4::put_le(commands.data(), i * 12, 0xc0012d00, 4);
+            ps4::put_le(commands.data(), i * 12 + 4, i + 3, 4);
+            ps4::put_le(commands.data(), i * 12 + 8, 2, 4);
+        }
+        for (unsigned i = 0; i < buffers; ++i) {
+            const uint64_t at = stream + i * bytes;
+            assert(memory.write(at, commands.data(), commands.size()));
+            put(addresses + 8 * i, at, 8);
+            put(sizes + 4 * i, bytes, 4);
+        }
+        struct Host { size_t words; uint32_t lastCount; unsigned calls = 0; } host{size_t(packets) * buffers * 3, packets + 2};
+        PS4GnmQueue queue(memory);
+        assert(queue.host_consumer(&host, +[](void* context, const uint32_t* words, size_t count) -> int32_t {
+            auto& host = *static_cast<Host*>(context);
+            assert(count == host.words && words[0] == 0xc0012d00 && words[count - 2] == host.lastCount);
+            ++host.calls;
+            return 0;
+        }) == 0 && queue.backend(PS4GnmQueue::host) == 0);
+        const unsigned repeats = packets == 64 ? 16000 : 2500;
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < repeats; ++i) assert(queue.submit(buffers, addresses, sizes, 0, 0) == 0);
+        const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
+        assert(host.calls == repeats);
+        std::printf("GNM benchmark: %u buffers %u packets/buffer %.3f us/submission\n", buffers, packets, us);
+    }
+}
+}
+
+int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
+        benchmark();
+        return 0;
+    }
     GuestELF image; auto file=guest_test::elf(40,2,true);
     guest_test::put(file,4096,160,8); assert(image.load(file.data(),file.size(),6)==0);
     PS4GuestMemory memory(image); PS4Gnm writer(memory); PS4GnmQueue queue(memory), other(memory);
@@ -50,6 +101,12 @@ int main() {
     put(addresses+8,UINT64_MAX-3,8);
     assert(queue.submit(2,addresses,sizes,0,0)==PS4GnmQueue::error(0x1000));
     assert(queue.snapshot(info,nullptr,0)==-EAGAIN);
+    // Contiguous bytes would make valid PM4 if concatenated, but each DCB
+    // must frame on its own before any work can be published.
+    put(sizes,4,4); put(addresses+8,base+4,8); put(sizes+4,24,4);
+    assert(queue.submit(2,addresses,sizes,0,0)==PS4GnmQueue::error(0x3013));
+    assert(queue.snapshot(info,nullptr,0)==-EAGAIN);
+    put(sizes,28,4); put(sizes+4,28,4);
     put(addresses+8,base,8);
     assert(queue.submit(2,addresses,sizes,0,0)==0);
     assert(queue.snapshot(info,nullptr,0)==0 && info.draw_count==2 && info.word_count==14);
@@ -147,6 +204,10 @@ int main() {
     put(labels,0,8);
     assert(queue.compute(base,28+sizeof(sync))==1 && host.calls==2 && queue.compute_spans_run()==1);
     assert(memory.read(labels,label_bytes,sizeof label_bytes) && ps4::get_le(label_bytes,8)!=0);
+    // A compute span with a truncated packet must not call or retire work.
+    put(labels,0,8);
+    assert(queue.compute(base,24+sizeof(sync))==0 && host.calls==2 && queue.compute_spans_run()==1);
+    assert(get(labels,8)==0);
     put(labels,0,8); host.fail=true;
     assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==PS4GnmQueue::error(0x10ff));
     assert(interrupts==0 && host.calls==3 && queue.allowed()==0);

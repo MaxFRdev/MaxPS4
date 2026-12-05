@@ -131,13 +131,10 @@ public:
                 const uint64_t address=ps4::get_le(address_bytes.data()+8*i,8);
                 const uint64_t bytes=ps4::get_le(size_bytes.data()+4*i,4);
                 if (!address || (address&3) || !bytes || (bytes&3) || bytes/4>word_limit-job.words.size()) return error(0x1000);
-                std::vector<uint8_t> wire(size_t(bytes),0);
-                if (!memory_.read(address,wire.data(),wire.size())) return error(0x1000);
-                std::vector<uint32_t> words(wire.size()/4);
-                for(size_t n=0;n<words.size();++n) words[n]=uint32_t(ps4::get_le(wire.data()+4*n,4));
+                const size_t first=job.words.size();
+                if (!append_words(address,size_t(bytes),job.words)) return error(0x1000);
                 // Packet boundaries cannot straddle two separately submitted DCBs.
-                if (!gpu::decodePM4Type3(words.data(),words.size())) return error(0x3013);
-                job.words.insert(job.words.end(),words.begin(),words.end());
+                if (gpu::validatePM4Type3(job.words.data()+first,job.words.size()-first)!=gpu::PM4Error::none) return error(0x3013);
             }
             // The constant engine's buffers (CCBs, one per DCB, null or empty
             // when unused) go first, in NOPs marked for the collector, which
@@ -198,14 +195,12 @@ public:
     int64_t compute(uint64_t address, uint64_t bytes) {
         if (!address || (address&3) || !bytes || (bytes&3) || bytes/4>word_limit) return -1;
         try {
-            std::vector<uint8_t> wire(size_t(bytes),0);
-            if (!memory_.read(address,wire.data(),wire.size())) return -1;
-            std::vector<uint32_t> words(wire.size()/4);
-            for(size_t n=0;n<words.size();++n) words[n]=uint32_t(ps4::get_le(wire.data()+4*n,4));
+            std::vector<uint32_t> words;
+            if (!append_words(address,size_t(bytes),words)) return -1;
             std::lock_guard<std::mutex> lock(lock_);
             // An asynchronous compute queue's work (CoD's): run it, ignoring a
             // failure, which belongs to the graphics queue's consumer state.
-            if (kind_==host && !failed_ && host_consumer_ && gpu::decodePM4Type3(words.data(),words.size())) {
+            if (kind_==host && !failed_ && host_consumer_ && gpu::validatePM4Type3(words.data(),words.size())==gpu::PM4Error::none) {
                 ++compute_spans_run_;
                 host_consumer_(host_context_,words.data(),words.size());
             }
@@ -242,7 +237,28 @@ public:
     }
 private:
     struct Job { maxps4_gnm_submission info{}; std::vector<uint32_t> words; };
-    void clear() { jobs_.clear(); sealed_=failed_=false; renderer_.reset(); }
+    // Both callers check the byte count and the total size before reading.
+    bool append_words(uint64_t address, size_t bytes, std::vector<uint32_t>& words) {
+        const size_t first=words.size();
+        words.resize(first+bytes/4);
+        auto* out=words.data()+first;
+        if (!memory_.read(address,out,bytes)) {
+            words.resize(first);
+            return false;
+        }
+        // Guest words are little endian. Supported hosts can read the owned
+        // copy directly; a big-endian host would convert it in place.
+        const uint32_t one=1;
+        if (*reinterpret_cast<const unsigned char*>(&one)!=1)
+            for(size_t i=0;i<bytes/4;++i) out[i]=uint32_t(ps4::get_le(reinterpret_cast<const uint8_t*>(out+i),4));
+        return true;
+    }
+    void clear() {
+        jobs_.clear();
+        sealed_=failed_=false;
+        renderer_.reset();
+        std::vector<gpu::PM4Packet>().swap(retire_packets_);
+    }
     // NOP payload types (shadPS4 PM4CmdNop::PayloadType): PrepareFlip,
     // PrepareFlipLabel, PrepareFlipInterrupt, PrepareFlipInterruptLabel.
     static bool prepared_flip(const std::vector<uint32_t>& words, PreparedFlip& flip) {
@@ -263,7 +279,7 @@ private:
     // Null backend: the memory writes of decoded (complete) packets, in order.
     // Returns the EOP interrupts requested, or -1 on an unwritable address.
     int64_t retire(const std::vector<uint32_t>& words) {
-        const auto decoded=gpu::decodePM4Type3(words.data(),words.size());
+        if (gpu::decodePM4Type3Into(words.data(),words.size(),retire_packets_)!=gpu::PM4Error::none) return 0;
         int64_t interrupts=0;
         auto store=[&](uint64_t address, uint64_t value, size_t bytes) {
             uint8_t wire[8]; ps4::put_le(wire,0,value,bytes);
@@ -277,7 +293,7 @@ private:
             if (int_sel) ++interrupts;
             return true;
         };
-        for (const auto& packet : decoded.packets) {
+        for (const auto& packet : retire_packets_) {
             const uint32_t* p=words.data()+packet.payloadWord;
             const size_t n=packet.payloadCount;
             bool ok=true;
@@ -301,6 +317,7 @@ private:
     std::unique_ptr<gpu::PM4SoftwareRenderer> renderer_;
     std::mutex lock_;
     std::deque<Job> jobs_;
+    std::vector<gpu::PM4Packet> retire_packets_; // Up to 4096 packets, under lock_.
     uint64_t next_=1;
     uint32_t kind_=none;
     bool sealed_=false, failed_=false;

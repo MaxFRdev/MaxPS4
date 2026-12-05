@@ -20,48 +20,52 @@ struct PM4DecodeResult {
     explicit operator bool() const { return error == PM4Error::none; }
 };
 
+namespace pm4_detail {
 // PM4 type 3 header: [31:30]=3, [29:16]=payload dword count minus one,
 // [15:8]=opcode. Type 2 is a one-word filler (0x80000000 pads command
 // buffers), skipped. Reject every other packet type rather than guessing.
-inline PM4DecodeResult decodePM4Type3(const std::uint32_t* words,
-                                      std::size_t wordCount,
-                                      std::size_t maxPackets = 4096,
-                                      std::size_t maxWords = 65536) {
-    PM4DecodeResult result;
-    if (wordCount && !words) {
-        result.error = PM4Error::null_input;
-        return result;
-    }
-    if (wordCount > maxWords) {
-        result.error = PM4Error::too_many_words;
-        return result;
-    }
+template <class Emit>
+PM4Error frameType3(const std::uint32_t* words, std::size_t wordCount,
+                    std::size_t maxPackets, std::size_t maxWords, Emit emit) {
+    if (wordCount && !words) return PM4Error::null_input;
+    if (wordCount > maxWords) return PM4Error::too_many_words;
     std::size_t offset = 0;
+    std::size_t packets = 0;
     while (offset < wordCount) {
-        if (result.packets.size() >= maxPackets) {
-            result.error = PM4Error::too_many_packets;
-            result.packets.clear();
-            return result;
-        }
+        if (packets >= maxPackets) return PM4Error::too_many_packets;
         const std::uint32_t header = words[offset];
         if ((header >> 30) == 2) { ++offset; continue; }
-        if ((header >> 30) != 3) {
-            result.error = PM4Error::unsupported_packet_type;
-            result.packets.clear();
-            return result;
-        }
+        if ((header >> 30) != 3) return PM4Error::unsupported_packet_type;
         const std::size_t count = static_cast<std::size_t>((header >> 16) & 0x3fff) + 1;
-        if (count > wordCount - offset - 1) {
-            result.error = PM4Error::truncated_packet;
-            result.packets.clear();
-            return result;
-        }
-        result.packets.push_back(PM4Packet{
-            static_cast<std::uint8_t>((header >> 8) & 0xff),
-            offset, offset + 1, count
-        });
+        if (count > wordCount - offset - 1) return PM4Error::truncated_packet;
+        emit(PM4Packet{static_cast<std::uint8_t>((header >> 8) & 0xff), offset, offset + 1, count});
+        ++packets;
         offset += count + 1;
     }
+    return PM4Error::none;
+}
+} // namespace pm4_detail
+
+inline PM4Error validatePM4Type3(const std::uint32_t* words, std::size_t wordCount,
+                                std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+    return pm4_detail::frameType3(words, wordCount, maxPackets, maxWords, [](PM4Packet) {});
+}
+
+// Decode into caller-owned storage, keeping its capacity across submissions.
+inline PM4Error decodePM4Type3Into(const std::uint32_t* words, std::size_t wordCount,
+                                  std::vector<PM4Packet>& packets,
+                                  std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+    packets.clear();
+    const auto error = pm4_detail::frameType3(words, wordCount, maxPackets, maxWords,
+                                             [&](PM4Packet packet) { packets.push_back(packet); });
+    if (error != PM4Error::none) packets.clear();
+    return error;
+}
+
+inline PM4DecodeResult decodePM4Type3(const std::uint32_t* words, std::size_t wordCount,
+                                      std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+    PM4DecodeResult result;
+    result.error = decodePM4Type3Into(words, wordCount, result.packets, maxPackets, maxWords);
     return result;
 }
 } // namespace maxps4::gpu
