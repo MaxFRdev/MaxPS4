@@ -364,18 +364,11 @@ private:
         // A queued job and the pipeline's `wanted`.
         using Clock = std::chrono::steady_clock;
         struct Queued { Wanted wanted; std::function<void()> job; Clock::time_point enqueued = Clock::now(); };
-        // The queued job whose pipeline a draw wanted last (with mutex held):
-        // a loading screen's pipelines no longer drawn wait behind the frame's.
-        static std::function<void()> takeNewest(std::deque<Queued>& queue) {
-            auto best = queue.begin();
-            std::int64_t newest = best->wanted ? best->wanted->lastRequested() : 0;
-            for (auto it = best + 1; it != queue.end(); ++it) {
-                const std::int64_t at = it->wanted ? it->wanted->lastRequested() : 0;
-                if (at > newest) { newest = at; best = it; }
-            }
-            std::function<void()> job = std::move(best->job);
-            queue.erase(best);
-            return job;
+        static Queued takeNext(std::deque<Queued>& queue, unsigned& priorityStarts) {
+            const auto next = pm4NextCompile(queue, priorityStarts);
+            Queued selected = std::move(*next);
+            queue.erase(next);
+            return selected;
         }
         std::mutex mutex;
         std::map<PipelineKey, Pending> pending;
@@ -478,13 +471,14 @@ private:
         unsigned librariesShared = 0, librariesCompiled = 0;
         // At most compileLimit library compiles in flight: hundreds started
         // together (CoD's mission) left the iPhone's compiler service
-        // thrashing, each taking a minute. The rest wait their turn, in order.
+        // thrashing, each taking a minute. Queued libraries follow draw priority.
         // Pipeline creations stay outside it (counted in pipelinesRunning).
         // Six since compiles go through launchQueue: CoD's next report had 467
         // libraries waiting and 70 pipelines, both stages ten at a time in all.
         static constexpr unsigned compileLimit = 6;
         unsigned compilesRunning = 0, pipelinesRunning = 0;
         std::deque<Queued> compileQueue;
+        unsigned libraryPriorityStarts = 0;
         // Library compiles and pipeline creations share the compiler service:
         // ten in flight in all, as before, but a freed place goes to a pipeline
         // waiting for creation first (its libraries are done: its draws appear
@@ -513,15 +507,16 @@ private:
             { std::lock_guard<std::mutex> lock(mutex);
               while (compilesRunning + pipelinesRunning < jobLimit) {
                   if (!pipelineQueue.empty() && pipelinesRunning < pipelineLimit) {
-                      // Recently wanted first, the oldest every pipelineFifoInterval starts.
-                      if (++pipelinePriorityStarts == pipelineFifoInterval) {
-                          jobs.push_back(std::move(pipelineQueue.front().job));
-                          pipelineQueue.pop_front();
-                          pipelinePriorityStarts = 0;
-                      } else jobs.push_back(takeNewest(pipelineQueue));
+                      jobs.push_back(takeNext(pipelineQueue, pipelinePriorityStarts).job);
                       ++pipelinesRunning;
                   } else if (!compileQueue.empty() && compilesRunning < compileLimit) {
-                      jobs.push_back(takeNewest(compileQueue));
+                      auto selected = takeNext(compileQueue, libraryPriorityStarts);
+                      jobs.push_back([self = shared_from_this(), job = std::move(selected.job), enqueued = selected.enqueued] {
+                          const auto started = Clock::now();
+                          { std::lock_guard<std::mutex> lock(self->mutex);
+                            self->libraryWait.add(started - enqueued); }
+                          job();
+                      });
                       ++compilesRunning;
                   } else break;
               } }
@@ -534,8 +529,6 @@ private:
         static constexpr unsigned pipelineLimit = 6;
         static constexpr bool kUseBinaryArchive = false; // see openArchive
         std::deque<Queued> pipelineQueue;
-        // Preserve recency priority while guaranteeing progress for older requests.
-        static constexpr unsigned pipelineFifoInterval = 4;
         unsigned pipelinePriorityStarts = 0;
         struct PipelineTiming {
             unsigned count = 0;
@@ -551,7 +544,7 @@ private:
         PipelineTiming pipelineWait, pipelineMetal;
         // Library compiles from asking Metal to its answer; those answered in
         // under 0.1 s came from Metal's own cache (an earlier launch's).
-        PipelineTiming libraryMetal;
+        PipelineTiming libraryWait, libraryMetal;
         unsigned librariesCached = 0;
         std::multiset<Clock::time_point> pipelineActive;
         void startPipeline(std::function<void()> job, Wanted wanted) {

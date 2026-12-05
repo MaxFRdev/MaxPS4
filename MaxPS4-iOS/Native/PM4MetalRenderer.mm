@@ -584,6 +584,11 @@ std::string PM4MetalRenderer::pipelineStatus() const {
     std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file, appel Metal moy. %.2f s, max %.1f s, %u en moins de 0,1 s (cache d'iOS) (sources MSL : %u de sommets pour %u programmes, %u de pixels pour %u programmes, %u paires) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), async_->libraryMetal.mean(), async_->libraryMetal.maximum, async_->librariesCached, vertexSourcesSeen.load(), vertexProgramsSeen.load(), pipelineSourcesSeen.load(), pixelProgramsSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
     const auto now = AsyncPipelines::Clock::now();
+    const double oldestLibrary = async_->compileQueue.empty() ? 0 :
+        std::chrono::duration<double>(now - async_->compileQueue.front().enqueued).count();
+    std::snprintf(queue, sizeof queue, " · attente bibliothèque : moy. %.2f s, max %.2f s (%u départs), plus ancienne %.2f s",
+                  async_->libraryWait.mean(), async_->libraryWait.maximum, async_->libraryWait.count, oldestLibrary);
+    defaults += queue;
     const double oldestQueued = async_->pipelineQueue.empty() ? 0 :
         std::chrono::duration<double>(now - async_->pipelineQueue.front().enqueued).count();
     const double oldestActive = async_->pipelineActive.empty() ? 0 :

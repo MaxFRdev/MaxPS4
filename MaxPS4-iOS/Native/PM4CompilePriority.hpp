@@ -28,4 +28,17 @@ private:
     std::int64_t lastRequested_ = 0;
     std::array<std::weak_ptr<PM4CompilePriority>, 2> stages_;
 };
+// Keep recency priority without starving old jobs. Ties keep enqueue order.
+template<class Queue>
+auto pm4NextCompile(Queue& queue, unsigned& priorityStarts) {
+    constexpr unsigned fifoInterval = 4;
+    if (++priorityStarts == fifoInterval) {
+        priorityStarts = 0;
+        return queue.begin();
+    }
+    return std::max_element(queue.begin(), queue.end(), [](const auto& a, const auto& b) {
+        return (a.wanted ? a.wanted->lastRequested() : 0) <
+               (b.wanted ? b.wanted->lastRequested() : 0);
+    });
+}
 } // namespace maxps4::gpu

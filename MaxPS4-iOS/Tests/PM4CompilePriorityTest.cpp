@@ -1,6 +1,7 @@
 #include "../Native/PM4CompilePriority.hpp"
 #include <cassert>
 #include <cstdio>
+#include <deque>
 
 int main() {
     using maxps4::gpu::PM4CompilePriority;
@@ -32,5 +33,20 @@ int main() {
     assert(finishedVertex.expired());
     scene.requestAt(50);
     assert(scene.lastRequested() == 50 && scenePixel->lastRequested() == 50);
-    std::puts("PASS PM4 compile priority: shared stages follow new draws, completed libraries expire");
+    struct Queued { std::shared_ptr<PM4CompilePriority> wanted; int id; };
+    std::deque<Queued> queue{{nullptr, 0}};
+    unsigned starts = 0;
+    for (int id = 1; id <= 4; ++id) {
+        auto recent = std::make_shared<PM4CompilePriority>();
+        recent->requestAt(100 + id);
+        queue.push_back({recent, id});
+        const auto next = maxps4::gpu::pm4NextCompile(queue, starts);
+        assert(next->id == (id < 4 ? id : 0));
+        queue.erase(next);
+    }
+    assert(maxps4::gpu::pm4NextCompile(queue, starts)->id == 4);
+    queue.push_back({queue.front().wanted, 5});
+    assert(maxps4::gpu::pm4NextCompile(queue, starts)->id == 4);
+
+    std::puts("PASS PM4 compile priority: shared stages follow new draws, completed libraries expire, older jobs advance");
 }
