@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #include "../Native/PM4MetalRenderer.h"
 #include "../Native/PM4GameMetalBridge.h"
+#include "../Native/PM4DiagnosticCadence.hpp"
 #include "../Native/PM4SoftwareRenderer.hpp"
 #include "GCNTestPrograms.h"
 #include "PM4BlendTestScene.h"
@@ -71,6 +72,18 @@ bool compare(const char* scene, const std::uint8_t* metal, const std::uint8_t* s
 }
 int main() {
     @autoreleasepool {
+        // Synthetic clock: a burst of 4,800 PM4 submissions per second (80
+        // submissions per frame at 60 FPS) must not multiply diagnostics.
+        PM4DiagnosticCadence cadence;
+        const auto start = PM4DiagnosticCadence::Clock::time_point{};
+        assert(cadence.take(start));
+        for (unsigned k=1; k<4800; ++k)
+            assert(!cadence.take(start + std::chrono::microseconds(k * 1000000ull / 4800)));
+        assert(cadence.take(start + std::chrono::seconds(1)));
+        assert(!cadence.take(start + std::chrono::seconds(1)));
+        assert(cadence.take(start + std::chrono::seconds(10)));
+        assert(!cadence.take(start + std::chrono::seconds(10)));
+        std::puts("PASS detailed PM4 diagnostics use a monotonic time budget");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::puts("SKIP PM4 Metal renderer: no Metal device"); return 0; }
         Arena arena;
