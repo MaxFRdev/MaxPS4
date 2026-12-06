@@ -833,6 +833,14 @@ int main() {
         [profilingBridge refreshReport];
         assert([profilingBridge.report containsString:@"Sondes de copie : 3 ("]);
         std::puts("PASS diagnostic display probes are sampled and respect the toggle");
+        // Empty/state-only submissions must still update persistent PM4
+        // registers without allocating an empty Metal command buffer.
+        const std::uint32_t nop[] = {0xc0001000u, 0};
+        for (unsigned k=0; k<128; ++k)
+            assert([bridge submit:nop count:2]==0);
+        [bridge refreshReport];
+        assert([bridge.report containsString:@"Soumissions sans tampon Metal : 128\n"]);
+        std::puts("PASS state-only PM4 submissions omit Metal command buffers");
         for (const auto& packet : decodePM4Type3(s.words.data(),s.words.size()).packets)
             assert([bridge submit:s.words.data()+packet.headerWord count:packet.payloadCount+1]==0);
         auto readback = [&](id<MTLTexture> source, std::uint8_t* pixels) {
