@@ -1,6 +1,7 @@
 #import "PM4GameMetalBridge.h"
 #include "PM4MetalRenderer.h"
 #include "PM4Capture.hpp"
+#include "PM4DiagnosticCadence.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -160,6 +161,8 @@ struct GameMetalState {
     // The draws of the last batch that had any, and the centre pixel of the
     // last displayed image (its four bytes in texture order).
     std::string lastDraws;
+    PM4DiagnosticCadence detailCadence;
+    uint64_t detailedBatches = 0;
     uint32_t centre = 0;
     // Diagnostic pixel copies are not needed for presentation. Sample the
     // first successful copy and every 60th thereafter, under mutex.
@@ -196,6 +199,7 @@ struct GameMetalState {
             @"\nTextures natives : %u dessins, %u textures (%u images rendues par le GPU, %u liaisons réutilisées) · refus : %u sans T#, %u format, %u hors plage, %u alignement, %u vue Metal%@%@",
             renderer.nativeDraws, renderer.nativeViews, renderer.targetReads, renderer.nativeArgumentsShared, m[0], m[1], m[2], m[3], m[4],
             renderer.nativeLastMiss.empty() ? @"" : @"\nDernier refus : ", U(renderer.nativeLastMiss)] : @"";
+        native = [NSString stringWithFormat:@"\nLots avec diagnostics détaillés : %llu (au plus un par seconde)%@", (unsigned long long)detailedBatches, native];
         const std::string refusal = renderer.pipelineError();
         const std::string pending = renderer.pipelineStatus();
         native = [NSString stringWithFormat:@"\nPipelines : %u construits, %u remplacés, %u en cours, %u refusés · %u dessins reportés · %u dessins de profondeur sans programme pixel (%u programmes non traduits) · traduction GCN %.0f ms, %u réutilisées, %u remises à plus tard%@ · lectures directes %u sur %u%@%@%@%@",
@@ -478,7 +482,11 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             segmentEncoded = false;
             s.renderer.resumeBatch();
         };
-        s.renderer.beginBatch(s.batches % 60 == 0);
+        // CoD can issue ~80 submissions for one image. A batch-count based
+        // diagnostic schedule can run more than once per displayed frame.
+        const bool details = s.detailCadence.take(Clock::now());
+        if (details) ++s.detailedBatches;
+        s.renderer.beginBatch(details);
         s.phaseDraw = 0; s.phasePS = 0;
         s.batchBarriers = 0;
         s.enter(3);
