@@ -98,6 +98,7 @@ struct GameMetalState {
     std::map<std::string, unsigned> computeReasons; // refusals by reason (addresses removed)
     // Waits for compute results inside submissions, and how long batches took.
     unsigned barriers = 0, batchBarriers = 0, mostBarriers = 0, batches = 0, slowBatches = 0;
+    uint64_t emptyMetalSubmissions = 0;
     double barrierMs = 0;
     // Where the submissions' time goes: the whole collector pass, and inside
     // it the draw and dispatch callbacks (encoding, copies, waits included).
@@ -200,6 +201,7 @@ struct GameMetalState {
             renderer.nativeDraws, renderer.nativeViews, renderer.targetReads, renderer.nativeArgumentsShared, m[0], m[1], m[2], m[3], m[4],
             renderer.nativeLastMiss.empty() ? @"" : @"\nDernier refus : ", U(renderer.nativeLastMiss)] : @"";
         native = [NSString stringWithFormat:@"\nLots avec diagnostics détaillés : %llu (au plus un par seconde)%@", (unsigned long long)detailedBatches, native];
+        native = [NSString stringWithFormat:@"\nSoumissions sans tampon Metal : %llu%@", (unsigned long long)emptyMetalSubmissions, native];
         const std::string refusal = renderer.pipelineError();
         const std::string pending = renderer.pipelineStatus();
         native = [NSString stringWithFormat:@"\nPipelines : %u construits, %u remplacés, %u en cours, %u refusés · %u dessins reportés · %u dessins de profondeur sans programme pixel (%u programmes non traduits) · traduction GCN %.0f ms, %u réutilisées, %u remises à plus tard%@ · lectures directes %u sur %u%@%@%@%@",
@@ -427,14 +429,29 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }
         }
         const auto encodingStarted = Clock::now();
-        id<MTLCommandBuffer> command = [s.queue commandBuffer];
-        if (!command) { s.error = "Metal command buffer allocation"; return -ENOMEM; }
+        // State-only PM4 submissions still execute the collector in full,
+        // including DMA and constant-engine writes. They need no Metal
+        // buffer until an actual draw/dispatch callback reaches the renderer.
+        id<MTLCommandBuffer> command = nil;
+        bool allocationFailure = false;
+        const auto ensureCommand = [&]() {
+            if (command) return true;
+            if (allocationFailure) return false;
+            command = [s.queue commandBuffer];
+            if (!command) {
+                allocationFailure = true;
+                s.error = "Metal command buffer allocation";
+                return false;
+            }
+            return true;
+        };
         const unsigned failed = s.stats.failed;
         bool encodeFailure = false;
         const unsigned rendered = s.stats.rendered;
         bool segmentEncoded = false;
         bool barrierFailure = false;
         const auto flushComputeWrites = [&]() {
+            if (!ensureCommand()) { barrierFailure = true; return; }
             s.renderer.endBatch();
             [command commit];
             const auto barrierStarted = Clock::now();
@@ -499,7 +516,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             if (s.capture) s.captureDraw(draw);
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
-            if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
+            if (s.stats.failed != failed || barrierFailure || encodeFailure || !ensureCommand()) return;
             // It reads what a compute kernel stored: wait for those results, then encode it.
             bool encoded = s.renderer.encode(draw, command);
             if (!encoded && s.renderer.takeFlushWanted()) {
@@ -521,7 +538,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             // A dispatch that cannot run is skipped, as before compute support.
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
-            if (s.stats.failed != failed || barrierFailure || encodeFailure) return;
+            if (s.stats.failed != failed || barrierFailure || encodeFailure || !ensureCommand()) return;
             const unsigned encodedBefore = s.renderer.dispatchesEncoded;
             // Its guest-memory stores go back when something reads them, or
             // at the end of the submission (PM4MetalRenderer::takeFlushWanted).
@@ -543,7 +560,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }
         });
         // Stores still pending go back before the queue retires the submission's labels.
-        if (!barrierFailure && s.renderer.hasPendingGuestWrites()) {
+        if (!allocationFailure && !barrierFailure && s.renderer.hasPendingGuestWrites()) {
             const auto flushStarted = Clock::now();
             ++s.inCallback; // its reads are the renderer's
             flushComputeWrites();
@@ -567,6 +584,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 s.programCosts += text;
             }
         }
+        if (allocationFailure) return -ENOMEM;
         if (barrierFailure) return -EIO;
         // A draw that cannot be collected or encoded is left out and the game
         // keeps running (CoD's loading screens ended on one unreadable index
@@ -576,7 +594,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         if (encodeFailure) { s.error = s.stats.last; return -ENOTSUP; }
         if (s.stats.failed != failed) s.drawRefusal = s.stats.last;
         const double encoding = elapsedMs(encodingStarted);
-        const bool hasRenderWork = segmentEncoded || s.stats.rendered != rendered;
+        const bool hasRenderWork = command && (segmentEncoded || s.stats.rendered != rendered);
         if (hasRenderWork) {
             auto heldState = state_;
             [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
@@ -594,7 +612,8 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
             }];
             s.inflight.push_back(command);
         }
-        [command commit];
+        if (command) [command commit];
+        else ++s.emptyMetalSubmissions;
         if (hasRenderWork) s.encodeMs = encoding;
         const double submit = elapsedMs(started);
         if (captureFrameTiming && s.frameTimingProfiling && s.frameTimingGeneration == frameTimingGeneration)
