@@ -233,6 +233,7 @@ struct GameMetalState {
         if (renderer.nativeOnlyPrograms)
             native = [NSString stringWithFormat:@"\nProgrammes sans échantillonnage logiciel (%zu échantillons ou plus) : %u%@",
                 renderer.manySamples, renderer.nativeOnlyPrograms, native];
+        native = [NSString stringWithFormat:@"\nSondes de remplissage : %u%@", renderer.fillProbeRequests, native];
         if (const std::string probes = renderer.gpuProbes(); !probes.empty())
             native = [NSString stringWithFormat:@"\nPixel central lu sur le GPU après chaque dessin (octets de la texture) :%@%@", U(probes), native];
         if (!renderer.fades.empty()) {
