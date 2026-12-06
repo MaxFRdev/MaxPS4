@@ -70,6 +70,7 @@ private final class GameMetalDisplay: NSObject, MTKViewDelegate {
         if let sample = presentationMeter.sample(now: refreshed) {
             presentationRate = sample.fps
             presentationP95 = sample.p95Milliseconds
+            source.recordPresentation(sample, at: refreshed)
             fps(sample.fps)
         }
         // A copy still running: the game gets this refresh's vblank anyway.
