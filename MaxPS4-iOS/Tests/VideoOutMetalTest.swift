@@ -3,6 +3,20 @@ import Metal
 
 @main struct VideoOutMetalTest {
     static func main() throws {
+        let meter = MaxPS4PresentationMeter(now: 100)
+        let token = meter.token()
+        for k in 1...60 { meter.record(token: token, presentedAt: 100 + Double(k) / 60) }
+        meter.record(token: token, presentedAt: 0)
+        precondition(meter.sample(now: 100.5) == nil)
+        let first = meter.sample(now: 101)!
+        precondition(first.fps == 60 && abs(first.p95Milliseconds! - 1000 / 60) < 0.001)
+        precondition(meter.sample(now: 102)!.fps == 0)
+        meter.reset(now: 200)
+        meter.record(token: token, presentedAt: 200.1)
+        meter.record(token: meter.token(), presentedAt: 200.2)
+        precondition(meter.sample(now: 201)!.fps == 1)
+        print("PASS presentation meter counts only valid current-generation callbacks")
+
         let viewport = MaxPS4VideoOutMetal.viewport(width: 2, height: 1, output: CGSize(width: 4, height: 4))
         precondition(viewport.originX == 0 && viewport.originY == 1 && viewport.width == 4 && viewport.height == 2)
         let filled = MaxPS4VideoOutMetal.viewport(width: 2, height: 1, output: CGSize(width: 4, height: 4), fill: true)
