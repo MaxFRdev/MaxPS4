@@ -985,6 +985,9 @@ int main() {
         fill(targetB,width*height);
         [barrier refreshReport];
         assert([barrier.report containsString:@"remplissages 2 "]);
+        // Five previous flips: the current frame is outside the 1-in-60
+        // diagnostic window. A fill must not bypass that budget.
+        assert([barrier.report containsString:@"Sondes de remplissage : 0"]);
         std::uint8_t cleared[width*height*4]{};
         id<MTLTexture> filledTarget = [barrier copyTargetAtAddress:targetB width:width height:height];
         while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
