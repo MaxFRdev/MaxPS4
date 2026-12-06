@@ -8,25 +8,30 @@
 #include <thread>
 using namespace maxps4;
 namespace {
-void benchmark() {
+void benchmark(bool withSync) {
     GuestELF image;
     auto file = guest_test::elf(40, 2, true);
     guest_test::put(file, 0x20000, 160, 8);
     assert(image.load(file.data(), file.size(), 6) == 0);
     PS4GuestMemory memory(image);
-    constexpr uint64_t addresses = 0x10000, sizes = 0x10080, stream = 0x11000;
+    constexpr uint64_t addresses = 0x10000, sizes = 0x10080, label = 0x10100, stream = 0x11000;
     auto put = [&](uint64_t at, uint64_t value, size_t bytes) {
         uint8_t wire[8]{};
         ps4::put_le(wire, 0, value, bytes);
         assert(memory.write(at, wire, bytes));
     };
     for (const unsigned packets : {64u, 1000u}) for (const unsigned buffers : {1u, 4u}) {
-        const unsigned bytes = packets * 12;
+        const unsigned syncWords = withSync ? 6 : 0;
+        const unsigned bytes = (packets * 3 + syncWords) * 4;
         std::vector<uint8_t> commands(bytes);
         for (unsigned i = 0; i < packets; ++i) {
             ps4::put_le(commands.data(), i * 12, 0xc0012d00, 4);
             ps4::put_le(commands.data(), i * 12 + 4, i + 3, 4);
             ps4::put_le(commands.data(), i * 12 + 8, 2, 4);
+        }
+        if (withSync) {
+            const uint32_t eop[] = {0xc0044700, 0x504, uint32_t(label), (1u << 29) | (2u << 24), 0x1234, 0};
+            for (unsigned i = 0; i < syncWords; ++i) ps4::put_le(commands.data(), packets * 12 + i * 4, eop[i], 4);
         }
         for (unsigned i = 0; i < buffers; ++i) {
             const uint64_t at = stream + i * bytes;
@@ -34,27 +39,36 @@ void benchmark() {
             put(addresses + 8 * i, at, 8);
             put(sizes + 4 * i, bytes, 4);
         }
-        struct Host { size_t words; uint32_t lastCount; unsigned calls = 0; } host{size_t(packets) * buffers * 3, packets + 2};
+        struct Host { size_t words; uint32_t lastCount; unsigned syncWords, calls = 0; };
+        Host host{size_t(bytes / 4) * buffers, packets + 2, syncWords};
         PS4GnmQueue queue(memory);
         assert(queue.host_consumer(&host, +[](void* context, const uint32_t* words, size_t count) -> int32_t {
             auto& host = *static_cast<Host*>(context);
-            assert(count == host.words && words[0] == 0xc0012d00 && words[count - 2] == host.lastCount);
+            assert(count == host.words && words[0] == 0xc0012d00 && words[count - 2 - host.syncWords] == host.lastCount);
             ++host.calls;
             return 0;
         }) == 0 && queue.backend(PS4GnmQueue::host) == 0);
         const unsigned repeats = packets == 64 ? 16000 : 2500;
         const auto start = std::chrono::steady_clock::now();
-        for (unsigned i = 0; i < repeats; ++i) assert(queue.submit(buffers, addresses, sizes, 0, 0) == 0);
+        for (unsigned i = 0; i < repeats; ++i) {
+            uint32_t interrupts = 0;
+            assert(queue.submit(buffers, addresses, sizes, 0, 0, &interrupts) == 0);
+            assert(interrupts == (withSync ? buffers : 0));
+        }
         const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / repeats;
         assert(host.calls == repeats);
-        std::printf("GNM benchmark: %u buffers %u packets/buffer %.3f us/submission\n", buffers, packets, us);
+        uint8_t written[4]{};
+        assert(memory.read(label, written, sizeof written) && ps4::get_le(written, sizeof written) == (withSync ? 0x1234 : 0));
+        std::printf("GNM %s: %u buffers %u draws/buffer %.3f us/submission\n",
+                    withSync ? "benchmark-sync" : "benchmark", buffers, packets, us);
     }
 }
 }
 
 int main(int argc, char** argv) {
-    if (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0) {
-        benchmark();
+    const bool withSync = argc > 1 && std::strcmp(argv[1], "--benchmark-sync") == 0;
+    if (withSync || (argc > 1 && std::strcmp(argv[1], "--benchmark") == 0)) {
+        benchmark(withSync);
         return 0;
     }
     GuestELF image; auto file=guest_test::elf(40,2,true);

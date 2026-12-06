@@ -177,7 +177,7 @@ public:
                     failed_=true; return error(0x10ff);
                 }
                 set_stage(4);
-                const auto retired=retire(job.words);
+                const auto retired=collect_retirement(job.words) ? retire(job.words) : 0;
                 if (retired<0) return error(0x1000);
                 if (interrupts) *interrupts=uint32_t(retired);
                 ++next_; return 0;
@@ -198,9 +198,10 @@ public:
             std::vector<uint32_t> words;
             if (!append_words(address,size_t(bytes),words)) return -1;
             std::lock_guard<std::mutex> lock(lock_);
+            if (!collect_retirement(words)) return 0;
             // An asynchronous compute queue's work (CoD's): run it, ignoring a
             // failure, which belongs to the graphics queue's consumer state.
-            if (kind_==host && !failed_ && host_consumer_ && gpu::validatePM4Type3(words.data(),words.size())==gpu::PM4Error::none) {
+            if (kind_==host && !failed_ && host_consumer_) {
                 ++compute_spans_run_;
                 host_consumer_(host_context_,words.data(),words.size());
             }
@@ -276,10 +277,16 @@ private:
         default: return false;
         }
     }
-    // Null backend: the memory writes of decoded (complete) packets, in order.
+    // Validate before applying any effects, keeping only the packets that
+    // can write to guest memory or raise an interrupt at retirement.
+    bool collect_retirement(const std::vector<uint32_t>& words) {
+        return gpu::decodePM4Type3IntoIf(words.data(),words.size(),retire_packets_,[](const gpu::PM4Packet& packet) {
+            return packet.opcode==0x37 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
+        })==gpu::PM4Error::none;
+    }
+    // Apply the stored packets' effects in order, after the consumer.
     // Returns the EOP interrupts requested, or -1 on an unwritable address.
     int64_t retire(const std::vector<uint32_t>& words) {
-        if (gpu::decodePM4Type3Into(words.data(),words.size(),retire_packets_)!=gpu::PM4Error::none) return 0;
         int64_t interrupts=0;
         auto store=[&](uint64_t address, uint64_t value, size_t bytes) {
             uint8_t wire[8]; ps4::put_le(wire,0,value,bytes);

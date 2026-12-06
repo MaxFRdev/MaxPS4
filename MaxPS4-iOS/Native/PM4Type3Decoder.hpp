@@ -51,15 +51,24 @@ inline PM4Error validatePM4Type3(const std::uint32_t* words, std::size_t wordCou
     return pm4_detail::frameType3(words, wordCount, maxPackets, maxWords, [](PM4Packet) {});
 }
 
+// Frame the whole stream and retain the selected packets. Packet limits apply
+// to the stream; the caller receives an empty list on any framing error.
+template <class Keep>
+PM4Error decodePM4Type3IntoIf(const std::uint32_t* words, std::size_t wordCount,
+                              std::vector<PM4Packet>& packets, Keep keep,
+                              std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+    packets.clear();
+    const auto error = pm4_detail::frameType3(words, wordCount, maxPackets, maxWords,
+                                             [&](PM4Packet packet) { if (keep(packet)) packets.push_back(packet); });
+    if (error != PM4Error::none) packets.clear();
+    return error;
+}
+
 // Decode into caller-owned storage, keeping its capacity across submissions.
 inline PM4Error decodePM4Type3Into(const std::uint32_t* words, std::size_t wordCount,
                                   std::vector<PM4Packet>& packets,
                                   std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
-    packets.clear();
-    const auto error = pm4_detail::frameType3(words, wordCount, maxPackets, maxWords,
-                                             [&](PM4Packet packet) { packets.push_back(packet); });
-    if (error != PM4Error::none) packets.clear();
-    return error;
+    return decodePM4Type3IntoIf(words, wordCount, packets, [](PM4Packet) { return true; }, maxPackets, maxWords);
 }
 
 inline PM4DecodeResult decodePM4Type3(const std::uint32_t* words, std::size_t wordCount,

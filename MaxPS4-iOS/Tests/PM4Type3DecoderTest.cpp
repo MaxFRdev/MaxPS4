@@ -41,5 +41,13 @@ int main() {
     assert(error(padded, 8, 2) == PM4Error::too_many_packets);
     assert(error(nullptr, 0) == PM4Error::none);
     assert(error(commands, 65537) == PM4Error::too_many_words);
+
+    const auto onlyDraw = [](const PM4Packet& packet) { return packet.opcode == 0x2d; };
+    assert(decodePM4Type3IntoIf(padded, 8, reused, onlyDraw) == PM4Error::none);
+    assert(reused.size() == 1 && reused[0].headerWord == 1 && reused[0].payloadWord == 2);
+    assert(decodePM4Type3IntoIf(commands, 5, reused, onlyDraw, 1) == PM4Error::too_many_packets);
+    assert(reused.empty());
+    assert(decodePM4Type3IntoIf(commands, 4, reused, onlyDraw) == PM4Error::truncated_packet);
+    assert(reused.empty());
 }
 
