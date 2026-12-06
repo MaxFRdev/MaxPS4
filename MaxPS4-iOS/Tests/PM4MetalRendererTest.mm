@@ -802,6 +802,24 @@ int main() {
         std::printf("PERF game Metal bridge fixture: normal %.3f ms, draw profiler %.3f ms, normal again %.3f ms; %llu diagnostic barriers (macOS CI, not game FPS)\n",
                     normalSubmit,profiledSubmit,resumedSubmit,(unsigned long long)timedDraws);
         std::puts("PASS draw-by-draw Metal GPU profiling is opt-in and normal submissions add no diagnostic barriers");
+        // Five successful copies above; only the first should have sampled.
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 1 ("]);
+        for (unsigned k=0; k<55; ++k) drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 1 ("]);
+        drainProfilingBridge(); // copy 61
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 2 ("]);
+        profilingBridge.displayProbes=NO;
+        drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 2 ("]);
+        profilingBridge.displayProbes=YES;
+        drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 3 ("]);
+        std::puts("PASS diagnostic display probes are sampled and respect the toggle");
         for (const auto& packet : decodePM4Type3(s.words.data(),s.words.size()).packets)
             assert([bridge submit:s.words.data()+packet.headerWord count:packet.payloadCount+1]==0);
         auto readback = [&](id<MTLTexture> source, std::uint8_t* pixels) {
@@ -820,6 +838,8 @@ int main() {
         readback(saved,before);
         const bool bridgeB=compare("app bridge B",before,arena.bytes.data()+(targetB-Arena::start));
         assert(separateOK && bridgeA && bridgeB);
+        [bridge refreshReport];
+        assert([bridge.report containsString:@"Sondes de copie : 0 ("]);
         assert([bridge submit:s.words.data() count:s.words.size()]==0);
         [bridge refreshReport]; // the report is otherwise rebuilt at most every 250 ms
         assert([bridge.report containsString:@"5 passes"]);
