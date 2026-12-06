@@ -997,6 +997,26 @@ int main() {
         [barrier refreshReport];
         if (![barrier.report containsString:@"remplissages 3 "]) std::printf("FAIL multiplying fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"remplissages 3 "]);
+        // Six target copies already happened (five in the barrier test and
+        // one readback of the filled target). Copy 61 starts a probe frame.
+        for (unsigned k=0; k<55; ++k) {
+            assert([barrier copyTargetAtAddress:targetB width:width height:height]);
+            while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
+        }
+        fill(targetB,width*height);
+        [barrier refreshReport];
+        assert([barrier.report containsString:@"Sondes de remplissage : 1"]);
+        barrier.displayProbes = NO;
+        fill(targetB,width*height);
+        [barrier refreshReport];
+        assert([barrier.report containsString:@"Sondes de remplissage : 1"]);
+        auto afterDisabled = [barrier copyTargetAtAddress:targetB width:width height:height];
+        while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
+        readPixels(device,queue,afterDisabled,cleared);
+        for (unsigned n = 0; n < width*height; ++n) {
+            std::uint32_t pixel; std::memcpy(&pixel,cleared+4*n,4); assert(pixel == fillValue);
+        }
+        std::puts("PASS fill probe budget, explicit disable and unchanged target pixels");
         std::puts("PASS fill dispatches reach guest memory and targets without a kernel");
         {
             Arena atomicArena;
