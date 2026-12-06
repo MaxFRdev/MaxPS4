@@ -73,8 +73,10 @@ private final class GameMetalDisplay: NSObject, MTKViewDelegate {
             source.recordPresentation(sample, at: refreshed)
             fps(sample.fps)
         }
-        // A copy still running: the game gets this refresh's vblank anyway.
-        guard snapshotID == nil else { source.displayRefresh(at: refreshed); return }
+        // Keep a frame whose drawable was unavailable for retry instead of
+        // replacing it with another copy that cannot be presented. Vblank
+        // still reaches the guest while the drawable or copy is unavailable.
+        guard snapshotID == nil, pendingFrame == nil else { source.displayRefresh(at: refreshed); return }
         let id = UUID(); snapshotID = id
         snapshots.async { [weak self, weak view, source] in
             let started = ProcessInfo.processInfo.systemUptime
@@ -132,16 +134,20 @@ private final class GameMetalDisplay: NSObject, MTKViewDelegate {
         MaxPS4VideoOutMetal.encode(encoder: encoder, pipeline: pipeline, texture: frame.texture,
             output: view.drawableSize, fill: scaling == "fill", stretch: scaling == "stretch")
         encoder.endEncoding()
+        let meter = presentationMeter
+        let token = meter.token()
         command.addCompletedHandler { [weak self] buffer in
             guard buffer.status != .completed || buffer.error != nil else { return }
             let reason = buffer.error?.localizedDescription ?? "statut \(buffer.status.rawValue)"
-            DispatchQueue.main.async { self?.failed("Présentation Metal : échec de la commande GPU (\(reason)).") }
+            DispatchQueue.main.async {
+                // A completion from a cancelled session cannot stop the next.
+                guard meter.token() == token else { return }
+                self?.failed("Présentation Metal : échec de la commande GPU (\(reason)).")
+            }
         }
         lastTexture = frame.texture
         needsRedraw = false
         if frame.isNewGameFrame {
-            let meter = presentationMeter
-            let token = meter.token()
             drawable.addPresentedHandler { shown in
                 meter.record(token: token, presentedAt: shown.presentedTime)
             }
