@@ -117,7 +117,21 @@ final class MaxPS4GameSource: @unchecked Sendable {
     private(set) var execRequest: ExecRequest?
     private(set) var outcome = Outcome()
     private var inputEngine: OpaquePointer?
-    private var displayed = 0
+    private var displayed = 0 // VideoOut acknowledgements, not drawable presentations.
+    private let presentationStatsLock = NSLock()
+    private var actualPresentation: (sample: MaxPS4PresentationMeter.Sample, time: TimeInterval)?
+    func recordPresentation(_ sample: MaxPS4PresentationMeter.Sample, at time: TimeInterval) {
+        presentationStatsLock.lock(); defer { presentationStatsLock.unlock() }
+        actualPresentation = (sample, time)
+    }
+    private func presentationStats() -> String {
+        presentationStatsLock.lock(); defer { presentationStatsLock.unlock() }
+        guard let actualPresentation else { return "Présentation Metal réelle : aucune mesure disponible\n" }
+        let p95 = actualPresentation.sample.p95Milliseconds.map { String(format: "%.2f ms", $0) } ?? "n/d"
+        let age = max(0, ProcessInfo.processInfo.systemUptime - actualPresentation.time)
+        return String(format: "Présentation Metal réelle : %.1f images/s · p95 %@ · dernière mesure il y a %.1f s\n",
+                      actualPresentation.sample.fps, p95, age)
+    }
     private var blankFlips = 0
     private var started: TimeInterval?
     // Rewritten each heartbeat so a run that crashes the app leaves its state.
@@ -184,7 +198,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
         let missing = missingImports(engine)
         let compatibility = missing.called.isEmpty ? "" : "Fonctions PS4 manquantes appelées : \(missing.called.count) sur \(missing.total) absentes · "
             + missing.called.prefix(5).joined(separator: " · ") + "\n"
-        let text = compatibility + inputDelays(engine) + padPlayers(engine) + "Depuis le démarrage du JIT : \(seconds) s · dernier ticket VideoOut \(lastTicket) · images affichées \(displayed) · flips sans image \(blankFlips) · sautées \(maxps4_fex_engine_videoout_dropped(engine)) · VBlank envoyés \(sent)\n" + rates(engine, now: now) + audioStatus(engine) + "\n" + memoryStatus() + String(cString: activity) + profile(engine) + mainThreadSample(engine)
+        let text = compatibility + inputDelays(engine) + padPlayers(engine) + "Depuis le démarrage du JIT : \(seconds) s · dernier ticket VideoOut \(lastTicket) · copies acquittées \(displayed) · flips sans image \(blankFlips) · sautées \(maxps4_fex_engine_videoout_dropped(engine)) · VBlank envoyés \(sent)\n" + rates(engine, now: now) + presentationStats() + audioStatus(engine) + "\n" + memoryStatus() + String(cString: activity) + profile(engine) + mainThreadSample(engine)
         lastBeat = text
         if let liveReport {
             MaxPS4Reports.write(text + "\n\n" + movedMappings(engine) + "\n\nDerniers appels PS4 en échec :\n" + failedCalls(engine)
@@ -297,7 +311,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
         let game = Double(requestedDelta) / span
         let shown = Double(displayedDelta) / span
         let metal = (submitMs - last.submitMs) / (span * 10)
-        return String(format: "Cadence : jeu %.1f images/s · affichées %.1f/s · rendu Metal %.0f %% · fenêtre %.1f s (+%llu demandées, +%d affichées)\n",
+        return String(format: "Cadence VideoOut : jeu %.1f images/s · copies acquittées %.1f/s · rendu Metal %.0f %% · fenêtre %.1f s (+%llu demandées, +%d acquittées)\n",
                       game, shown, metal, span, requestedDelta, displayedDelta)
     }
     // The app's memory as iOS counts it against its limit: a closure without a
@@ -657,7 +671,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
             // The last live report, not a new one: reading the engine now would
             // sample the main guest thread, which is this very thread.
             lock.lock(); let live = lastBeat; lock.unlock()
-            let metalReport = metal.report + (frameTiming ? "\n" + metal.frameTimingReport : "")
+            let metalReport = presentationStats() + metal.report + (frameTiming ? "\n" + metal.frameTimingReport : "")
             defer {
                 let text = [result(of: ran, backend: backend, wasStopped: wasStopped, frames: frames, metal: metalReport, fault: fault, relative: relativeRIP),
                             "Fonctions PS4 manquantes appelées (\(missing.called.count) sur \(missing.total) absentes) :",
@@ -681,12 +695,12 @@ final class MaxPS4GameSource: @unchecked Sendable {
     private func result(of ran: Int32, backend: UInt32, wasStopped: Bool, frames: Int, metal: String, fault: maxps4_fex_guest_fault, relative relativeRIP: UInt64) -> String {
             // A stop interrupts the main thread: where it was shows what a stalled game waits on.
             if wasStopped {
-                return "Arrêté après \(frames) images présentées. \(metal)\nThread principal interrompu à RIP 0x\(String(fault.rip, radix: 16)) (relatif 0x\(String(relativeRIP, radix: 16)), relocation 0x\(String(relocation, radix: 16)))."
+                return "Arrêté après \(frames) copies acquittées par VideoOut. \(metal)\nThread principal interrompu à RIP 0x\(String(fault.rip, radix: 16)) (relatif 0x\(String(relativeRIP, radix: 16)), relocation 0x\(String(relocation, radix: 16)))."
             }
             // 0x4d50 (maxps4_dispatch_fault.h): FEX could not compile the guest block at RIP.
             let uncompilable = fault.code == 0x4d50
                 ? "\nInstruction x86 non prise en charge par FEX à RIP 0x\(String(fault.rip, radix: 16)) : octets dans Documents/maxps4-fatal-fault.txt." : ""
-            return "Exécution terminée (\(ran)), backend \(backend), \(frames) images. \(metal)\(uncompilable)\nSignal \(fault.signal), code \(fault.code), adresse mémoire 0x\(String(fault.address, radix: 16)), RIP 0x\(String(fault.rip, radix: 16)).\nRelocation 0x\(String(relocation, radix: 16)), RIP relatif 0x\(String(relativeRIP, radix: 16)).\(registers(fault))"
+            return "Exécution terminée (\(ran)), backend \(backend), \(frames) copies acquittées. \(metal)\(uncompilable)\nSignal \(fault.signal), code \(fault.code), adresse mémoire 0x\(String(fault.address, radix: 16)), RIP 0x\(String(fault.rip, radix: 16)).\nRelocation 0x\(String(relocation, radix: 16)), RIP relatif 0x\(String(relativeRIP, radix: 16)).\(registers(fault))"
     }
     // Where the guest was: its registers and the first words at RSP (a
     // return address there shows a call that went astray).
