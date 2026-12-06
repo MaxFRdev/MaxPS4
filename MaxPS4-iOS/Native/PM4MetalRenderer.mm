@@ -878,7 +878,8 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         ++targetsSynced;
         char line[96];
         std::snprintf(line, sizeof line, "\n  - remplissage 0x%08x, %llu octets", value, (unsigned long long)bytes);
-        if (shown_.count(address)) {
+        if (displayProbes && probeFrame_ && shown_.count(address)) {
+            ++fillProbeRequests;
             char probeLine[128];
             std::snprintf(probeLine, sizeof probeLine, "\n  - 0x%llx apres remplissage 0x%08x :", (unsigned long long)address, value);
             probe(target->texture, address, probeLine, commands);
@@ -1736,7 +1737,7 @@ const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTL
     if (!pixel) ++scansWithoutPixel;
     // The vertex lane's exports (position, parameters) only feed the
     // report's probes and draw details: without them, its arithmetic is left out.
-    scanner_.vertexExportsWanted = details_ || probeFrame_;
+    scanner_.vertexExportsWanted = details_ || (displayProbes && probeFrame_);
     // The pixel program's scalar loads read from the draw's table: not copied.
     const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
     scanner_.tableLoads = sites != scalarSites_.end() && !sites->second.table.empty() ? &sites->second.table : nullptr;
@@ -2221,7 +2222,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // The GPU's own result: a flipped buffer's centre pixel right after each
     // draw into it. The pass ends here (the next draw reopens it, loading what
     // is there) and a blit copies the pixel to a ring the report reads.
-    if (probeFrame_ && d.colour && shown_.count(d.target) && target.texture && commands) {
+    if (displayProbes && probeFrame_ && d.colour && shown_.count(d.target) && target.texture && commands) {
         float pos[4] = {0, 0, 0, 0}, colour[4] = {-1, -1, -1, -1};
         for (const auto& e : scanner_.vertexExports()) {
             float* into = e[0] == 12 ? pos : e[0] == 32 ? colour : nullptr;
