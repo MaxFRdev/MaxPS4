@@ -159,6 +159,53 @@ int main(int argc, char** argv) {
         scanner.scan(draw);
         assert(scanner.sameDraw(draw));
     }
+    {
+        Arena boundary;
+        constexpr std::uint64_t vs = 0x10000, ps = 0x10400, data = 0x12000;
+        boundary.code(vs, {0xbf810000});
+        boundary.code(ps, {0xc0010100, 0xbf810000}); // s_load_dword s2, s[0:1], 0; s_endpgm
+        boundary.put(data, 7);
+        std::size_t vertexBytes = 32, pixelBytes = 32;
+        const auto readable = [&](std::uint64_t address, std::size_t size) {
+            const auto mapped = [&](std::uint64_t base, std::size_t bytes) {
+                return address < base || address >= base + 32 ||
+                       (address - base <= bytes && size <= bytes - (address - base));
+            };
+            return mapped(vs, vertexBytes) && mapped(ps, pixelBytes);
+        };
+        const GCNMemory memory{[&](std::uint64_t address, void* out, std::size_t size) {
+            return readable(address, size) && boundary.memory.read(address, out, size);
+        }, {}};
+        const PM4ResourceScanner::MemoryView view = [&](std::uint64_t address, std::size_t size) -> const void* {
+            if (!readable(address, size) || address < Arena::start || address - Arena::start > boundary.bytes.size() ||
+                size > boundary.bytes.size() - (address - Arena::start)) return nullptr;
+            return boundary.bytes.data() + (address - Arena::start);
+        };
+        PM4Draw draw;
+        draw.vs = vs; draw.ps = ps; draw.psUserCount = 2; draw.psUser[0] = data;
+        for (const bool useSkips : {false, true}) {
+            PM4ResourceScanner scanner(memory);
+            scanner.useSkips = useSkips;
+            scanner.scan(draw);
+            assert(scanner.scalarLoads().size() == 1 && scanner.sameDraw(draw));
+            pixelBytes = 0;
+            assert(!scanner.sameDraw(draw, true, view));
+            scanner.scan(draw);
+            assert(scanner.scalarLoads().empty() && !scanner.pixelError().empty());
+            pixelBytes = 8;
+            scanner.scan(draw);
+            assert(scanner.scalarLoads().size() == 1 && scanner.sameDraw(draw, true, view));
+            pixelBytes = 32;
+            assert(!scanner.sameDraw(draw));
+            scanner.scan(draw);
+            assert(scanner.scalarLoads().size() == 1 && scanner.pixelError().empty());
+            vertexBytes = 0;
+            assert(!scanner.sameDraw(draw, true, view));
+            scanner.scan(draw);
+            assert(!scanner.vertexError().empty() && scanner.pixelError().empty());
+            vertexBytes = 32;
+        }
+    }
     { // Without its pixel program (a depth-only pipeline, no discard): the
       // vertex program's ranges alone, no T# or scalar load of the pixel one,
       // and a scan shared by depth passes of the mesh with other materials.

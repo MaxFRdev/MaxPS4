@@ -73,10 +73,12 @@ public:
     // guest values are read again on every draw. Not a concurrent scanner.
     // Decoded instructions are kept from draw to draw (CoD's missions: 44 us a
     // draw, mostly re-reading and decoding the same programs through the guest
-    // memory reader); they are dropped when a program's first words change.
+    // memory reader); they are dropped when a program's first words change
+    // or their readable span changes.
     // `pixel` false: the draw's pipeline runs no pixel program (depth only,
     // no discard), whose lane, resources and scalar loads are left out.
     const std::vector<PM4Range>& scan(const PM4Draw& d, bool pixel = true) {
+        trimCodeCache();
         checkCode(d.vs);
         if (pixel) checkCode(d.ps);
         if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
@@ -183,18 +185,41 @@ private:
         reads_.push_back({address, std::uint32_t(size), std::uint32_t(readBytes_.size()), read});
         if (read) readBytes_.insert(readBytes_.end(), bytes, bytes + size);
     }
+    struct CodeHead {
+        std::array<std::uint32_t, 8> words{};
+        std::size_t count = 0;
+        bool operator==(const CodeHead& other) const {
+            return count == other.count && std::memcmp(words.data(), other.words.data(), count * sizeof(words[0])) == 0;
+        }
+    };
+    CodeHead readHead(std::uint64_t address) const {
+        CodeHead head;
+        if (memory_.read(address, head.words.data(), sizeof head.words)) {
+            head.count = head.words.size();
+            return head;
+        }
+        // A short program can end at a guest mapping boundary, where the
+        // full read fails but the instruction reader can still run it.
+        while (head.count < head.words.size()) {
+            const auto offset = head.count * sizeof(head.words[0]);
+            if (offset > std::numeric_limits<std::uint64_t>::max() - address ||
+                !memory_.read(address + offset, &head.words[head.count], sizeof(head.words[0]))) break;
+            ++head.count;
+        }
+        return head;
+    }
     bool sameCode(std::uint64_t address, const MemoryView& view) const {
         if (!address) return true;
         const auto known = heads_.find(address);
         if (known == heads_.end()) return false;
-        if (view) {
-            if (const void* host = view(address, sizeof known->second))
-                return std::memcmp(host, known->second.data(), sizeof known->second) == 0;
+        const auto& head = known->second;
+        if (head.count == head.words.size() && view) {
+            if (const void* host = view(address, sizeof head.words))
+                return std::memcmp(host, head.words.data(), sizeof head.words) == 0;
         }
-        std::array<std::uint32_t, 8> head{};
-        return memory_.read(address, head.data(), sizeof head) && known->second == head;
+        return head == readHead(address);
     }
-    std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
+    std::unordered_map<std::uint64_t, CodeHead> heads_;
     // Pixel programs' instructions the lane leaves out (gcnScanSkips), by
     // address, dropped with the decoded instructions (checkCode).
     std::map<std::pair<std::uint64_t, std::uint64_t>, GCNScanSkips> skips_; // by program and fetch shader
@@ -204,15 +229,25 @@ private:
         if (found == skips_.end()) found = skips_.emplace(std::make_pair(address, call), gcnScanSkips(memory_, address, call)).first;
         return found->second.at.empty() ? nullptr : &found->second;
     }
+    void trimCodeCache() {
+        constexpr std::size_t limit = 1u << 20;
+        if (cache_.size() <= limit && heads_.size() <= limit) return;
+        cache_.clear(); heads_.clear(); skips_.clear();
+    }
     void checkCode(std::uint64_t address) {
         if (!address) return;
-        std::array<std::uint32_t, 8> head{};
-        if (!memory_.read(address, head.data(), sizeof head)) return;
+        const auto head = readHead(address);
         const auto known = heads_.find(address);
-        if (known != heads_.end() && known->second == head) return;
-        // Another program where one was: every decoded instruction may be stale.
-        if (known != heads_.end() || cache_.size() > (1u << 20)) { cache_.clear(); heads_.clear(); skips_.clear(); }
-        heads_[address] = head;
+        if (known != heads_.end()) {
+            if (known->second == head) return;
+            // Drop old instructions and skip maps, retaining the fingerprints
+            // of other stages that this scan may already have checked.
+            cache_.clear(); skips_.clear();
+            if (head.count) known->second = head;
+            else heads_.erase(known);
+            return;
+        }
+        if (head.count) heads_[address] = head;
     }
     const std::vector<PM4Range>& scanDraw(const PM4Draw& d, bool pixel) {
     constexpr std::uint64_t largest = 256ull << 20;
@@ -337,6 +372,7 @@ public:
     // the program addresses are captured whatever captureImages.
     const std::vector<PM4Range>& scan(const PM4Dispatch& c) {
         lastDraw_ = false; // its results replace the last draw's
+        trimCodeCache();
         checkCode(c.program);
         found_.clear(); merged_.clear(); images_.clear(); samplers_.clear(); scalarLoads_.clear(); stored_.clear(); dispatchError_.clear();
         constexpr std::uint64_t largest = 256ull << 20;
