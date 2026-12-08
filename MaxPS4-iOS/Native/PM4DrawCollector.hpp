@@ -607,7 +607,17 @@ private:
     std::uint32_t instances_ = 1; // NUM_INSTANCES, persists like the hardware's
 
     static void setRegisters(std::array<std::uint32_t, 0x400>& bank, const std::uint32_t* data, std::size_t n) {
-        for (std::size_t k = 1; k < n; ++k) if (data[0] + k - 1 < bank.size()) bank[data[0] + k - 1] = data[k];
+        if (n < 2 || data[0] >= bank.size()) return;
+        const std::size_t count = std::min(n - 1, bank.size() - data[0]);
+        auto* dst = bank.data() + data[0];
+        // CoD's captured register writes overwhelmingly contain 1, 2 or 4
+        // values. Keep those copies fixed-size, bound the remaining writes once.
+        switch (count) {
+        case 1: dst[0] = data[1]; break;
+        case 2: std::memcpy(dst, data + 1, 2 * sizeof(*dst)); break;
+        case 4: std::memcpy(dst, data + 1, 4 * sizeof(*dst)); break;
+        default: std::memcpy(dst, data + 1, count * sizeof(*dst)); break;
+        }
     }
     static float f(std::uint32_t x) { return gcn_detail::f32(x); }
     // DB_DEPTH_CONTROL, DB_Z_INFO, DB_Z_READ/WRITE_BASE, DB_DEPTH_SIZE (8-pixel
