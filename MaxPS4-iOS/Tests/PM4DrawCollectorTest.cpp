@@ -40,6 +40,29 @@ struct Fixture {
 }
 int main(int argc, char** argv) {
     {
+        // Compare the entire persistent state after each write against the old
+        // per-word bounds check, including partial and out-of-bank packets.
+        Fixture f;
+        auto expected = f.collector.persistentState();
+        for (unsigned bank = 0; bank < 3; ++bank) {
+            const unsigned opcode = bank == 0 ? 0x69 : bank == 1 ? 0x76 : 0x79;
+            for (std::uint32_t offset : {0u, 32u, 1020u, 1022u, 1023u, 1024u, 0xffffffffu}) {
+                for (unsigned count : {0u, 1u, 2u, 3u, 4u, 8u, 32u}) {
+                    std::vector<std::uint32_t> words{0xc0000000u | (count << 16) | (opcode << 8), offset};
+                    for (unsigned k = 0; k < count; ++k) {
+                        const std::uint32_t value = 0x12340000u + bank * 256 + k;
+                        words.push_back(value);
+                        if (std::uint64_t(offset) + k < 0x400) expected[bank * 0x400 + offset + k] = value;
+                    }
+                    f.run(words);
+                    assert(f.collector.persistentState() == expected);
+                }
+            }
+        }
+        assert(f.stats.failed == 0 && f.draws.empty());
+        std::puts("PASS bounded register copies preserve every bank and partial writes");
+    }
+    {
         // Ordinary NOPs are omitted from the execution list, not validation.
         // A malformed NOP after a draw must still reject the entire submission.
         Fixture f;
