@@ -40,6 +40,21 @@ struct Fixture {
 }
 int main(int argc, char** argv) {
     {
+        Fixture f;
+        const std::uint32_t inner[] = {0xc0012d00, 4, 2};
+        std::memcpy(f.bytes.data(), inner, sizeof inner);
+        // Alternate valid and invalid submissions. A nested decode must
+        // never reuse storage currently being iterated by its parent.
+        for (unsigned i = 0; i < 32; ++i) {
+            f.run({0xc0012d00, 3, 2, 0xc0023f00, 0x10000, 0, 3, 0xc0012d00, 5, 2});
+            f.run({0xc0012d00, 6}); // truncated; no draw
+            assert(f.draws.size() == 3 * (i + 1));
+            for (unsigned j = 0; j < 3; ++j) assert(f.draws[3 * i + j].size() == 3 + j);
+        }
+        assert(f.stats.failed == 32 && f.stats.indirectBuffers == 32);
+        std::puts("PASS reused packet storage keeps parent and nested lists independent");
+    }
+    {
         // Compare the entire persistent state after each write against the old
         // per-word bounds check, including partial and out-of-bank packets.
         Fixture f;
