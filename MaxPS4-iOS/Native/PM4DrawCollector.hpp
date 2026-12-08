@@ -209,21 +209,33 @@ public:
     // in submission order among the draws.
     template <class Draw, class Dispatch>
     void execute(const std::uint32_t* words, std::size_t count, Draw&& draw, Dispatch&& dispatch) {
-        const auto parsed = frameForExecution(words, count);
-        if (!parsed) { stats_.fail("unframed PM4 stream"); return; }
-        executeFramed(words, parsed.packets, draw, dispatch);
+        auto parsed = frameForExecution(words, count);
+        if (!parsed) stats_.fail("unframed PM4 stream");
+        else executeFramed(words, parsed.packets, draw, dispatch);
+        recyclePackets(parsed.packets);
     }
 
 private:
     // Ordinary NOPs have no collector effect. Retain CE-marked NOPs, and
     // validate/count every packet before applying any register or draw state.
-    static PM4DecodeResult frameForExecution(const std::uint32_t* words, std::size_t count) {
+    // Lease storage into a local result so a nested IB cannot invalidate
+    // its parent's packet iteration. Keep only a bounded idle allocation.
+    std::vector<PM4Packet> packetScratch_;
+    PM4DecodeResult frameForExecution(const std::uint32_t* words, std::size_t count) {
         PM4DecodeResult result;
+        result.packets.swap(packetScratch_);
         result.error = decodePM4Type3IntoIf(words, count, result.packets,
             [words](const PM4Packet& packet) {
                 return packet.opcode != 0x10 || words[packet.payloadWord] == ceMarker;
             }, std::size_t(1) << 18, std::size_t(1) << 20);
         return result;
+    }
+    void recyclePackets(std::vector<PM4Packet>& packets) {
+        constexpr std::size_t maxRetainedPackets = 32768;
+        if (packets.capacity() <= maxRetainedPackets && packets.capacity() > packetScratch_.capacity()) {
+            packets.clear();
+            packets.swap(packetScratch_);
+        }
     }
 
     // Both submissions and indirect buffers are fully framed before they
@@ -360,7 +372,7 @@ private:
                 std::vector<std::uint32_t> nested(size);
                 if (!memory_.read(ib, nested.data(), std::size_t(size) * 4)) { refuse("mémoire illisible"); break; }
                 // A whole frame's command buffer: up to IB_SIZE's 2^20 words.
-                const auto framed = frameForExecution(nested.data(), size);
+                auto framed = frameForExecution(nested.data(), size);
                 if (!framed) {
                     const char* why = framed.error == PM4Error::too_many_words ? "plus de 65536 mots" :
                                       framed.error == PM4Error::truncated_packet ? "paquet tronqué" :
@@ -369,11 +381,13 @@ private:
                     char first[32];
                     std::snprintf(first, sizeof first, ", premier mot 0x%08x", nested[0]);
                     stats_.indirectFailure += first;
+                    recyclePackets(framed.packets);
                     break;
                 }
                 ++depth_; ++stats_.indirectBuffers;
                 executeFramed(nested.data(), framed.packets, draw, dispatch);
                 --depth_;
+                recyclePackets(framed.packets);
                 break;
             }
             default:
