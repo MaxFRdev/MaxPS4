@@ -345,31 +345,17 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         wanted->requestAt(AsyncPipelines::nowNs());
         { std::lock_guard<std::mutex> lock(async->mutex);
           async->pending[key] = {std::chrono::steady_clock::now(), "MSL compilation", std::move(programs), wanted}; }
-        // `fast`: built with default optimisation. A size build shows the draws
-        // first; a fast build replaces it, and is never replaced by one.
-        auto finish = [async, key](id<MTLRenderPipelineState> state, NSError* error, bool fast) {
-            std::lock_guard<std::mutex> lock(async->mutex);
-            const auto built = async->pending.find(key);
-            if (built == async->pending.end() && (!state || !fast)) return;
-            if (!fast && !state) return; // The default build may still succeed.
-            if (built != async->pending.end())
-                async->slowest = std::max(async->slowest, std::chrono::duration<double>(std::chrono::steady_clock::now() - built->second.since).count());
-            async->pending.erase(key);
-            async->ready[key] = state;
-            async->readyAdds.fetch_add(1, std::memory_order_release);
-            if (!state) async->lastError = error ? error.localizedDescription.UTF8String : "unknown";
-        };
-        auto finished = [async, finish](id<MTLRenderPipelineState> state, NSError* error, bool fast) {
-            finish(state, error, fast);
-            { std::lock_guard<std::mutex> lock(async->mutex);
-              if (fast) {
-                  char done[48];
-                  std::snprintf(done, sizeof done, " 0x%llx %.1f s%s", (unsigned long long)async->buildingPS,
-                                std::chrono::duration<double>(std::chrono::steady_clock::now() - async->buildingSince).count(), state ? "" : " (refus)");
-                  async->defaultsDone += done;
-                  async->running = false;
-              } else --async->sizing; }
-            async->next();
+        // Publish under the mutex. A failed upgrade leaves the size build usable.
+        auto publish = [key](AsyncPipelines& pool, id<MTLRenderPipelineState> state, NSError* error) {
+            const auto built = pool.pending.find(key);
+            if (built == pool.pending.end() && !state) return;
+            if (built != pool.pending.end()) {
+                pool.slowest = std::max(pool.slowest, std::chrono::duration<double>(AsyncPipelines::Clock::now() - built->second.since).count());
+                pool.pending.erase(built);
+            }
+            pool.ready[key] = state;
+            pool.readyAdds.fetch_add(1, std::memory_order_release);
+            if (!state) pool.lastError = error ? error.localizedDescription.UTF8String : "unknown";
         };
         id<MTLDevice> device = device_;
         async->openArchive(device);
@@ -386,11 +372,11 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         // Both stages' libraries (the vertex one alone without a pixel program),
         // in whichever order they arrive: the pipeline is made with the last.
         struct Libraries { std::mutex mutex; id<MTLLibrary> got[2]; NSError* error = nil; unsigned left = 0; };
-        auto build = [=](MTLCompileOptions* options, bool fast) {
-            // Default builds come after every size build: no claim on the order.
-            const AsyncPipelines::Wanted order = fast ? nullptr : wanted;
+        using Completion = std::function<void(id<MTLRenderPipelineState>, NSError*)>;
+        auto build = [=](std::shared_ptr<AsyncPipelines> async, MTLCompileOptions* options, bool fast,
+                         AsyncPipelines::Wanted order, Completion finished) {
             auto made = [=](id<MTLLibrary> vertexLibrary, id<MTLLibrary> fragmentLibrary, NSError* error) {
-                if (!vertexLibrary || (fragment && !fragmentLibrary)) { finished(nil, error, fast); return; }
+                if (!vertexLibrary || (fragment && !fragmentLibrary)) { finished(nil, error); return; }
                 { std::lock_guard<std::mutex> lock(async->mutex);
                   const auto pending = async->pending.find(key);
                   if (pending != async->pending.end()) pending->second.stage = "pipeline Metal (file ou création)"; }
@@ -402,8 +388,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
                 // was copied by Metal from a stack address (the app died in
                 // _Block_copy on the first archive builds).
                 std::shared_ptr<AsyncPipelines> pool = async;
-                std::function<void(id<MTLRenderPipelineState>, NSError*)> done =
-                    [finished, fast](id<MTLRenderPipelineState> state, NSError* error) { finished(state, error, fast); };
+                Completion done = finished;
                 MTLRenderPipelineDescriptor* desc = own;
                 id<MTLDevice> gpu = device;
                 NSArray<id<MTLBinaryArchive>>* lookups = nil;
@@ -457,7 +442,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
                       auto& build = async->compiling[libraryKey];
                       start = build.waiters.empty();
                       if (start) {
-                          ++async->librariesCompiled;
+                          ++async->librariesRequested;
                           if (order) build.wanted = std::make_shared<PM4CompilePriority>();
                       } else ++async->librariesShared;
                       build.waiters.push_back(std::move(waiter));
@@ -473,7 +458,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
                         { std::lock_guard<std::mutex> lock(async->mutex);
                           const auto took = AsyncPipelines::Clock::now() - asked;
                           async->libraryMetal.add(took);
-                          if (took < std::chrono::milliseconds(100)) ++async->librariesCached;
+                          if (took < std::chrono::milliseconds(100)) ++async->librariesUnder100ms;
                           if (library) async->keepLibrary(libraryKey, library);
                           // Its size build is no longer asked for (see above): its memory goes.
                           if (library && std::get<2>(libraryKey))
@@ -491,31 +476,47 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         };
         // Default optimisation did not finish some programs on the iPhone, large or
         // small (over 52 s for one, 2.8 s for size; 0.4 s on a Mac), their draws
-        // deferred and the screen black. Started together, size builds waited behind
-        // them (20.5 s, 2 of 19 first): size goes first, default builds follow one at
-        // a time once none is left, and replace it. Metal caches whichever completes.
-        // Fast math did not finish some programs in minutes either.
+        // deferred and the screen black. Upgrade successful size builds after
+        // a quiet spell. If the size build fails, the default build is the only
+        // way to show its draws: start it without waiting for upgrades.
         MTLCompileOptions* fastest = compileOptions();
         MTLCompileOptions* size = compileOptions();
         if (@available(macOS 13.0, iOS 16.0, *)) size.optimizationLevel = MTLLibraryOptimizationLevelSize;
+        auto defaultJob = [weak = std::weak_ptr<AsyncPipelines>(async), build, publish, fastest, ps = d.ps](AsyncPipelines::Wanted order) {
+            return [=] {
+                const auto pool = weak.lock();
+                if (!pool) return;
+                { std::lock_guard<std::mutex> lock(pool->mutex);
+                  pool->buildingPS = ps;
+                  pool->buildingSince = AsyncPipelines::Clock::now(); }
+                build(pool, fastest, true, order, [pool, publish](id<MTLRenderPipelineState> state, NSError* error) {
+                    { std::lock_guard<std::mutex> lock(pool->mutex);
+                      publish(*pool, state, error);
+                      char done[48];
+                      std::snprintf(done, sizeof done, " 0x%llx %.1f s%s", (unsigned long long)pool->buildingPS,
+                                    std::chrono::duration<double>(AsyncPipelines::Clock::now() - pool->buildingSince).count(), state ? "" : " (refus)");
+                      pool->defaultsDone += done;
+                      pool->running = false; }
+                    pool->next();
+                });
+            };
+        };
         { std::lock_guard<std::mutex> lock(async->mutex);
           ++async->sizing;
-          async->lastSizeAsked = std::chrono::steady_clock::now();
-          async->deferDefault([async, build, fastest, ps = d.ps, key, vertexOnly = !fragment] {
-              // No pixel program (depth only): nothing for default optimisation
-              // to speed up once the size build worked; it runs only if that failed.
-              if (vertexOnly) {
-                  bool built = false;
-                  { std::lock_guard<std::mutex> lock(async->mutex);
-                    built = !async->pending.count(key);
-                    if (built) { async->running = false; ++async->defaultsSkipped; } }
-                  if (built) { async->next(); return; }
-              }
-              { std::lock_guard<std::mutex> lock(async->mutex);
-                async->buildingPS = ps; async->buildingSince = std::chrono::steady_clock::now(); }
-              build(fastest, true);
-          }); }
-        build(size, false);
+          async->lastSizeAsked = AsyncPipelines::Clock::now(); }
+        build(async, size, false, wanted, [async, publish, defaultJob, key, fragment, wanted](id<MTLRenderPipelineState> state, NSError*) {
+            { std::lock_guard<std::mutex> lock(async->mutex);
+              --async->sizing;
+              if (!state) {
+                  async->pending.at(key).stage = "repli Metal (optimisation par défaut)";
+                  async->defaults.deferFallback(defaultJob(wanted));
+              } else {
+                  publish(*async, state, nil);
+                  if (fragment) async->defaults.deferUpgrade(defaultJob(nullptr));
+                  else ++async->defaultsSkipped;
+              } }
+            async->next();
+        });
         deferred_ = true;
         return nil;
     }
@@ -581,7 +582,13 @@ std::string PM4MetalRenderer::pipelineStatus() const {
     std::lock_guard<std::mutex> lock(async_->mutex);
     // Which programs still run their size build, and what the queue is doing.
     char queue[512];
-    std::snprintf(queue, sizeof queue, " · bibliothèques : %u compilées, %u partagées, %u en compilation, %zu en file, appel Metal moy. %.2f s, max %.1f s, %u en moins de 0,1 s (cache d'iOS) (sources MSL : %u de sommets pour %u programmes, %u de pixels pour %u programmes, %u paires) · pipelines Metal : %u en création, %zu en file", async_->librariesCompiled, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(), async_->libraryMetal.mean(), async_->libraryMetal.maximum, async_->librariesCached, vertexSourcesSeen.load(), vertexProgramsSeen.load(), pipelineSourcesSeen.load(), pixelProgramsSeen.load(), programPairsSeen.load(), async_->pipelinesRunning, async_->pipelineQueue.size());
+    std::snprintf(queue, sizeof queue,
+                  " · bibliothèques : %u demandées, %u partagées, %u en compilation, %zu en file, appel Metal moy. %.2f s, max %.1f s, %u en moins de 0,1 s"
+                  " (sources MSL : %u de sommets pour %u programmes, %u de pixels pour %u programmes, %u paires) · pipelines Metal : %u en création, %zu en file",
+                  async_->librariesRequested, async_->librariesShared, async_->compilesRunning, async_->compileQueue.size(),
+                  async_->libraryMetal.mean(), async_->libraryMetal.maximum, async_->librariesUnder100ms,
+                  vertexSourcesSeen.load(), vertexProgramsSeen.load(), pipelineSourcesSeen.load(), pixelProgramsSeen.load(), programPairsSeen.load(),
+                  async_->pipelinesRunning, async_->pipelineQueue.size());
     std::string defaults = queue;
     const auto now = AsyncPipelines::Clock::now();
     const double oldestLibrary = async_->compileQueue.empty() ? 0 :
@@ -599,8 +606,8 @@ std::string PM4MetalRenderer::pipelineStatus() const {
                   async_->pipelineWait.mean(), async_->pipelineWait.maximum, async_->pipelineWait.count, oldestQueued,
                   async_->pipelineMetal.mean(), async_->pipelineMetal.maximum, async_->pipelineMetal.count, oldestActive);
     defaults += queue;
-    std::snprintf(queue, sizeof queue, " · builds par défaut : %zu en attente, %u inutiles (profondeur seule), %u abandonnés · bibliothèques gardées : %zu, %u libérées · MSL : %llu Ko, %llu Ko après élagage",
-                  async_->later.size(), async_->defaultsSkipped, async_->defaultsDropped, async_->libraries.size(), async_->librariesDropped, (unsigned long long)(mslBytes >> 10), (unsigned long long)(mslPrunedBytes >> 10));
+    std::snprintf(queue, sizeof queue, " · builds par défaut : %zu replis, %zu optimisations en attente, %u inutiles (profondeur seule), %u optimisations abandonnées · bibliothèques gardées : %zu, %u libérées · MSL : %llu Ko, %llu Ko après élagage",
+                  async_->defaults.fallbacks(), async_->defaults.upgrades(), async_->defaultsSkipped, async_->defaults.dropped(), async_->libraries.size(), async_->librariesDropped, (unsigned long long)(mslBytes >> 10), (unsigned long long)(mslPrunedBytes >> 10));
     defaults = async_->archiveReport() + defaults + queue;
     if (async_->running) {
         std::snprintf(queue, sizeof queue, ", PS 0x%llx depuis %.1f s", (unsigned long long)async_->buildingPS,
@@ -737,9 +744,10 @@ void PM4MetalRenderer::upgradeKernel(std::pair<std::uint64_t, std::uint32_t> key
     { std::lock_guard<std::mutex> lock(async->mutex);
       // A default build, as the pipelines': one at a time once no size build is
       // left (AsyncPipelines::next), which it lets run again when it ends.
-      async->deferDefault([async, device, text, options, key] {
+      async->defaults.deferUpgrade([weak = std::weak_ptr<AsyncPipelines>(async), device, text, options, key] {
           // The blocks capture plain locals only (see pipeline()).
-          std::shared_ptr<AsyncPipelines> pool = async;
+          std::shared_ptr<AsyncPipelines> pool = weak.lock();
+          if (!pool) return;
           id<MTLDevice> gpu = device;
           NSString* program = text;
           MTLCompileOptions* settings = options;

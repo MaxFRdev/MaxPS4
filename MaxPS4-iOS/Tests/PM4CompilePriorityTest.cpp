@@ -48,5 +48,26 @@ int main() {
     queue.push_back({queue.front().wanted, 5});
     assert(maxps4::gpu::pm4NextCompile(queue, starts)->id == 4);
 
-    std::puts("PASS PM4 compile priority: shared stages follow new draws, completed libraries expire, older jobs advance");
+    // The failed size builds can be retried even during a wave of new size
+    // builds, and a full queue of optional upgrades cannot evict them.
+    maxps4::gpu::PM4DefaultCompileQueue defaults;
+    int last = -1;
+    defaults.deferFallback([&] { last = -2; });
+    for (int id = 0; id < 666; ++id) defaults.deferUpgrade([&, id] { last = id; });
+    defaults.deferFallback([&] { last = -3; });
+    assert(defaults.fallbacks() == 2 && defaults.upgrades() == 512 && defaults.dropped() == 154);
+    defaults.take(false)();
+    assert(last == -2);
+    defaults.take(true)();
+    assert(last == -3 && defaults.fallbacks() == 0);
+    assert(!defaults.take(false));
+    defaults.take(true)();
+    assert(last == 154);
+    for (int id = 155; id < 666; ++id) {
+        defaults.take(true)();
+        assert(last == id);
+    }
+    assert(!defaults.take(true));
+
+    std::puts("PASS PM4 compile priority: shared stages, queue fairness, and fallbacks survive upgrade saturation");
 }

@@ -1,8 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <deque>
+#include <functional>
 #include <memory>
+#include <utility>
 
 namespace maxps4::gpu {
 // Read and updated under the compiler queue mutex. A deferred draw promotes
@@ -41,4 +45,34 @@ auto pm4NextCompile(Queue& queue, unsigned& priorityStarts) {
                (b.wanted ? b.wanted->lastRequested() : 0);
     });
 }
+
+// Default-optimisation jobs run one at a time. A fallback is the first
+// usable build of its pipeline, so it can start while size builds are pending.
+// Upgrades already have a working build; bound how many can retain sources.
+// All access is under the compiler queue mutex.
+class PM4DefaultCompileQueue {
+public:
+    using Job = std::function<void()>;
+    static constexpr std::size_t upgradeLimit = 512;
+
+    void deferFallback(Job job) { fallbacks_.push_back(std::move(job)); }
+    void deferUpgrade(Job job) {
+        upgrades_.push_back(std::move(job));
+        if (upgrades_.size() > upgradeLimit) { upgrades_.pop_front(); ++dropped_; }
+    }
+    Job take(bool upgradesAllowed) {
+        auto& queue = fallbacks_.empty() && upgradesAllowed ? upgrades_ : fallbacks_;
+        if (queue.empty()) return {};
+        Job job = std::move(queue.front());
+        queue.pop_front();
+        return job;
+    }
+    std::size_t fallbacks() const { return fallbacks_.size(); }
+    std::size_t upgrades() const { return upgrades_.size(); }
+    unsigned dropped() const { return dropped_; }
+
+private:
+    std::deque<Job> fallbacks_, upgrades_;
+    unsigned dropped_ = 0;
+};
 } // namespace maxps4::gpu

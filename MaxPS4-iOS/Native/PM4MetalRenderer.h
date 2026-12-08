@@ -377,23 +377,13 @@ private:
         std::atomic<unsigned> readyAdds{0}; // builds put in `ready`, for pipeline()'s cache
         // Kernels whose default build finished, taken by the next dispatch (kernel()).
         std::map<std::pair<std::uint64_t, std::uint32_t>, id<MTLComputePipelineState>> kernelsReady;
-        // Default builds wait here until no size build is left, then run one at a time.
-        std::deque<std::function<void()>> later;
-        // At most laterLimit wait, the oldest dropped first: each holds its
-        // pipeline's sources, and in a game that keeps asking for pipelines
-        // they may never run (see quietBeforeDefaults). With mutex held.
-        static constexpr std::size_t laterLimit = 512;
-        unsigned defaultsDropped = 0;
-        void deferDefault(std::function<void()> job) {
-            later.push_back(std::move(job));
-            while (later.size() > laterLimit) { later.pop_front(); ++defaultsDropped; }
-        }
+        PM4DefaultCompileQueue defaults;
         unsigned sizing = 0, defaultsSkipped = 0; // default builds left out: depth-only pipelines whose size build worked
         bool running = false;
         std::uint64_t buildingPS = 0; // The default build running, for the report.
         std::chrono::steady_clock::time_point buildingSince;
         std::string defaultsDone;
-        // Default builds wait for a quiet compiler too: started the moment no size
+        // Upgrades wait for a quiet compiler too: started the moment no size
         // build was left, one ran 42 s in CoD's mission (default optimisation
         // of a 383-instruction pixel program) while 163 pipelines queued behind
         // it and the scene stayed missing. They begin once no size build was
@@ -404,9 +394,11 @@ private:
         void next() {
             std::function<void()> start;
             { std::lock_guard<std::mutex> lock(mutex);
-              if (sizing || running || later.empty() ||
-                  std::chrono::steady_clock::now() - lastSizeAsked < quietBeforeDefaults) return;
-              start = std::move(later.front()); later.pop_front(); running = true; }
+              if (running) return;
+              const bool upgradesAllowed = !sizing && Clock::now() - lastSizeAsked >= quietBeforeDefaults;
+              start = defaults.take(upgradesAllowed);
+              if (!start) return;
+              running = true; }
             start();
         }
         std::string lastError;
@@ -468,7 +460,7 @@ private:
             Wanted wanted;
         };
         std::map<LibraryKey, LibraryBuild> compiling;
-        unsigned librariesShared = 0, librariesCompiled = 0;
+        unsigned librariesShared = 0, librariesRequested = 0;
         // At most compileLimit library compiles in flight: hundreds started
         // together (CoD's mission) left the iPhone's compiler service
         // thrashing, each taking a minute. Queued libraries follow draw priority.
@@ -542,10 +534,10 @@ private:
             double mean() const { return count ? total / count : 0; }
         };
         PipelineTiming pipelineWait, pipelineMetal;
-        // Library compiles from asking Metal to its answer; those answered in
-        // under 0.1 s came from Metal's own cache (an earlier launch's).
+        // Library compiles from asking Metal to its answer. The API does not
+        // say whether a quick response came from its own cache.
         PipelineTiming libraryWait, libraryMetal;
-        unsigned librariesCached = 0;
+        unsigned librariesUnder100ms = 0;
         std::multiset<Clock::time_point> pipelineActive;
         void startPipeline(std::function<void()> job, Wanted wanted) {
             { std::lock_guard<std::mutex> lock(mutex); pipelineQueue.push_back({std::move(wanted), std::move(job)}); }
@@ -596,7 +588,7 @@ private:
     bool fillDispatch(const PM4Dispatch& dispatch, id<MTLCommandBuffer> commands);
     id<MTLLibrary> library(const std::string& source, MTLCompileOptions* options = nil);
     // asyncPipelines: a kernel built for size now, its default build queued after
-    // the pipelines' (AsyncPipelines::later) to replace it.
+    // the pipeline upgrades (AsyncPipelines::defaults) to replace it.
     void upgradeKernel(std::pair<std::uint64_t, std::uint32_t> key, const std::string& source);
     std::map<std::uint64_t, Target> targets_;
     std::vector<std::uint64_t> listed_;
