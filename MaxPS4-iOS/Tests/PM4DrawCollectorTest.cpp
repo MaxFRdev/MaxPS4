@@ -40,6 +40,23 @@ struct Fixture {
 }
 int main(int argc, char** argv) {
     {
+        // Ordinary NOPs are omitted from the execution list, not validation.
+        // A malformed NOP after a draw must still reject the entire submission.
+        Fixture f;
+        f.run({0xc0001000, 0x1234, 0xc0012d00, 3, 2, 0xc0011000, 0, 42,
+               0xc0012d00, 4, 2});
+        assert(f.draws.size() == 2 && f.draws[0].size() == 3 && f.draws[1].size() == 4);
+        const auto state = f.collector.persistentState();
+        f.run({0xc0016900, 0x8e, 0, 0xc0012d00, 7, 2, 0xc0021000, 0});
+        assert(f.stats.failed == 1 && f.stats.error == "unframed PM4 stream");
+        assert(f.draws.size() == 2 && f.collector.persistentState() == state);
+        const std::uint32_t nested[] = {0xc0001000, 0, 0xc0012d00, 5, 2};
+        std::memcpy(f.bytes.data(), nested, sizeof nested);
+        f.run({0xc0023f00, 0x10000, 0, std::size(nested)});
+        assert(f.stats.indirectBuffers == 1 && f.draws.size() == 3 && f.draws.back().size() == 5);
+        std::puts("PASS ordinary NOP filtering preserves draw order, state and full validation");
+    }
+    {
         // INDIRECT_BUFFER runs the buffer it points to, in order, with the
         // current state; an unreadable one is counted as lost.
         Fixture f;
