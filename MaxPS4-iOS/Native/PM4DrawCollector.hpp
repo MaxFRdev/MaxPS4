@@ -209,12 +209,23 @@ public:
     // in submission order among the draws.
     template <class Draw, class Dispatch>
     void execute(const std::uint32_t* words, std::size_t count, Draw&& draw, Dispatch&& dispatch) {
-        const auto parsed = decodePM4Type3(words, count, std::size_t(1) << 18, std::size_t(1) << 20);
+        const auto parsed = frameForExecution(words, count);
         if (!parsed) { stats_.fail("unframed PM4 stream"); return; }
         executeFramed(words, parsed.packets, draw, dispatch);
     }
 
 private:
+    // Ordinary NOPs have no collector effect. Retain CE-marked NOPs, and
+    // validate/count every packet before applying any register or draw state.
+    static PM4DecodeResult frameForExecution(const std::uint32_t* words, std::size_t count) {
+        PM4DecodeResult result;
+        result.error = decodePM4Type3IntoIf(words, count, result.packets,
+            [words](const PM4Packet& packet) {
+                return packet.opcode != 0x10 || words[packet.payloadWord] == ceMarker;
+            }, std::size_t(1) << 18, std::size_t(1) << 20);
+        return result;
+    }
+
     // Both submissions and indirect buffers are fully framed before they
     // apply any packets. Use that result for execution at either level.
     template <class Draw, class Dispatch>
@@ -349,7 +360,7 @@ private:
                 std::vector<std::uint32_t> nested(size);
                 if (!memory_.read(ib, nested.data(), std::size_t(size) * 4)) { refuse("mémoire illisible"); break; }
                 // A whole frame's command buffer: up to IB_SIZE's 2^20 words.
-                const auto framed = decodePM4Type3(nested.data(), size, std::size_t(1) << 18, std::size_t(1) << 20);
+                const auto framed = frameForExecution(nested.data(), size);
                 if (!framed) {
                     const char* why = framed.error == PM4Error::too_many_words ? "plus de 65536 mots" :
                                       framed.error == PM4Error::truncated_packet ? "paquet tronqué" :
