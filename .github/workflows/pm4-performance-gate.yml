@@ -1,0 +1,77 @@
+name: PM4 performance regression gate
+on:
+  pull_request:
+    paths:
+      - 'MaxPS4-iOS/Native/PM4*'
+      - 'MaxPS4-iOS/Native/GCN*'
+      - 'MaxPS4-iOS/Tests/PM4*'
+      - '.github/workflows/pm4-performance-gate.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: f9b250937f70e10dbb0572c776830ee075b7e82e
+          path: baseline
+          persist-credentials: false
+      - name: Compile equivalent collector benchmarks
+        run: |
+          set -euo pipefail
+          for variant in baseline candidate; do
+            c++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic "$variant/MaxPS4-iOS/Tests/PM4DrawCollectorTest.cpp" -o "/tmp/pm4-$variant"
+            "/tmp/pm4-$variant"
+          done
+      - name: Alternate baseline and candidate; compare medians
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import collections, os, re, statistics, subprocess
+          pattern = re.compile(r'^PM4 (COLLECT|INDIRECT) benchmark: (\d+) 16-bit indices, ([\d.]+) us/draw', re.M)
+          expected = {(mode, n) for mode in ('COLLECT', 'INDIRECT') for n in (300, 3000, 30000)}
+          samples = collections.defaultdict(list)
+          for trial in range(6):
+              variants = ('baseline', 'candidate') if trial % 2 == 0 else ('candidate', 'baseline')
+              for variant in variants:
+                  for flag in ('--benchmark', '--benchmark-indirect'):
+                      output = subprocess.check_output(['/tmp/pm4-' + variant, flag], text=True)
+                      matches = pattern.findall(output)
+                      mode = 'COLLECT' if flag == '--benchmark' else 'INDIRECT'
+                      if len(matches) != 3 or {(m, int(n)) for m, n, _ in matches} != {k for k in expected if k[0] == mode}:
+                          raise SystemExit('Missing or unexpected benchmark output: ' + output)
+                      for m, n, value in matches:
+                          v = float(value)
+                          if v <= 0:
+                              raise SystemExit('Invalid benchmark timing')
+                          if trial:
+                              samples[variant, (m, int(n))].append(v)
+          lines = ['## Synthetic PM4 CPU benchmark', '',
+                   'Fixed reference: f9b2509. Five measured trials after one warm-up, alternating order.',
+                   'Not game FPS or an iPhone GPU benchmark.', '',
+                   '| Mode | Indices | Baseline µs/draw | Candidate µs/draw | Change | Gate |',
+                   '|---|---:|---:|---:|---:|---|']
+          failed = False
+          for key in sorted(expected):
+              b = statistics.median(samples['baseline', key])
+              c = statistics.median(samples['candidate', key])
+              change = 100 * (c / b - 1)
+              # Hosted runners are noisy; reject material regressions only.
+              bad = c > 1.20 * b and c - b > 0.1
+              failed |= bad
+              lines.append(f'| {key[0]} | {key[1]} | {b:.3f} | {c:.3f} | {change:+.1f}% | {"FAIL" if bad else "PASS"} |')
+          report = '\n'.join(lines)
+          print(report)
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as f:
+              f.write(report + '\n')
+          if failed:
+              raise SystemExit('Material synthetic PM4 CPU regression')
+          PY
