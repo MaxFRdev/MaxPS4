@@ -1740,7 +1740,7 @@ const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTL
     // The pixel program's scalar loads read from the draw's table: not copied.
     const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
     scanner_.tableLoads = sites != scalarSites_.end() && !sites->second.table.empty() ? &sites->second.table : nullptr;
-    if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d, pixel)) {
+    if (scanCommands_ == commands && scanWrites_ == guestWrites_ && scanner_.sameDraw(d, pixel, hostView)) {
         ++scansReused;
         return scanner_.lastRanges();
     }

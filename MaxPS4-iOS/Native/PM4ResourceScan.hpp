@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <string>
 #include <map>
@@ -79,26 +80,34 @@ public:
         checkCode(d.vs);
         if (pixel) checkCode(d.ps);
         if (d.vsUserCount >= 2) checkCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32);
-        reads_.clear(); readBytes_.clear(); readsOverflow_ = false;
+        reads_.clear(); readBytes_.clear(); readsReusable_ = true;
         logging_ = true;
         const auto& found = scanDraw(d, pixel);
         logging_ = false;
         last_ = inputs(d, pixel);
         // A window around the draw's indices depends on all of them.
-        lastDraw_ = !indexBoundsUsed_ && !readsOverflow_;
+        lastDraw_ = !indexBoundsUsed_ && readsReusable_;
         return found;
     }
     // The last scan was of a draw with the same inputs (programs, user SGPRs,
     // first index, pixel inputs and scissor), and the guest bytes it read
     // (descriptors, tables, constants, the lanes' loads) and its programs'
     // first words are still the same: its results stand for this one. Reads
-    // them again, without interpreting anything.
-    bool sameDraw(const PM4Draw& d, bool pixel = true) {
+    // them again, without interpreting anything. A view can provide the same
+    // checked guest span directly, with the reader as a fallback.
+    using MemoryView = std::function<const void*(std::uint64_t, std::size_t)>;
+    bool sameDraw(const PM4Draw& d, bool pixel = true, const MemoryView& view = {}) {
         if (!lastDraw_ || !(last_ == inputs(d, pixel))) return false;
-        if (!sameCode(d.vs) || (pixel && !sameCode(d.ps))) return false;
-        if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32)) return false;
+        if (!sameCode(d.vs, view) || (pixel && !sameCode(d.ps, view))) return false;
+        if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, view)) return false;
         for (const auto& r : reads_) {
-            again_.resize(r.size);
+            if (r.read && view) {
+                if (const void* host = view(r.address, r.size)) {
+                    if (std::memcmp(host, readBytes_.data() + r.at, r.size) != 0) return false;
+                    continue;
+                }
+            }
+            if (again_.size() < r.size) again_.resize(r.size);
             const bool read = memory_.read(r.address, again_.data(), r.size);
             if (read != r.read || (read && std::memcmp(again_.data(), readBytes_.data() + r.at, r.size) != 0)) return false;
         }
@@ -146,37 +155,44 @@ private:
     }
     Inputs last_;
     bool lastDraw_ = false, indexBoundsUsed_ = false;
-    // What the last draw scan read through logged_, in order, a read that
-    // continues the previous one joining it, one that repeats it left out
-    // (instruction fetches only on a program's first scan: then decoded once
-    // in cache_); past the limits, not reusable.
+    // Reads through logged_, in order. Adjacent spans are merged and repeated
+    // reads of identical bytes are left out. A change during the scan or a
+    // full journal prevents reuse.
     struct Read { std::uint64_t address; std::uint32_t size, at; bool read; };
     std::vector<Read> reads_;
     std::vector<std::uint8_t> readBytes_, again_;
-    bool logging_ = false, readsOverflow_ = false;
+    bool logging_ = false, readsReusable_ = true;
     static constexpr std::size_t readsMax = 512, readBytesMax = 32u << 10;
     void noteRead(std::uint64_t address, const void* out, std::size_t size, bool read) {
-        if (readsOverflow_ || !size) return;
+        if (!readsReusable_ || !size) return;
         const auto* bytes = static_cast<const std::uint8_t*>(out);
-        if (readBytes_.size() + size > readBytesMax) { readsOverflow_ = true; return; }
+        if (size > readBytesMax - readBytes_.size()) { readsReusable_ = false; return; }
         if (!reads_.empty()) {
             auto& last = reads_.back();
-            if (read == last.read && address == last.address && size <= last.size) return; // a texel read again, lane after lane
+            if (read == last.read && address == last.address && size <= last.size) {
+                if (read && std::memcmp(bytes, readBytes_.data() + last.at, size) != 0) readsReusable_ = false;
+                return;
+            }
             if (read && last.read && address == last.address + last.size && last.at + last.size == readBytes_.size()) {
                 last.size += std::uint32_t(size);
                 readBytes_.insert(readBytes_.end(), bytes, bytes + size);
                 return;
             }
         }
-        if (reads_.size() == readsMax) { readsOverflow_ = true; return; }
+        if (reads_.size() == readsMax) { readsReusable_ = false; return; }
         reads_.push_back({address, std::uint32_t(size), std::uint32_t(readBytes_.size()), read});
         if (read) readBytes_.insert(readBytes_.end(), bytes, bytes + size);
     }
-    bool sameCode(std::uint64_t address) const {
+    bool sameCode(std::uint64_t address, const MemoryView& view) const {
         if (!address) return true;
-        std::array<std::uint32_t, 8> head{};
         const auto known = heads_.find(address);
-        return known != heads_.end() && memory_.read(address, head.data(), sizeof head) && known->second == head;
+        if (known == heads_.end()) return false;
+        if (view) {
+            if (const void* host = view(address, sizeof known->second))
+                return std::memcmp(host, known->second.data(), sizeof known->second) == 0;
+        }
+        std::array<std::uint32_t, 8> head{};
+        return memory_.read(address, head.data(), sizeof head) && known->second == head;
     }
     std::unordered_map<std::uint64_t, std::array<std::uint32_t, 8>> heads_;
     // Pixel programs' instructions the lane leaves out (gcnScanSkips), by

@@ -45,6 +45,32 @@ int main(int argc, char** argv) {
     for (unsigned k = 0; k < 16; ++k) d.psUser[k] = quadSgprs[k];
     d.psInputAddr = 2; d.indices = {0, 1, 2};
     d.scissor[2] = 16; d.scissor[3] = 8;
+    const PM4ResourceScanner::MemoryView arenaView = [&](std::uint64_t address, std::size_t size) -> const void* {
+        if (address < Arena::start || address - Arena::start > arena.bytes.size() ||
+            size > arena.bytes.size() - (address - Arena::start)) return nullptr;
+        return arena.bytes.data() + (address - Arena::start);
+    };
+    if (argc > 1 && std::strcmp(argv[1], "--benchmark-reuse") == 0) {
+        constexpr unsigned count = 250000;
+        PM4ResourceScanner scanner(arena.memory, true);
+        scanner.vertexExportsWanted = false;
+        scanner.scan(d);
+        const PM4ResourceScanner::MemoryView noView;
+        for (unsigned round = 0; round < 13; ++round) {
+            double us[2]{};
+            for (unsigned turn = 0; turn < 2; ++turn) {
+                const unsigned direct = (round + turn) % 2;
+                const auto& view = direct ? arenaView : noView;
+                unsigned hits = 0;
+                const auto start = std::chrono::steady_clock::now();
+                for (unsigned n = 0; n < count; ++n) hits += scanner.sameDraw(d, true, view);
+                us[direct] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count() / count;
+                assert(hits == count);
+            }
+            if (round) std::printf("RESOURCE REUSE: %.3f %.3f us/draw (copy, view)\n", us[0], us[1]);
+        }
+        return 0;
+    }
     const auto ranges = scanDrawResources(arena.memory, d);
     for (const auto& r : ranges) std::printf("range 0x%llx + 0x%llx\n", (unsigned long long)r.base, (unsigned long long)r.size);
     // VS: the V# table read by s_load (0x10c00, 16 bytes) and the 3 vertices it
@@ -68,17 +94,28 @@ int main(int argc, char** argv) {
     { // sameDraw: the last scan's inputs (programs, user SGPRs, first index,
       // pixel inputs, scissor) and the guest bytes it read, for a renderer
       // that reuses its results.
-        PM4ResourceScanner again(arena.memory);
+        unsigned reads = 0;
+        const GCNMemory memory{[&](std::uint64_t address, void* out, std::size_t size) {
+            ++reads;
+            return arena.memory.read(address, out, size);
+        }, arena.memory.write};
+        PM4ResourceScanner again(memory);
         assert(!again.sameDraw(d));
         const auto first = again.scan(d);
         assert(again.sameDraw(d) && again.lastRanges().size() == first.size());
+        reads = 0;
+        assert(again.sameDraw(d, true, arenaView) && reads == 0);
+        const PM4ResourceScanner::MemoryView partialView = [&](std::uint64_t address, std::size_t size) -> const void* {
+            return address == vertexTable ? nullptr : arenaView(address, size);
+        };
+        assert(again.sameDraw(d, true, partialView) && reads == 1);
         // Guest bytes it read changed in place (the game writes between two
         // draws): the V# the vertex program loads, the pixel program itself.
         for (const std::uint64_t at : {std::uint64_t(vertexTable), std::uint64_t(quadPS)}) {
             std::uint32_t word;
             std::memcpy(&word, arena.bytes.data() + (at - Arena::start), 4);
             arena.put(at, word ^ 0x10);
-            assert(!again.sameDraw(d));
+            assert(!again.sameDraw(d) && !again.sameDraw(d, true, arenaView));
             arena.put(at, word);
             assert(again.sameDraw(d));
         }
@@ -91,6 +128,36 @@ int main(int argc, char** argv) {
         PM4Dispatch none; none.program = computeCS; none.userCount = 0;
         again.scan(none);
         assert(!again.sameDraw(d)); // a dispatch's results replaced the draw's
+    }
+    {
+        // Two scalar loads of the same word can see different values while
+        // another guest thread writes. Such a scan cannot be reused.
+        Arena changing;
+        constexpr std::uint64_t vs = 0x10000, ps = 0x10400, data = 0x12000;
+        changing.code(vs, {0xbf810000});
+        changing.code(ps, {0xc0010100, 0xc0018100, 0xbf810000}); // s_load_dword s2/s3, s[0:1], 0
+        changing.put(data, 7);
+        bool changingRead = false;
+        unsigned reads = 0;
+        const GCNMemory memory{[&](std::uint64_t address, void* out, std::size_t size) {
+            if (!changing.memory.read(address, out, size)) return false;
+            if (changingRead && address == data && size == 4 && ++reads == 2) {
+                const std::uint32_t changed = 11;
+                std::memcpy(out, &changed, sizeof changed);
+            }
+            return true;
+        }, {}};
+        PM4Draw draw;
+        draw.vs = vs; draw.ps = ps; draw.psUserCount = 2; draw.psUser[0] = data;
+        PM4ResourceScanner scanner(memory);
+        scanner.scan(draw); // Warm the decoded code cache so the data reads are consecutive.
+        changingRead = true;
+        scanner.scan(draw);
+        const auto& loads = scanner.scalarLoads();
+        assert(loads.size() == 2 && loads[0].words[0] == 7 && loads[1].words[0] == 11);
+        assert(!scanner.sameDraw(draw));
+        scanner.scan(draw);
+        assert(scanner.sameDraw(draw));
     }
     { // Without its pixel program (a depth-only pipeline, no discard): the
       // vertex program's ranges alone, no T# or scalar load of the pixel one,
