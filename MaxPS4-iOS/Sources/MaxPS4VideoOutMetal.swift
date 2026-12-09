@@ -118,3 +118,39 @@ final class MaxPS4PresentationMeter: @unchecked Sendable {
         return sample
     }
 }
+
+// Owned by the session, not the view: pausing/recreating the view or emitting
+// a zero-FPS window must not erase the last measurable gameplay window.
+struct MaxPS4PresentationHistory {
+    private struct Window {
+        let sample: MaxPS4PresentationMeter.Sample
+        let time: TimeInterval
+    }
+    private var latest: Window?
+    private var lastActive: Window?
+
+    mutating func record(_ sample: MaxPS4PresentationMeter.Sample, at time: TimeInterval) {
+        guard time.isFinite, latest.map({ time >= $0.time }) ?? true else { return }
+        let window = Window(sample: sample, time: time)
+        latest = window
+        if sample.fps > 0, sample.p95Milliseconds != nil {
+            lastActive = window
+        }
+    }
+
+    func report(now: TimeInterval) -> String {
+        guard let latest else { return "Présentation Metal réelle : aucune mesure disponible\n" }
+        var text = line("Présentation Metal réelle (dernière fenêtre)", latest, now: now)
+        if let lastActive, latest.time != lastActive.time {
+            text += line("Présentation Metal réelle (dernière fenêtre active)", lastActive, now: now)
+        }
+        return text
+    }
+
+    private func line(_ label: String, _ window: Window, now: TimeInterval) -> String {
+        let p95 = window.sample.p95Milliseconds.map { String(format: "%.2f ms", $0) } ?? "n/d"
+        let age = max(0, now - window.time)
+        return label + String(format: " : %.1f images/s · p95 %@ · mesure il y a %.1f s\n",
+                              window.sample.fps, p95, age)
+    }
+}
