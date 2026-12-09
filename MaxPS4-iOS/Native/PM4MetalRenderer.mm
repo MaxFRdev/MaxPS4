@@ -536,24 +536,49 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
 }
 
 // One program draws with many render states (targets, blends, depth): each
-// state is a pipeline, but the program's translation is the same.
+// state is a pipeline, but the program's translation is the same. Its user
+// SGPRs only matter where the translation read them (userRead: the fetch
+// shader's address): CoD's draws change the others (constant buffers,
+// tables) all the time, and of 1302 translations, 5 were found here.
 GCNTranslation PM4MetalRenderer::translateCached(std::uint64_t address, const GCNTranslateOptions& options) {
     std::string key(reinterpret_cast<const char*>(&address), sizeof address);
     const std::uint32_t flags[3] = {std::uint32_t(options.stage), options.userCount, options.directLoads};
     key.append(reinterpret_cast<const char*>(flags), sizeof flags);
-    key.append(reinterpret_cast<const char*>(options.userData), sizeof options.userData);
     key += options.name;
     // The program's memory may hold another program later (a level loaded):
-    // its first words are part of the key.
-    std::uint32_t words[8] = {};
-    for (unsigned k = 0; k < 8 && code_.read(address + 4 * k, &words[k], 4); ++k) {}
+    // its first words are part of the key, and a called program's are kept.
+    auto head = [&](std::uint64_t at, std::uint32_t (&words)[8]) {
+        for (unsigned k = 0; k < 8; ++k) words[k] = 0;
+        for (unsigned k = 0; k < 8 && code_.read(at + 4 * k, &words[k], 4); ++k) {}
+    };
+    std::uint32_t words[8];
+    head(address, words);
     key.append(reinterpret_cast<const char*>(words), sizeof words);
-    const auto found = translations_.find(key);
-    if (found != translations_.end()) { ++translationsReused; return found->second; }
+    // The words at each target of a pair of user SGPRs the translation read.
+    auto callees = [&](std::uint32_t read) {
+        std::vector<std::uint32_t> out;
+        for (unsigned k = 0; k + 1 < 16; ++k)
+            if ((read >> k & 3) == 3) {
+                head(std::uint64_t(options.userData[k]) | std::uint64_t(options.userData[k + 1]) << 32, words);
+                out.insert(out.end(), words, words + 8);
+                ++k;
+            }
+        return out;
+    };
+    auto& kept = translations_[key];
+    for (const auto& entry : kept) {
+        bool same = true;
+        for (unsigned k = 0; k < 16 && same; ++k)
+            if ((entry.made.userRead >> k & 1) && options.userData[k] != entry.user[k]) same = false;
+        if (same && entry.made.userRead && callees(entry.made.userRead) != entry.callees) same = false;
+        if (same) { ++translationsReused; return entry.made; }
+    }
     GCNTranslation made = translateGCN(code_, address, options);
+    Translated entry{made, {}, callees(made.userRead)};
+    std::copy(options.userData, options.userData + 16, entry.user);
     if (translationBytes_ > (48u << 20)) { translations_.clear(); translationBytes_ = 0; }
     translationBytes_ += made.source.size() + key.size();
-    translations_.emplace(std::move(key), made);
+    translations_[key].push_back(std::move(entry));
     return made;
 }
 

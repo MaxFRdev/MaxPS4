@@ -138,6 +138,11 @@ int main(int argc, char** argv) {
     GCNTranslateOptions below = fetch; below.name = "vs_fetch_below"; below.userData[0] = std::uint32_t(fetchShaderBelow);
     const auto fetchedBelow = translateGCN(arena.memory, fetchVS, below);
     assert(fetchedBelow && fetchedBelow.position && fetchedBelow.params == 1);
+    // The translation depends on the call's user SGPRs alone (s[0:1]): the
+    // others (here the vertex table) leave it unchanged (translateCached).
+    assert(fetched.userRead == 3u && fetchedBelow.userRead == 3u);
+    GCNTranslateOptions otherTable = fetch; otherTable.userData[2] = 0x12345678u; otherTable.userData[3] = 9;
+    assert(translateGCN(arena.memory, fetchVS, otherTable).source == fetched.source);
     // With a loop the dispatcher stays; straight, a call to a fetch shader
     // above or below the VS runs its blocks in order, without the loop.
     assert(fetched.source.find("while (running)") != std::string::npos);

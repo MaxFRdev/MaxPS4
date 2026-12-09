@@ -347,8 +347,10 @@ private:
     struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
-    // Translations by program and options (translationKey); emptied past 48 MB.
-    std::map<std::string, GCNTranslation> translations_;
+    // Translations by program and options (translateCached), each with the
+    // user SGPRs it read and its callees' first words; emptied past 48 MB.
+    struct Translated { GCNTranslation made; std::uint32_t user[16]; std::vector<std::uint32_t> callees; };
+    std::map<std::string, std::vector<Translated>> translations_;
     std::size_t translationBytes_ = 0;
     GCNTranslation translateCached(std::uint64_t address, const GCNTranslateOptions& options);
     // Translation time spent in the current 16 ms window (asyncPipelines).

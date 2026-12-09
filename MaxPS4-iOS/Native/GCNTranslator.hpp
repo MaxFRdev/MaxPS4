@@ -17,12 +17,14 @@
 // enabled thread group ids, in L.user; thread ids in v0-v2.
 #include "GCNDecoder.hpp"
 #include "GCNInterpreter.hpp"
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -58,6 +60,9 @@ struct GCNTranslation {
     // draw's table of scalar values (address, then words: gcn_site_hit).
     std::vector<GCNScalarSite> sites;
     std::uint32_t siteWords = 0;
+    // The user SGPRs (bit N: s[N]) the translation read: s_swappc_b64 targets.
+    // The rest of userData does not change it (a cache's key leaves them out).
+    std::uint32_t userRead = 0;
     explicit operator bool() const { return error.empty(); }
 };
 
@@ -157,7 +162,8 @@ private:
                 }
                 if (i.encoding == GCNEncoding::sop1 && i.opcode == 33) { // s_swappc_b64
                     const unsigned src = i.word0 & 0xff;
-                    if (src + 1 >= options_.userCount) return fail("s_swappc_b64 target not in user SGPRs");
+                    if (src + 1 >= std::min(options_.userCount, 16u)) return fail("s_swappc_b64 target not in user SGPRs");
+                    out_.userRead |= 3u << src;
                     const std::uint64_t t = std::uint64_t(options_.userData[src]) | std::uint64_t(options_.userData[src + 1]) << 32;
                     calls_[pc] = t; leaders_.insert(t); work.push_back(t); leaders_.insert(next); work.push_back(next);
                     break;
@@ -2121,107 +2127,135 @@ inline std::string gcnNativeOnlyMetal(std::string source) {
 // inline) the entry points reach, directly or through others, and drops the
 // rest and the comments. Source it cannot parse comes back unchanged.
 inline std::string gcnPruneMetal(const std::string& in) {
+    // Pruning ran on the game's submission thread for each new pipeline,
+    // twice (both stages), over the whole prelude: 1.7 ms of 2.6 for CoD's
+    // programs on a desktop, about two thirds of its translation time. The
+    // text between slashes is copied in runs, words are tested with a table
+    // and looked up as views, and names are numbered (same output as before).
     std::string s;
     s.reserve(in.size());
-    for (std::size_t i = 0; i < in.size();) {
-        if (in[i] == '/' && i + 1 < in.size() && in[i + 1] == '/') {
+    const std::size_t total = in.size();
+    for (std::size_t i = 0; i < total;) {
+        const void* slash = std::memchr(in.data() + i, '/', total - i);
+        const std::size_t to = slash ? std::size_t(static_cast<const char*>(slash) - in.data()) : total;
+        s.append(in, i, to - i);
+        i = to;
+        if (i == total) break;
+        if (i + 1 < total && in[i + 1] == '/') {
             std::size_t e = in.find('\n', i);
-            if (e == std::string::npos) e = in.size();
+            if (e == std::string::npos) e = total;
             // A comment ending in a backslash continues: kept as it is.
             if (in[e - 1] == '\\') s.append(in, i, e - i);
             i = e;
-        } else if (in[i] == '/' && i + 1 < in.size() && in[i + 1] == '*') {
+        } else if (i + 1 < total && in[i + 1] == '*') {
             const std::size_t e = in.find("*/", i + 2);
             if (e == std::string::npos) return in;
             s += ' ';
             i = e + 2;
         } else s += in[i++];
     }
-    auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; };
+    static const std::array<bool, 256> wordChars = [] {
+        std::array<bool, 256> t{};
+        for (int c = 0; c < 256; ++c) t[c] = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        return t;
+    }();
+    auto word = [](char c) { return wordChars[static_cast<unsigned char>(c)]; };
     const std::size_t n = s.size();
+    const char* const p = s.data();
     // Skips a preprocessor line (with its continuations) starting at i.
     auto directiveEnd = [&](std::size_t i) {
         for (;;) {
             std::size_t e = s.find('\n', i);
             if (e == std::string::npos) return n;
-            if (e == 0 || s[e - 1] != '\\') return e;
+            if (e == 0 || p[e - 1] != '\\') return e;
             i = e + 1;
         }
     };
     auto lineStart = [&](std::size_t i) {
-        while (i > 0 && (s[i - 1] == ' ' || s[i - 1] == '\t')) --i;
-        return i == 0 || s[i - 1] == '\n';
+        while (i > 0 && (p[i - 1] == ' ' || p[i - 1] == '\t')) --i;
+        return i == 0 || p[i - 1] == '\n';
     };
-    struct Def { std::string name; std::size_t begin, body, end; };
-    const std::string outline = "__attribute__((noinline)) ";
+    auto at = [&](std::size_t i, std::string_view text) { return n - i >= text.size() && std::memcmp(p + i, text.data(), text.size()) == 0; };
+    constexpr std::string_view outline = "__attribute__((noinline)) ";
+    struct Def { std::size_t name, begin, body, end; };
     std::vector<Def> defs;
+    std::unordered_map<std::string_view, std::size_t> ids;
+    std::vector<std::vector<std::size_t>> byName;
+    std::uint64_t lengths = 0;      // bit L: a name of L characters (63: longer)
+    std::array<bool, 256> firsts{}; // a name's first character
     int depth = 0;
     for (std::size_t i = 0; i < n;) {
-        const char c = s[i];
+        const char c = p[i];
         if (c == '#' && lineStart(i)) { i = directiveEnd(i); continue; }
         if (c == '{') ++depth;
         else if (c == '}') { if (--depth < 0) return in; }
-        else if (depth == 0 && (s.compare(i, 7, "GCN_FN ") == 0 || s.compare(i, 7, "inline ") == 0 || s.compare(i, outline.size(), outline) == 0 ||
-                                s.compare(i, 12, "GCN_OUTLINE ") == 0) &&
-                 (i == 0 || !word(s[i - 1]))) {
+        else if (depth == 0 && (c == 'G' || c == 'i' || c == '_') && (i == 0 || !word(p[i - 1])) &&
+                 (at(i, "GCN_FN ") || at(i, "inline ") || at(i, outline) || at(i, "GCN_OUTLINE "))) {
             // An out-of-line definition: its name follows the attribute's parentheses.
-            const std::size_t from = s.compare(i, outline.size(), outline) == 0 ? i + outline.size() : i;
+            const std::size_t from = at(i, outline) ? i + outline.size() : i;
             const std::size_t open = s.find('(', from);
             if (open == std::string::npos) return in;
             std::size_t last = open;
-            while (last > from && !word(s[last - 1])) --last;
+            while (last > from && !word(p[last - 1])) --last;
             std::size_t first = last;
-            while (first > from && word(s[first - 1])) --first;
+            while (first > from && word(p[first - 1])) --first;
             if (first == last) return in;
             std::size_t j = open;
             int inner = 0;
             for (; j < n; ++j) {
-                if (s[j] == '#' && lineStart(j)) { j = directiveEnd(j); if (j == n) break; continue; }
-                if (s[j] == ';' && inner == 0) break;
-                if (s[j] == '{') ++inner;
-                else if (s[j] == '}' && --inner == 0) break;
+                if (p[j] == '#' && lineStart(j)) { j = directiveEnd(j); if (j == n) break; continue; }
+                if (p[j] == ';' && inner == 0) break;
+                if (p[j] == '{') ++inner;
+                else if (p[j] == '}' && --inner == 0) break;
             }
             if (j >= n) return in;
-            defs.push_back({s.substr(first, last - first), i, last, j + 1});
+            const std::string_view name(p + first, last - first);
+            const auto [known, added] = ids.emplace(name, byName.size());
+            if (added) {
+                byName.emplace_back();
+                lengths |= std::uint64_t(1) << std::min<std::size_t>(name.size(), 63);
+                firsts[static_cast<unsigned char>(name[0])] = true;
+            }
+            byName[known->second].push_back(defs.size());
+            defs.push_back({known->second, i, last, j + 1});
             i = j + 1;
             continue;
         }
         ++i;
     }
     if (depth != 0 || defs.empty()) return in;
-    std::unordered_map<std::string, std::vector<std::size_t>> byName;
-    for (std::size_t k = 0; k < defs.size(); ++k) byName[defs[k].name].push_back(k);
-    std::vector<std::string> work;
-    std::unordered_set<std::string> kept;
+    std::vector<std::size_t> work;
+    std::vector<char> kept(byName.size(), 0);
     auto scan = [&](std::size_t from, std::size_t to) {
         for (std::size_t i = from; i < to;) {
-            if (!word(s[i])) { ++i; continue; }
+            if (!word(p[i])) { ++i; continue; }
             std::size_t e = i;
-            while (e < to && word(s[e])) ++e;
-            if (!std::isdigit(static_cast<unsigned char>(s[i]))) {
-                std::string id = s.substr(i, e - i);
-                if (byName.count(id) && kept.insert(id).second) work.push_back(std::move(id));
+            while (e < to && word(p[e])) ++e;
+            if (!(p[i] >= '0' && p[i] <= '9') && firsts[static_cast<unsigned char>(p[i])] &&
+                (lengths >> std::min<std::size_t>(e - i, 63) & 1)) {
+                const auto found = ids.find(std::string_view(p + i, e - i));
+                if (found != ids.end() && !kept[found->second]) { kept[found->second] = 1; work.push_back(found->second); }
             }
             i = e;
         }
     };
-    std::size_t at = 0;
-    for (const auto& d : defs) { scan(at, d.begin); at = d.end; }
-    scan(at, n);
+    std::size_t from = 0;
+    for (const auto& d : defs) { scan(from, d.begin); from = d.end; }
+    scan(from, n);
     while (!work.empty()) {
-        const std::string name = std::move(work.back());
+        const std::size_t name = work.back();
         work.pop_back();
         for (std::size_t k : byName[name]) scan(defs[k].body, defs[k].end);
     }
     std::string out;
     out.reserve(n);
-    at = 0;
+    from = 0;
     for (const auto& d : defs) {
-        if (kept.count(d.name)) continue;
-        out.append(s, at, d.begin - at);
-        at = d.end;
+        if (kept[d.name]) continue;
+        out.append(s, from, d.begin - from);
+        from = d.end;
     }
-    out.append(s, at, n - at);
+    out.append(s, from, n - from);
     return out;
 }
 } // namespace maxps4::gpu
