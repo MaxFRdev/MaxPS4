@@ -114,7 +114,11 @@ public:
         submit_stage_.store(2, std::memory_order_relaxed);
         if (!valid(port)) return error(11);
         if (index < 0 || size_t(index) >= buffers_.size() || !buffers_[size_t(index)].used) return error(10);
-        if (mode != 1) return error(6);
+        // SceVideoOutFlipMode 1-6: vsync, hsync, window, vsync multi (1, 2),
+        // hsync and vsync. The host paces presentation on its own refresh, so
+        // each shows at the next one, as vsync (Sleeping Dogs flips in another
+        // mode and kept 0 images).
+        if (mode < 1 || mode > 6) return error(6);
         if (frame_.ticket && (!replace || taken_)) return error(0x12);
         if (next_frame_ == UINT64_MAX) return error(0x17);
         const auto& buffer = buffers_[size_t(index)]; const auto& attr = groups_[buffer.group].attribute;
