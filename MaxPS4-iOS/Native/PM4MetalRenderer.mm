@@ -2160,16 +2160,29 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             descriptors[found++] = t;
         }
         nativeBound_ = found; nativeFiltered_ = filtered;
-        bool same = lastNative_.arguments && lastNative_.commands == commands && lastNative_.enabled == enabled;
-        for (unsigned k = 0; k < slotsMax && same; ++k)
-            same = lastNative_.images[k] == images[k] && lastNative_.samplers[k] == samplers[k] &&
-                   lastNative_.descriptors[k] == descriptors[k] && lastNative_.samplerWords[k] == samplerWords[k];
-        if (same) {
+        if (encoder != usedEncoder_) { usedEncoder_ = encoder; usedTextures_.clear(); }
+        auto use = [&](id<MTLTexture> image) {
+            if (image && usedTextures_.insert((__bridge const void*)image).second)
+                [encoder useResource:image usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+        };
+        if (commands != nativeBindingsOwner_) { nativeBindings_.clear(); nativeBindingLast_ = nativeBindingNext_ = 0; nativeBindingsOwner_ = commands; }
+        auto holds = [&](const NativeBinding& b) {
+            if (!b.arguments || b.enabled != enabled) return false;
+            for (unsigned k = 0; k < found; ++k)
+                if (b.images[k] != images[k] || b.samplers[k] != samplers[k] || b.descriptors[k] != descriptors[k] || b.samplerWords[k] != samplerWords[k])
+                    return false;
+            return true;
+        };
+        const NativeBinding* kept = nullptr;
+        if (nativeBindingLast_ < nativeBindings_.size() && holds(nativeBindings_[nativeBindingLast_])) kept = &nativeBindings_[nativeBindingLast_];
+        for (std::size_t k = 0; !kept && k < nativeBindings_.size(); ++k)
+            if (holds(nativeBindings_[k])) { kept = &nativeBindings_[k]; nativeBindingLast_ = k; }
+        if (kept) {
             ++nativeArgumentsShared;
-            for (unsigned k = 0; k < slotsMax; ++k)
-                if (images[k]) [encoder useResource:images[k] usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
-            [encoder setVertexBuffer:lastNative_.arguments offset:0 atIndex:3];
-            if (pixel) [encoder setFragmentBuffer:lastNative_.arguments offset:0 atIndex:3];
+            lastNative_ = *kept;
+            for (unsigned k = 0; k < found; ++k) use(images[k]);
+            [encoder setVertexBuffer:kept->arguments offset:0 atIndex:3];
+            if (pixel) [encoder setFragmentBuffer:kept->arguments offset:0 atIndex:3];
             if (found) ++nativeDraws;
             nativeViews += found;
         } else {
@@ -2178,11 +2191,13 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 if (!batching_) endPass(encoder, commands);
                 return fail("native texture arguments");
             }
-            lastNative_.arguments = arguments; lastNative_.commands = commands; lastNative_.enabled = enabled;
+            lastNative_.arguments = arguments; lastNative_.enabled = enabled;
             for (unsigned k = 0; k < slotsMax; ++k) {
                 lastNative_.images[k] = images[k]; lastNative_.samplers[k] = samplers[k];
                 lastNative_.descriptors[k] = descriptors[k]; lastNative_.samplerWords[k] = samplerWords[k];
             }
+            if (nativeBindings_.size() < nativeBindingsMax) { nativeBindingLast_ = nativeBindings_.size(); nativeBindings_.push_back(lastNative_); }
+            else { nativeBindingLast_ = nativeBindingNext_; nativeBindings_[nativeBindingNext_] = lastNative_; nativeBindingNext_ = (nativeBindingNext_ + 1) % nativeBindingsMax; }
             [nativeArguments_ setArgumentBuffer:arguments offset:0];
             *static_cast<std::uint32_t*>([nativeArguments_ constantDataAtIndex:1]) = enabled;
             static const NSUInteger fields[slotsMax] = {0, 4, 7, 16, 21, 26, 31, 36}, samplerFields[slotsMax] = {10, 11, 12, 19, 24, 29, 34, 39},
@@ -2198,7 +2213,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 std::memcpy([nativeArguments_ constantDataAtIndex:wordFields[k]], samplerWords[k].data(), 16);
                 std::memcpy([nativeArguments_ constantDataAtIndex:low], descriptors[k].data(), 16);
                 std::memcpy([nativeArguments_ constantDataAtIndex:low + 1], descriptors[k].data() + 4, 16);
-                if (images[k]) [encoder useResource:images[k] usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
+                use(images[k]);
             }
             [encoder setVertexBuffer:arguments offset:0 atIndex:3];
             if (pixel) [encoder setFragmentBuffer:arguments offset:0 atIndex:3];

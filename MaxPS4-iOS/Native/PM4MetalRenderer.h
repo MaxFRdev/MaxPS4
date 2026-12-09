@@ -41,6 +41,7 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <vector>
 #include <algorithm>
 
@@ -240,7 +241,7 @@ public:
     unsigned lastRanges = 0; // memory ranges copied for the last draw (copy mode)
     unsigned renderPasses = 0;
     unsigned buffersBuilt = 0, buffersReused = 0;
-    unsigned nativeArgumentsShared = 0; // draws reusing the previous draw's native argument buffer
+    unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
@@ -675,8 +676,10 @@ private:
     // (unorm or float only), and its bytes per pixel; Invalid when none.
     MTLPixelFormat nativeFormat(unsigned dfmt, unsigned nfmt, unsigned& pixelBytes) const;
     unsigned nativeBound_ = 0, nativeFiltered_ = 0; // Of the draw being encoded.
-    // The last native argument buffer and what it holds: consecutive draws
-    // binding the same textures in one command buffer share it.
+    // Native argument buffers of this command buffer and what they hold:
+    // draws binding the same textures share one, consecutive or not (a
+    // material's draws between other passes), up to nativeBindingsMax, the
+    // one used last tried first.
     struct NativeBinding {
         id<MTLTexture> images[8] = {};
         id<MTLSamplerState> samplers[8] = {};
@@ -684,8 +687,15 @@ private:
         std::array<std::uint32_t, 4> samplerWords[8] = {};
         unsigned enabled = 0;
         id<MTLBuffer> arguments = nil;
-        id<MTLCommandBuffer> commands = nil;
-    } lastNative_;
+    } lastNative_; // the one the last draw bound (the report's screen-pass probe reads it)
+    static constexpr std::size_t nativeBindingsMax = 64;
+    std::vector<NativeBinding> nativeBindings_;
+    std::size_t nativeBindingLast_ = 0, nativeBindingNext_ = 0;
+    id<MTLCommandBuffer> nativeBindingsOwner_ = nil;
+    // Textures given to useResource in the encoder `usedEncoder_` (held, so
+    // that a later encoder never has its address): once per encoder is enough.
+    id<MTLRenderCommandEncoder> usedEncoder_ = nil;
+    std::unordered_set<const void*> usedTextures_;
     std::map<std::uint64_t, int> fillPrograms_;
     std::map<std::uint32_t, id<MTLBuffer>> fills_; // Immutable, by fill value.
     id<MTLCommandBuffer> sharedOwner_ = nil;
