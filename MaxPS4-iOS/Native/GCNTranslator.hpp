@@ -2160,6 +2160,12 @@ inline std::string gcnPruneMetal(const std::string& in) {
         return t;
     }();
     auto word = [](char c) { return wordChars[static_cast<unsigned char>(c)]; };
+    // The characters a definition's extent depends on.
+    static const std::array<bool, 256> bodyChars = [] {
+        std::array<bool, 256> t{};
+        for (const char c : {'#', ';', '{', '}'}) t[static_cast<unsigned char>(c)] = true;
+        return t;
+    }();
     const std::size_t n = s.size();
     const char* const p = s.data();
     // Skips a preprocessor line (with its continuations) starting at i.
@@ -2203,6 +2209,8 @@ inline std::string gcnPruneMetal(const std::string& in) {
             std::size_t j = open;
             int inner = 0;
             for (; j < n; ++j) {
+                while (j < n && !bodyChars[static_cast<unsigned char>(p[j])]) ++j;
+                if (j == n) break;
                 if (p[j] == '#' && lineStart(j)) { j = directiveEnd(j); if (j == n) break; continue; }
                 if (p[j] == ';' && inner == 0) break;
                 if (p[j] == '{') ++inner;
