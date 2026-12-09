@@ -28,7 +28,9 @@ int main() {
     assert(threads.lock(m, 1) == ok && memory.read(m, wire, 8) && get_le(wire, 8) > 2);
     assert(threads.lock(m, 1) == deadlk && threads.trylock(m, 1) == busy);
     assert(threads.trylock(adaptive, 1) == ok && threads.unlock(adaptive, 1) == ok);
-    assert(threads.lock(data + 1, 1) == fault && threads.lock(UINT64_MAX - 7, 1) == fault);
+    // An unaligned static initializer works as on the PS4; an unmapped slot faults.
+    assert(memory.write(data + 4, zero, 8) && threads.lock(data + 4, 1) == ok && threads.unlock(data + 4, 1) == ok);
+    assert(threads.lock(UINT64_MAX - 7, 1) == fault);
     assert(threads.lock(m, 99) == inval);
     const uint64_t a = threads.attach(), b = threads.attach();
     assert(a && b);
