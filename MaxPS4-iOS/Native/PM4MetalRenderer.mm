@@ -1951,6 +1951,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             // An unreadable range stays zero rather than exposing anything else.
             Stopwatch watch{copyMs};
             copyGuest(ranges[k].base, bytes + drawState.ranges[3 * k + 2], ranges[k].size);
+            copiedBytes += ranges[k].size; ++copiedRanges;
         }
         if (reuse) ++copiesReused;
         else if (total) {

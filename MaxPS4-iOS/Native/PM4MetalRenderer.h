@@ -245,6 +245,7 @@ public:
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
+    std::uint64_t copiedBytes = 0, copiedRanges = 0; // guest bytes and ranges copied into draws' buffers
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
     unsigned scansWithoutPixel = 0; // draws scanned without their pixel program (no fragment function)
