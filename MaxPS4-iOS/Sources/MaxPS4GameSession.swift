@@ -119,18 +119,14 @@ final class MaxPS4GameSource: @unchecked Sendable {
     private var inputEngine: OpaquePointer?
     private var displayed = 0 // VideoOut acknowledgements, not drawable presentations.
     private let presentationStatsLock = NSLock()
-    private var actualPresentation: (sample: MaxPS4PresentationMeter.Sample, time: TimeInterval)?
+    private var presentationHistory = MaxPS4PresentationHistory()
     func recordPresentation(_ sample: MaxPS4PresentationMeter.Sample, at time: TimeInterval) {
         presentationStatsLock.lock(); defer { presentationStatsLock.unlock() }
-        actualPresentation = (sample, time)
+        presentationHistory.record(sample, at: time)
     }
     private func presentationStats() -> String {
         presentationStatsLock.lock(); defer { presentationStatsLock.unlock() }
-        guard let actualPresentation else { return "Présentation Metal réelle : aucune mesure disponible\n" }
-        let p95 = actualPresentation.sample.p95Milliseconds.map { String(format: "%.2f ms", $0) } ?? "n/d"
-        let age = max(0, ProcessInfo.processInfo.systemUptime - actualPresentation.time)
-        return String(format: "Présentation Metal réelle : %.1f images/s · p95 %@ · dernière mesure il y a %.1f s\n",
-                      actualPresentation.sample.fps, p95, age)
+        return presentationHistory.report(now: ProcessInfo.processInfo.systemUptime)
     }
     private var blankFlips = 0
     private var started: TimeInterval?
