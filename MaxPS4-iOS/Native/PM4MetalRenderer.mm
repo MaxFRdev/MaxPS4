@@ -291,7 +291,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     if (native_ && nativeSamplesOnly) vertexSource = gcnNativeOnlyMetal(std::move(vertexSource));
     // Only the functions the program reaches: Metal compiles all of them.
     mslBytes += vertexSource.size() + source.size();
-    vertexSource = gcnPruneMetal(gcnOutlineMetal(std::move(vertexSource), outline));
+    vertexSource = pruneVertex(gcnOutlineMetal(std::move(vertexSource), outline));
     if (fragment) source = gcnPruneMetal(gcnOutlineMetal(std::move(source), outline));
     mslPrunedBytes += vertexSource.size() + source.size();
     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
@@ -580,6 +580,25 @@ GCNTranslation PM4MetalRenderer::translateCached(std::uint64_t address, const GC
     translationBytes_ += made.source.size() + key.size();
     translations_[key].push_back(std::move(entry));
     return made;
+}
+
+std::string PM4MetalRenderer::pruneVertex(std::string source) {
+    // A second hash, eight bytes at a time.
+    std::uint64_t mixed = 0xcbf29ce484222325ull;
+    std::size_t at = 0;
+    for (std::uint64_t word; at + 8 <= source.size(); at += 8) {
+        std::memcpy(&word, source.data() + at, 8);
+        mixed = (mixed ^ word) * 0x100000001b3ull; mixed ^= mixed >> 29;
+    }
+    for (; at < source.size(); ++at) mixed = (mixed ^ static_cast<unsigned char>(source[at])) * 0x100000001b3ull;
+    const auto key = std::make_tuple(std::hash<std::string>{}(source), mixed, source.size());
+    const auto found = prunedVertex_.find(key);
+    if (found != prunedVertex_.end()) return found->second;
+    std::string pruned = gcnPruneMetal(source);
+    if (prunedVertexBytes_ > (16u << 20)) { prunedVertex_.clear(); prunedVertexBytes_ = 0; }
+    prunedVertexBytes_ += pruned.size();
+    prunedVertex_.emplace(key, pruned);
+    return pruned;
 }
 
 // The words of a program, to study a slow pipeline: up to the first

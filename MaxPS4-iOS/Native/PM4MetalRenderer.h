@@ -353,6 +353,12 @@ private:
     std::map<std::string, std::vector<Translated>> translations_;
     std::size_t translationBytes_ = 0;
     GCNTranslation translateCached(std::uint64_t address, const GCNTranslateOptions& options);
+    // Pruned vertex sources by two hashes and the size of the unpruned text:
+    // a vertex program drawn with many pixel programs was pruned for each
+    // pipeline (CoD: 145 vertex sources for about 650 pipelines). Emptied past 16 MB.
+    std::map<std::tuple<std::size_t, std::uint64_t, std::size_t>, std::string> prunedVertex_;
+    std::size_t prunedVertexBytes_ = 0;
+    std::string pruneVertex(std::string source);
     // Translation time spent in the current 16 ms window (asyncPipelines).
     std::chrono::steady_clock::time_point translateWindow_{};
     double translateWindowMs_ = 0;
