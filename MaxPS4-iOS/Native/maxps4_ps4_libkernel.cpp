@@ -3097,20 +3097,54 @@ int64_t PS4Libkernel::close(int32_t fd) {
     // Never retry close after EINTR: the host descriptor may already be released.
     return ::close(host) == 0 ? 0 : kernel_error(host_error(errno));
 }
+// A PS4 read or write has no size limit of its own: games read whole archives
+// (Sleeping Dogs: 20 MB of shaders) in one call. The host transfer goes through
+// a bounded buffer, transfer_limit bytes at a time. A short host transfer ends
+// the call; an error after some bytes moved returns the count, as POSIX does.
+int64_t PS4Libkernel::transfer_in(int fd, uint64_t guest, size_t count, int64_t offset) {
+    std::vector<uint8_t> buffer(std::min(count, transfer_limit)); // Before advancing the offset.
+    size_t done = 0;
+    while (done < count) {
+        const size_t part = std::min(count - done, transfer_limit);
+        ssize_t got;
+        do {
+            got = offset < 0 ? ::read(fd, buffer.data(), part) :
+                ::pread(fd, buffer.data(), part, off_t(offset + int64_t(done)));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) return done ? int64_t(done) : kernel_error(host_error(errno));
+        if (got && !memory_.write(guest + done, buffer.data(), size_t(got)))
+            return done ? int64_t(done) : kernel_error(fault);
+        done += size_t(got);
+        if (size_t(got) < part) break;
+    }
+    return int64_t(done);
+}
+int64_t PS4Libkernel::transfer_out(int fd, uint64_t guest, size_t count, int64_t offset) {
+    std::vector<uint8_t> buffer(std::min(count, transfer_limit));
+    size_t done = 0;
+    while (done < count) {
+        const size_t part = std::min(count - done, transfer_limit);
+        if (!memory_.read(guest + done, buffer.data(), part)) return done ? int64_t(done) : kernel_error(fault);
+        ssize_t put;
+        do {
+            put = offset < 0 ? ::write(fd, buffer.data(), part) :
+                ::pwrite(fd, buffer.data(), part, off_t(offset + int64_t(done)));
+        } while (put < 0 && errno == EINTR);
+        if (put < 0) return done ? int64_t(done) : kernel_error(host_error(errno));
+        done += size_t(put);
+        if (size_t(put) < part) break;
+    }
+    return int64_t(done);
+}
 int64_t PS4Libkernel::read(const PS4KernelCall& c) {
     File* f = file(signed32(c.rdi));
     if (!f || !f->readable) return kernel_error(badf);
-    if (c.rdx > transfer_limit) return kernel_error(inval);
+    if (c.rdx > uint64_t(INT64_MAX)) return kernel_error(inval);
     const size_t count = size_t(c.rdx);
     if (count && !writable(c.rsi, count)) return kernel_error(fault);
     if (f->directory) return kernel_error(isdir);
     if (!count) return 0;
-    std::vector<uint8_t> buffer(count); // Allocate before advancing file offset.
-    ssize_t got;
-    do { got = ::read(f->fd, buffer.data(), count); } while (got < 0 && errno == EINTR);
-    if (got < 0) return kernel_error(host_error(errno));
-    if (got && !memory_.write(c.rsi, buffer.data(), size_t(got))) return kernel_error(fault);
-    return got;
+    return transfer_in(f->fd, c.rsi, count, -1);
 }
 int64_t PS4Libkernel::lseek(const PS4KernelCall& c) {
     File* f = file(signed32(c.rdi));
@@ -3185,13 +3219,15 @@ int64_t PS4Libkernel::file_service(PS4KernelService service, const PS4KernelCall
     // write(fd, buffer, count) and pwrite(fd, buffer, count, offset). The
     // game's stdout and stderr (1, 2) go to the engine's standard error.
     case S::write: case S::pwrite: {
-        if (c.rdx > transfer_limit) return kernel_error(inval);
+        if (c.rdx > uint64_t(INT64_MAX)) return kernel_error(inval);
         if (service == S::pwrite && signed64(c.rcx) < 0) return kernel_error(inval);
         const size_t count = size_t(c.rdx);
-        std::vector<uint8_t> buffer(count);
-        if (count && !memory_.read(c.rsi, buffer.data(), count)) return kernel_error(fault);
         const int32_t fd = signed32(c.rdi);
         if ((fd == 1 || fd == 2) && service == S::write) {
+            // Console output stays one bounded copy.
+            if (count > transfer_limit) return kernel_error(inval);
+            std::vector<uint8_t> buffer(count);
+            if (count && !memory_.read(c.rsi, buffer.data(), count)) return kernel_error(fault);
             if (count) std::fwrite(buffer.data(), 1, count, stderr);
             // The last bytes, for the session report: a game's own message
             // usually says why it stops.
@@ -3202,27 +3238,19 @@ int64_t PS4Libkernel::file_service(PS4KernelService service, const PS4KernelCall
         File* f = file(fd);
         if (!f || !f->writable) return kernel_error(badf);
         if (f->directory) return kernel_error(isdir);
-        ssize_t put;
-        do {
-            put = service == S::write ? ::write(f->fd, buffer.data(), count) :
-                ::pwrite(f->fd, buffer.data(), count, off_t(signed64(c.rcx)));
-        } while (put < 0 && errno == EINTR);
-        return put < 0 ? kernel_error(host_error(errno)) : int64_t(put);
+        if (!count) return 0;
+        return transfer_out(f->fd, c.rsi, count, service == S::write ? -1 : signed64(c.rcx));
     }
     // pread(fd, buffer, count, offset).
     case S::pread: {
         File* f = file(signed32(c.rdi));
         if (!f || !f->readable) return kernel_error(badf);
-        if (c.rdx > transfer_limit || signed64(c.rcx) < 0) return kernel_error(inval);
+        if (c.rdx > uint64_t(INT64_MAX) || signed64(c.rcx) < 0) return kernel_error(inval);
         const size_t count = size_t(c.rdx);
         if (count && !writable(c.rsi, count)) return kernel_error(fault);
         if (f->directory) return kernel_error(isdir);
-        std::vector<uint8_t> buffer(count);
-        ssize_t got;
-        do { got = ::pread(f->fd, buffer.data(), count, off_t(signed64(c.rcx))); } while (got < 0 && errno == EINTR);
-        if (got < 0) return kernel_error(host_error(errno));
-        if (got && !memory_.write(c.rsi, buffer.data(), size_t(got))) return kernel_error(fault);
-        return got;
+        if (!count) return 0;
+        return transfer_in(f->fd, c.rsi, count, signed64(c.rcx));
     }
     case S::fsync: {
         File* f = file(signed32(c.rdi));

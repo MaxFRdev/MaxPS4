@@ -556,6 +556,10 @@ private:
     int64_t file_service(PS4KernelService service, const PS4KernelCall& call);
     int64_t open(const PS4KernelCall& call);
     int64_t read(const PS4KernelCall& call);
+    // Host file <-> guest memory, transfer_limit bytes at a time; offset < 0
+    // uses the descriptor's own offset (read/write), else pread/pwrite.
+    int64_t transfer_in(int fd, uint64_t guest, size_t count, int64_t offset);
+    int64_t transfer_out(int fd, uint64_t guest, size_t count, int64_t offset);
     int64_t close(int32_t descriptor);
     int64_t lseek(const PS4KernelCall& call);
     int64_t stat(const PS4KernelCall& call, bool by_descriptor);

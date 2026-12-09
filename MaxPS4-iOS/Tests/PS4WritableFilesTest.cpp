@@ -1133,5 +1133,40 @@ int main() {
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);
+    // A transfer has no 1 MiB limit: Sleeping Dogs reads its 20 MB shader
+    // archive in one sceKernelRead. 2.5 MiB, not a multiple of the host chunk.
+    {
+        GuestELF big_image;
+        auto big_elf = guest_test::elf(40, 2, true);
+        guest_test::put(big_elf, 3 << 20, 160, 8);
+        assert(big_image.load(big_elf.data(), big_elf.size(), 6) == 0);
+        PS4GuestMemory big(big_image);
+        PS4Libkernel large(big);
+        char dir[] = "/tmp/maxps4-large-XXXXXX";
+        assert(::mkdtemp(dir));
+        assert(large.mount("/savedata0", dir) == 0);
+        auto run = [&](S service, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+            return large.invoke(service, {a, b, c, d});
+        };
+        const size_t size = (5 << 20) / 2 + 123;
+        std::vector<uint8_t> pattern(size), back(size);
+        for (size_t i = 0; i < size; ++i) pattern[i] = uint8_t(i * 7 + (i >> 16));
+        assert(big.write(0x10000, "/savedata0/large", 17) && big.write(0x20000, pattern.data(), size));
+        const auto lfd = run(S::open, 0x10000, 0x602); // RDWR | CREAT | TRUNC.
+        assert(lfd >= 0);
+        assert(run(S::write, lfd, 0x20000, size) == int64_t(size));
+        assert(run(S::lseek, lfd, 0, 0) == 0);
+        assert(big.write(0x20000, std::vector<uint8_t>(size).data(), size));
+        assert(run(S::read, lfd, 0x20000, size + 4096) == int64_t(size)); // Ends at end of file.
+        assert(big.read(0x20000, back.data(), size) && back == pattern);
+        assert(run(S::read, lfd, 0x20000, size) == 0);
+        assert(run(S::pread, lfd, 0x20000, size - 7, 7) == int64_t(size - 7));
+        assert(big.read(0x20000, back.data(), size - 7) && std::memcmp(back.data(), pattern.data() + 7, size - 7) == 0);
+        assert(run(S::pwrite, lfd, 0x20000, (2 << 20) + 1, 1) == int64_t((2 << 20) + 1));
+        assert(run(S::lseek, lfd, 0, 1) == int64_t(size)); // pwrite preserves the offset.
+        assert(run(S::read, lfd, 0x20000, (3 << 20) + 1) == kernel_error(fault)); // Past guest memory.
+        assert(run(S::close, lfd) == 0);
+        std::filesystem::remove_all(dir);
+    }
     std::puts("PS4 writable files, positioned I/O and directory checks passed");
 }
