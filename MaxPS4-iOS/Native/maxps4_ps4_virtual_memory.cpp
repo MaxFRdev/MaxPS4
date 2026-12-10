@@ -160,7 +160,8 @@ void PS4VirtualMemory::insert(Region region) {
         [](const Region& r, uint64_t value) { return r.address < value; });
     regions_.insert(at, std::move(region));
 }
-bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection) const {
+bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection,
+    uint64_t* direct) const {
     std::lock_guard<std::recursive_mutex> held(lock_);
     // The page holding `address` or, with `next`, the first mapped one after it.
     const Region* best = nullptr;
@@ -182,7 +183,13 @@ bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint6
     start = best->address + begin * page_size;
     end = best->address + (last + 1) * page_size;
     protection = ((p & 4U) ? 1U : 0U) | (p & 2U) | ((p & 1U) ? 4U : 0U);
+    if (direct) *direct = best->direct == not_direct ? not_direct : best->direct + begin * page_size;
     return true;
+}
+void PS4VirtualMemory::set_direct(uint64_t address, uint64_t offset) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
+    const size_t r = holding(address);
+    if (r != SIZE_MAX && regions_[r].address == address) regions_[r].direct = offset;
 }
 bool PS4VirtualMemory::rounded(uint64_t length, uint64_t& out) {
     if (!length || length > UINT64_MAX - (page_size - 1)) return false;
@@ -500,8 +507,10 @@ Error PS4VirtualMemory::unmap_one(uint64_t address, uint64_t size) {
         auto keep = [&](size_t from, size_t to) {
             if (from == to) return;
             const uint64_t at = old.address + from * page_size;
-            insert({at, (to - from) * page_size, reinterpret_cast<uint8_t*>(at), {},
-                std::vector<uint8_t>(old.pages.begin() + long(from), old.pages.begin() + long(to)), old.outside});
+            Region part{at, (to - from) * page_size, reinterpret_cast<uint8_t*>(at), {},
+                std::vector<uint8_t>(old.pages.begin() + long(from), old.pages.begin() + long(to)), old.outside};
+            if (old.direct != not_direct) part.direct = old.direct + from * page_size;
+            insert(std::move(part));
         };
         keep(0, first);
         keep(last, old.pages.size());

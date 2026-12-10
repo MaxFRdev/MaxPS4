@@ -5245,16 +5245,19 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
     // VirtualQuery(address, flags, info*, size): flags 1 finds the next
     // mapping. OrbisVirtualQueryInfo: start, end, offset (u64), protection,
     // memory type (s32), flag bits (flexible 1, direct 2, stack 4, pooled 8,
-    // committed 16), name char[32]: 0x48 bytes.
+    // committed 16), name char[32]: 0x48 bytes. Bink warns about video memory
+    // that is not direct; direct memory types are not kept (0, write-back onion).
     case S::virtual_query: {
-        uint64_t start = 0, end = 0;
+        uint64_t start = 0, end = 0, direct = PS4VirtualMemory::not_direct;
         uint32_t protection = 0;
         if (!c.rdx || c.rcx < 0x48) return kernel_error(inval);
-        if (!dynamic_->query(c.rdi, (c.rsi & 1) != 0, start, end, protection)) return kernel_error(access);
+        if (!dynamic_->query(c.rdi, (c.rsi & 1) != 0, start, end, protection, &direct)) return kernel_error(access);
         uint8_t info[0x48]{};
         put_le(info, 0, start, 8); put_le(info, 8, end, 8);
         put_le(info, 24, protection, 4);
-        info[32] = 1 | 16; // Flexible, committed.
+        const bool is_direct = direct != PS4VirtualMemory::not_direct;
+        if (is_direct) put_le(info, 16, direct, 8);
+        info[32] = is_direct ? 2 | 16 : 1 | 16; // Direct or flexible, committed.
         return memory_.write(c.rdx, info, sizeof(info)) ? 0 : kernel_error(fault);
     }
     // ReserveVirtualRange(void** address, length, flags, alignment): pages
@@ -5393,6 +5396,7 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
                 (c.rcx & 0x10) != 0);
             return kernel_error(e);
         }
+        dynamic_->set_direct(mapped, c.r8);
         return write_pointer(c.rdi, mapped) ? 0 : (dynamic_->unmap(mapped, c.rsi), kernel_error(fault));
     }
     // sceKernelMapNamedFlexibleMemory(void** address, length, protection, flags, name).

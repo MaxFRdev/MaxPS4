@@ -105,6 +105,18 @@ int main() {
     put_le(word, 0, 0, 8); assert(memory.write(where, word, 8));
     assert(invoke(S::direct_map, {where, 0x8000, 0x33, 0, 0, 0}) == 0 && memory.read(where, word, 8));
     assert(memory.permitted(get_le(word, 8), 0x8000, 6)); // GPU+CPU read/write: CPU read/write.
+    // VirtualQuery: direct memory (2), committed (16), with its physical offset and type 0.
+    {
+        constexpr uint64_t query = 0x11300;
+        put_le(word, 0, 0, 8); assert(memory.write(where, word, 8));
+        assert(invoke(S::direct_map, {where, 0x4000, 3, 0, 0x10000, 0}) == 0 && memory.read(where, word, 8));
+        const uint64_t at = get_le(word, 8);
+        uint8_t got[0x48];
+        assert(invoke(S::virtual_query, {at + 0x20, 0, query, 0x48}) == 0 && memory.read(query, got, sizeof got));
+        assert(get_le(got, 8) == at && get_le(got + 8, 8) == at + 0x4000 && get_le(got + 16, 8) == 0x10000);
+        assert(get_le(got + 28, 4) == 0 && got[32] == (2 | 16));
+        assert(invoke(S::flexible_release, {at, 0x4000}) == 0);
+    }
     assert(invoke(S::direct_map, {where, 0x8000, 3, 0, 0x20000, 0}) == kernel_error(inval)); // Not allocated.
     assert(invoke(S::direct_map, {where, 0x4000, 7, 0, 0, 0}) == kernel_error(inval)); // Executable.
     // MapDirectMemory2: a memory type before the protection, the alignment on the stack.
@@ -143,6 +155,7 @@ int main() {
     assert(memory.read(end_out, word, 8) && get_le(word, 8) == flexible_at + 0x8000);
     assert(memory.read(prot_out, word, 4) && get_le(word, 4) == 1); // Read only.
     assert(invoke(S::virtual_query, {flexible_at, 0, info, 0x48}) == 0 && memory.read(info, word, 8) && get_le(word, 8) == flexible_at);
+    assert(memory.read(info + 32, word, 1) && word[0] == (1 | 16)); // Flexible, committed.
     assert(invoke(S::flexible_release, {flexible_at, 0x8000}) == 0);
     assert(invoke(S::query_protection, {flexible_at, start_out, end_out, prot_out}) == kernel_error(ps4::access));
     assert(invoke(S::sdk_version, {prot_out}) == 0 && memory.read(prot_out, word, 4) && get_le(word, 4) == 0x09008001);
