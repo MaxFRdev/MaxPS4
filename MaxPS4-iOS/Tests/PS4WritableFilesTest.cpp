@@ -803,6 +803,18 @@ int main() {
         assert(resolve_libkernel("T2UOKf00ZN0", "libSceNpParty", "libSceNpParty", 1) == S::np_party_members);
         // Then its WebApi context and callbacks with nothing to report.
         assert(resolve_libkernel("G3AnLNdRBjE", "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool && call(S::net_pool, 1, 0x10000) > 0);
+        // Web API 1: handles and filters open, a context and its requests do not (signed out).
+        for (const char* nid : {"79M-JqvvGo0", "y5Ta5JCzQHY", "sIFx734+xys"})
+            assert(resolve_libkernel(nid, "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool);
+        for (const char* nid : {"x1Y7yiYSk7c", "rdgs5Z1MyFw", "kVbL4hL3K7w", "CQtPRSF6Ds8", "k210oKgP80Y"})
+            assert(resolve_libkernel(nid, "libSceNpWebApi", "libSceNpWebApi", 1) == S::np_signed_out);
+        assert(resolve_libkernel("asz3TtIqGF8", "libSceNpWebApi", "libSceNpWebApi", 1) == S::succeed);
+        assert(resolve_libkernel("Ec63y59l9tw", "libSceNpManager", "libSceNpManager", 1) == S::succeed);
+        // No system certificates: 24 bytes cleared, not one more.
+        assert(resolve_libkernel("TDfQqO-gMbY", "libSceSsl", "libSceSsl", 1) == S::ssl_ca_certs);
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::ssl_ca_certs, 1, 0x10f00) == 0);
+        assert(value32(0x10f00) == 0 && value32(0x10f14) == 0 && value32(0x10f18) == 0x62613938);
+        assert(call(S::ssl_ca_certs, 1, 0) == kernel_error(ps4::inval));
         assert(resolve_libkernel("htyBOoWeS58", "libSceHttp", "libSceHttp", 1) == S::succeed);
         for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4", "KswxLxk4c1Y", "aJZyCcHxzu4", "mjjTXh+NHWY",
                                 "xViqJdDgKl0", "cRILAEvn+9M", "-QglDeRr8D8", "OzKvTvg3ZYU"})

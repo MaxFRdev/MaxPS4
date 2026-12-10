@@ -1475,6 +1475,59 @@ constexpr Binding bindings[] = {
     // unresolved until now: the WebApi library's context (as sceHttpInit's) and
     // callbacks registered with nothing ever to report while signed out.
     {"sceNpWebApiInitialize", "G3AnLNdRBjE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    // Web API, version 1 (Sleeping Dogs): handles and push event filters are
+    // local objects and open; a user's context, its requests and its callbacks
+    // need PSN. Left unresolved, SendRequest or GetHttpStatusCode would claim
+    // success without writing their results.
+    {"sceNpWebApiCreateHandle", "79M-JqvvGo0", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreatePushEventFilter", "y5Ta5JCzQHY", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreateServicePushEventFilter", "sIFx734+xys", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreateExtdPushEventFilter", "M2BUB+DNEGE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiTerminate", "asz3TtIqGF8", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteContext", "XUjdsSTTZ3U", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteRequest", "noQgleu+KLE", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteHandle", "5Mn7TYwpl30", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeletePushEventFilter", "zE+R6Rcx3W0", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteServicePushEventFilter", "PfQ+f6ws764", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteExtdPushEventFilter", "pfaJtb7SQ80", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterPushEventCallback", "qK4o2656W4w", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterServicePushEventCallback", "2edrkr0c-wg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterExtdPushEventCallback", "PqCY25FMzPs", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterNotificationCallback", "wjYEvo4xbcA", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiAbortRequest", "JzhYTP2fG18", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiAbortHandle", "WKcm4PeyJww", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetRequestTimeout", "qWcbJkBj1Lg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetHandleTimeout", "6g6q-g1i4XU", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetMaxConnection", "gRiilVCvfAI", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiCheckTimeout", "gVNNyxf-1Sg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiClearAllUnusedConnection", "KQIkDGf80PQ", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiClearUnusedConnection", "f-pgaNSd1zc", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiCreateContext", "x1Y7yiYSk7c", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateContextA", "zk6c65xoyO0", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateRequest", "rdgs5Z1MyFw", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateMultipartRequest", "KBxgeNpoRIQ", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiAddMultipartPart", "19KgfJXgM+U", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSetMultipartContentType", "i0dr6grIZyc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiAddHttpRequestHeader", "joRjtRXTFoc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSendRequest", "kVbL4hL3K7w", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSendRequest2", "KjNeZ-29ysQ", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiReadData", "CQtPRSF6Ds8", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpStatusCode", "k210oKgP80Y", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpResponseHeaderValue", "VwJ5L0Higg0", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpResponseHeaderValueLength", "743ZzEBzlV8", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetErrorCode", "2qSZ0DgwTsc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterPushEventCallback", "PfSTDCgNMgc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterServicePushEventCallback", "kJQJE0uKm5w", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterExtdPushEventCallback", "vrM02A5Gy1M", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterExtdPushEventCallbackA", "jhXKGQJ4egI", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterNotificationCallback", "HVgWmGIOKdk", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpSetNpTitleId", "Ec63y59l9tw", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpNotifyPremiumFeature", "P6piso307SE", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterStateCallbackA", "M3wFXbYQtAA", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterGamePresenceCallback", "93dzqZmF2zM", PS4KernelService::succeed, "libSceNpManager"},
+    // The system's certificates: none (offline).
+    {"sceSslGetCaCerts", "TDfQqO-gMbY", PS4KernelService::ssl_ca_certs, "libSceSsl"},
+    {"sceSslFreeCaCerts", "qIvLs0gYxi0", PS4KernelService::succeed, "libSceSsl"},
     // Callbacks with nothing to report while signed out, request settings and
     // presence: the remaining NpManager calls of the shadPS4 list.
     {"sceNpRegisterGamePresenceCallbackA", "KswxLxk4c1Y", PS4KernelService::succeed, "libSceNpManager"},
@@ -4083,6 +4136,11 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::pool_stats:
         if (!c.rsi) return 0;
         for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    // SslGetCaCerts(context, {SslData* certificates, size_t count, void* pool}*).
+    case S::ssl_ca_certs:
+        if (!c.rsi) return kernel_error(inval);
+        for (uint64_t at = 0; at < 24; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
         return 0;
     case S::np_party_members: return int32_t(0x80552506U); // not in a party
     case S::np_party_state: return !c.rdi || write(c.rdi, 2, 2) ? 0 : int32_t(0x80552506U); // NotInParty

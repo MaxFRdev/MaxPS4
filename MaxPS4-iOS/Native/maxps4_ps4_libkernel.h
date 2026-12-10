@@ -210,7 +210,7 @@ enum class PS4KernelService : uint32_t {
     rtc_parse_3339, rtc_parse_any,
     // GetMemoryPoolStats(context, {u64 pool, max in use, in use, s32}*) of libSceHttp, libSceSsl and
     // libSceNpWebApi (zeros); sceNpPartyGetMembers (not in a party), sceNpPartyGetState(u16*).
-    pool_stats, np_party_members, np_party_state,
+    pool_stats, ssl_ca_certs, np_party_members, np_party_state,
     // libSceAudio3d (maxps4_ps4_audio3d.h).
     audio3d_initialize, audio3d_terminate, audio3d_default_parameters, audio3d_port_open, audio3d_port_create,
     audio3d_port_close, audio3d_object_reserve, audio3d_object_unreserve, audio3d_object_attribute,
