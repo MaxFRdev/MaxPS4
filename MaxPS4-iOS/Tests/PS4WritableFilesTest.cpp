@@ -41,7 +41,7 @@ int main() {
     assert(kernel.mount("/temp0", root) == 0);
     assert(kernel.mount_app0(root) == 0);
     assert(call(S::open, path("/app0/save"), 0x202) == kernel_error(rofs));
-    for (const char* invalid : {"/savedata0/../save", "/savedata0//save", "/savedata0/./save", "/savedata0/save/"})
+    for (const char* invalid : {"/savedata0/../save", "/savedata0//../save", "/savedata0/save/"})
         assert(call(S::open, path(invalid), 0x202) == kernel_error(inval));
     assert(call(S::open, path("/savedata0/save"), 0x206) == kernel_error(notsup));
     const auto fd = call(S::open, path("/savedata0/save"), 0xa02); // RDWR | CREAT | EXCL.

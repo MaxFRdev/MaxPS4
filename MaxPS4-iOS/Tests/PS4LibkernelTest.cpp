@@ -95,9 +95,23 @@ int main() {
         assert(call(S::close, other) == 0);
     }
     path("/app0/LINK"); assert(call(S::open, 0x10000) == kernel_error(loop));
-    for (const char* invalid : {"/app0/../data.bin", "/app0//data.bin", "/app0/./data.bin", "../data.bin"}) {
+    for (const char* invalid : {"/app0/../data.bin", "/app0//../data.bin", "/app0/.//../data.bin", "/app0/sub/..", "/app0/.",
+                                "/app0//data.bin/", "../data.bin", "./../data.bin"}) {
         path(invalid); assert(call(S::open, 0x10000) == kernel_error(inval));
     }
+    // Repeated slashes and "." components name the same file (Sleeping Dogs' sound banks).
+    for (const char* same : {"/app0//data.bin", "//app0/data.bin", "/app0/./data.bin", "/app0//.//./data.bin", ".//data.bin",
+                             "/app0///sub//nested"}) {
+        path(same);
+        const auto other = call(S::open, 0x10000);
+        assert(other == 3 && call(S::read, other, 0x11000, 4) == 4 && call(S::close, other) == 0);
+        assert(memory.read(0x11000, bytes, 4) && std::memcmp(bytes, "Kero", 4) == 0);
+        assert(call(S::stat, 0x10000, 0x11200) == 0);
+    }
+    // The rest after a mount is never absolute, and a link stays refused.
+    path("/app0//etc/passwd"); assert(call(S::open, 0x10000) == kernel_error(noent));
+    path("/app0//link"); assert(call(S::open, 0x10000) == kernel_error(loop));
+    path("/app0/.hidden"); assert(call(S::open, 0x10000) == kernel_error(noent));
     // Relative to the working directory, /app0.
     path("SUB/Nested");
     { const auto rel = call(S::open, 0x10000); assert(rel == 3 && call(S::close, rel) == 0); }

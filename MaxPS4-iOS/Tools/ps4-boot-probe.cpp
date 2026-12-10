@@ -7,8 +7,9 @@
 // executed on the CPU by the GCN interpreter, render targets written linearly).
 // Prints the link diagnostic, the run status and
 // the guest fault. A display thread sends 60 Hz vblanks and completes every
-// flip; with a frame directory, it saves the first 30 frames, then one in 30 as
-// frame-NNNN.png (at most 100). Game files are only read.
+// flip; with a frame directory, it looks at the first 30 frames, then one in 30,
+// and saves those that differ from the last one saved as frame-NNNN.png, NNNN
+// being the flip (at most 400). Game files are only read.
 #include "../Native/maxps4_fex_runtime.h"
 #include <algorithm>
 #include <atomic>
@@ -91,7 +92,7 @@ bool write_png(const std::string& path, const maxps4_videoout_frame& frame, cons
 void display(maxps4_fex_engine* engine, const std::string& directory, std::atomic<bool>& done) {
     uint64_t flips = 0;
     unsigned saved = 0;
-    std::vector<uint8_t> pixels;
+    std::vector<uint8_t> pixels, last;
     while (!done) {
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
         maxps4_fex_engine_videoout_vblank(engine, 1);
@@ -99,9 +100,11 @@ void display(maxps4_fex_engine* engine, const std::string& directory, std::atomi
         if (maxps4_fex_engine_videoout_snapshot(engine, &frame, nullptr, 0)) continue;
         pixels.resize(frame.byte_count);
         if (maxps4_fex_engine_videoout_snapshot(engine, &frame, pixels.data(), pixels.size())) continue;
-        if ((flips < 30 || flips % 30 == 0) && !directory.empty() && saved < 100) {
-            char name[32];
-            std::snprintf(name, sizeof name, "/frame-%04u.png", saved++);
+        if ((flips < 30 || flips % 30 == 0) && !directory.empty() && saved < 400 && pixels != last) {
+            last = pixels;
+            ++saved;
+            char name[40];
+            std::snprintf(name, sizeof name, "/frame-%04llu.png", (unsigned long long)flips);
             const bool ok = write_png(directory + name, frame, pixels);
             std::fprintf(stderr, "flip %llu : %ux%u format 0x%x%s -> %s%s\n", (unsigned long long)flips,
                 frame.width, frame.height, frame.pixel_format, frame.tiled ? " tiled" : "", name + 1, ok ? "" : " (échec)");

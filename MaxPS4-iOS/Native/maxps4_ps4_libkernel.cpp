@@ -3017,8 +3017,10 @@ Error PS4Libkernel::resolve(uint64_t address, size_t& mount, char* relative) con
     if (!memory_.read_cstring(address, path, sizeof(path))) return fault;
     // A relative path is relative to the process's working directory, /app0
     // (Mortal Kombat Trilogy stats "pancake/SLUS_003.30.hle"). Then absolute
-    // virtual paths only; no "." or ".." components, no "//", no control
-    // characters or backslashes, no trailing "/" (except a mount root).
+    // virtual paths only. Repeated slashes count as one and "." components as
+    // none, as in POSIX (Sleeping Dogs opens "/app0//Data/Audio/SD2/sfx.pck");
+    // no ".." components, no control characters or backslashes, no trailing
+    // "/" (except a mount root).
     if (!path[0]) return noent;
     if (path[0] != '/') {
         constexpr char cwd[] = "/app0/";
@@ -3027,11 +3029,19 @@ Error PS4Libkernel::resolve(uint64_t address, size_t& mount, char* relative) con
         std::memmove(path + sizeof(cwd) - 1, path, given + 1);
         std::memcpy(path, cwd, sizeof(cwd) - 1);
     }
-    size_t length = std::strlen(path);
+    // Before the checks, so that what they and the mounts see is what is opened.
+    size_t length = 0;
+    for (const char* from = path; *from; ++from) {
+        if (length && path[length - 1] == '/') {
+            if (*from == '/') continue;
+            if (from[0] == '.' && from[1] == '/') { ++from; continue; }
+        }
+        path[length++] = *from;
+    }
+    path[length] = '\0';
     for (size_t i = 1; i < length; ++i) {
         const unsigned char byte = static_cast<unsigned char>(path[i]);
         if (byte < 0x20 || byte == 0x7f || byte == '\\') return inval;
-        if (path[i] == '/' && path[i - 1] == '/') return inval;
         if (path[i - 1] == '/' && path[i] == '.' &&
             (path[i + 1] == '/' || !path[i + 1] || (path[i + 1] == '.' && (path[i + 2] == '/' || !path[i + 2]))))
             return inval;
