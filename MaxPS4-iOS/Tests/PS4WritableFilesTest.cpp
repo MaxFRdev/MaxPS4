@@ -840,10 +840,11 @@ int main() {
         assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
         assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
     }
-    // Save data memory sync and backup, PlayGo's to-do list, another title's
-    // save (not found), entitlement keys (none), the mutex kind.
+    // Save data memory sync and backup, PlayGo's to-do list, Remote Play
+    // (never starts), another title's save (not found), entitlement keys (none), the mutex kind.
     {
-        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"}})
+        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"},
+                 {"k1SwgkMSOM8", "libSceRemoteplay"}, {"BOwybKVa3Do", "libSceRemoteplay"}, {"xQeIryTX7dY", "libSceRemoteplay"}, {"mrNh78tBpmg", "libSceRemoteplay"}})
             assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
         assert(resolve_libkernel("WAzWTZm1H+I", "libSceSaveData", "libSceSaveData", 1) == S::save_transfer_mount);
         assert(call(S::save_transfer_mount, 0x10f00, 0x10f40) == signed32(0x809F0008U) && call(S::save_transfer_mount, 0, 0x10f40) == signed32(0x809F0000U));

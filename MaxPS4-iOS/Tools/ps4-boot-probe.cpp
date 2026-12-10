@@ -1,5 +1,5 @@
 // Host command (Linux, FEX linked build): how far a game boots in the engine.
-// Usage: ps4-boot-probe <game directory> [frame directory] [press]
+// Usage: ps4-boot-probe <game directory> [frame directory] [press|-] [save directory]
 // Loads <dir>/sce_module/*.prx then <dir>/eboot.bin, links them with the
 // engine's HLE (prepare_orbis_general) in import probe mode, so that every
 // missing import is a stub reported on stderr at its first call, mounts <dir> as /app0 and runs the
@@ -11,7 +11,9 @@
 // and saves those that differ from the last one saved as frame-NNNN.png, NNNN
 // being the flip (at most 400). A controller is connected; with "press", it
 // presses cross (and options, one time in four) for 3 flips out of 10, to pass
-// title screens and menus. Game files are only read.
+// title screens and menus. The save directory, outside the game's, receives
+// sceSaveData's directories; without one, mounting a save fails. One flip in 60
+// also prints what each guest thread is doing. Game files are only read.
 #include "../Native/maxps4_fex_runtime.h"
 #include <algorithm>
 #include <atomic>
@@ -118,6 +120,11 @@ void display(maxps4_fex_engine* engine, const std::string& directory, bool press
             std::fprintf(stderr, "GPU logiciel : %u dessins, %u rendus, %u échecs%s%s\n", draws, rendered, failed,
                 error[0] ? " : " : "", error);
         }
+        if (flips && flips % 60 == 0) {
+            std::vector<char> text(32768);
+            if (!maxps4_fex_engine_thread_activity(engine, text.data(), text.size()))
+                std::fprintf(stderr, "fils à l'image %llu :\n%s\n", (unsigned long long)flips, text.data());
+        }
         ++flips;
         maxps4_fex_engine_videoout_complete(engine, frame.ticket, 1);
     }
@@ -126,7 +133,7 @@ void display(maxps4_fex_engine* engine, const std::string& directory, bool press
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images] [press]\n", stderr); return 2; }
+    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images] [press|-] [dossier des sauvegardes]\n", stderr); return 2; }
     const std::filesystem::path root = std::filesystem::absolute(argv[1]);
     const std::string frames = argc > 2 ? argv[2] : "";
     if (!frames.empty()) std::filesystem::create_directories(frames);
@@ -138,6 +145,11 @@ int main(int argc, char** argv) {
     const int loaded = maxps4_fex_engine_load_game(engine, root.c_str(), &relocation, diagnostic, sizeof diagnostic);
     std::printf("\nchargement : %d (%s)\n%s\n", loaded, loaded ? std::strerror(-loaded) : "ok", diagnostic);
     if (loaded) { maxps4_fex_engine_close(engine); return 1; }
+    if (argc > 4) {
+        const std::filesystem::path saves = std::filesystem::absolute(argv[4]);
+        std::filesystem::create_directories(saves);
+        if (maxps4_fex_engine_set_savedata_root(engine, saves.c_str())) std::puts("dossier des sauvegardes refusé");
+    }
     std::printf("relocation 0x%llx\n", (unsigned long long)relocation);
     // Software GPU: submissions are drawn on the CPU, then signal their labels, EOP events and flips.
     if (int e = maxps4_fex_engine_gnm_backend(engine, 3)) std::printf("GPU logiciel refusé (%d)\n", e);
