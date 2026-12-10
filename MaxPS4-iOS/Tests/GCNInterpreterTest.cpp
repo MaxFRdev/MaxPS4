@@ -135,7 +135,35 @@ int main() {
         assert(microImages.size() == 1 && microImages.begin()->second.size() == 64 * 2); // one padded tile
         for (unsigned lane = 0; lane < 3; ++lane) for (unsigned c = 0; c < 2; ++c)
             assert(micro.exports[1].value[c][lane] == wave.exports[1].value[c][lane]);
-        // A 2D (macro) tiled texture is refused, not read as linear.
+        // The software renderer reads a 2D (macro) tiled texture through its layout, and what it drew
+        // itself (or a depth tiling) linearly.
+        GCNMemory macro = arena.memory;
+        std::unordered_set<std::uint64_t> drawn;
+        macro.read = [&](std::uint64_t a, void* out, std::size_t n) {
+            if (a < 0x15000) return arena.memory.read(a, out, n);
+            std::vector<std::uint8_t> surface(std::size_t(gcnSurfaceBytes(14, 4, 2, 2)) + n, 0);
+            for (unsigned row = 0; row < 2; ++row) for (unsigned x = 0; x < 4; ++x)
+                std::memcpy(surface.data() + (drawn.empty() ? gcnElementOffset(14, x, row, 4, 2) : (row * 4 + x) * 2), &texels[x], 2);
+            if (a - 0x15000 + n > surface.size()) return false;
+            std::memcpy(out, surface.data() + (a - 0x15000), n);
+            return true;
+        };
+        for (const unsigned pass : {0u, 1u, 2u}) {
+            if (pass) drawn.insert(pass == 1 ? 0x15000 : 1);
+            GCNWave reader(macro, 4);
+            reader.linearImages = &drawn;
+            for (unsigned n = 0; n < 8; ++n) reader.s[n] = tsharp[n];
+            for (unsigned n = 0; n < 4; ++n) { reader.s[8 + n] = ssharp[n]; reader.s[12 + n] = vsharp[n]; }
+            reader.s[0] = 0x150; reader.s[3] = pass == 2 ? 0x9000032e : 0x90e0032e;
+            if (pass == 2) drawn.erase(0x15000);
+            reader.setExec(0x7);
+            for (unsigned lane = 0; lane < 4; ++lane) { reader.v(0, lane) = u32(i[lane]); reader.v(1, lane) = 0; }
+            reader.attribute = wave.attribute;
+            if (!reader.run(0x10000)) { std::printf("%s\n", reader.error.c_str()); assert(false); }
+            for (unsigned lane = 0; lane < 3; ++lane) for (unsigned c = 0; c < 2; ++c)
+                assert(reader.exports[1].value[c][lane] == wave.exports[1].value[c][lane]);
+        }
+        // A 2D (macro) tiled texture is refused otherwise, not read as linear.
         arena.put(0x12000 - 0x2000, 0); // unrelated write keeps the arena in use
         GCNWave tiled(arena.memory, 4);
         for (unsigned n = 0; n < 8; ++n) tiled.s[n] = tsharp[n];

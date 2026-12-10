@@ -1650,7 +1650,13 @@ private:
                 (d[2] & 0x3fff) + 1, ((d[2] >> 14) & 0x3fff) + 1, ((d[4] >> 13) & 0x3fff) + 1,
                 (d[1] >> 20) & 0x3f, (d[1] >> 26) & 15, (d[3] >> 20) & 0x1f, d[3] >> 28,
                 {d[3] & 7, (d[3] >> 3) & 7, (d[3] >> 6) & 7, (d[3] >> 9) & 7}};
-        if (linearImages && linearImages->count(t.base)) t.tiling = 8;
+        // Depth tilings (0 to 7) too: only a renderer fills those, and this one
+        // writes linearly.
+        if (linearImages && (linearImages->count(t.base) || (t.tiling < 8 && t.tiling != 5))) t.tiling = 8;
+        // Its textures come from the game, 2D tiled ones included. Resource scans
+        // keep refusing those (the Metal renderer detiles them itself).
+        unsigned element = 0;
+        const bool macro = linearImages && i.opcode != 8 && gcnMacroTiled(t.tiling) && imageBytes(t.dfmt, element) && gcnMacroElement(element);
         auto recordImage = [&] {
             if (!imageResource) return;
             imageSampler = {};
@@ -1690,7 +1696,7 @@ private:
         if (i.opcode == 8 && stored) stored(t.base, 1);
         // 1D micro tiling is read like linear images, through gcnElementOffset;
         // stores stay linear only.
-        if (!gcnTilingReadable(t.tiling) || (i.opcode == 8 && t.tiling != 8)) {
+        if ((!gcnTilingReadable(t.tiling) && !macro) || (i.opcode == 8 && t.tiling != 8)) {
             // Still named to imageResource: a tiled T# is often a colour target
             // the Metal renderer holds as a texture.
             recordImage();

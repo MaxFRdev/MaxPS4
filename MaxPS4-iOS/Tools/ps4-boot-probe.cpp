@@ -1,5 +1,5 @@
 // Host command (Linux, FEX linked build): how far a game boots in the engine.
-// Usage: ps4-boot-probe <game directory> [frame directory]
+// Usage: ps4-boot-probe <game directory> [frame directory] [press]
 // Loads <dir>/sce_module/*.prx then <dir>/eboot.bin, links them with the
 // engine's HLE (prepare_orbis_general) in import probe mode, so that every
 // missing import is a stub reported on stderr at its first call, mounts <dir> as /app0 and runs the
@@ -9,7 +9,9 @@
 // the guest fault. A display thread sends 60 Hz vblanks and completes every
 // flip; with a frame directory, it looks at the first 30 frames, then one in 30,
 // and saves those that differ from the last one saved as frame-NNNN.png, NNNN
-// being the flip (at most 400). Game files are only read.
+// being the flip (at most 400). A controller is connected; with "press", it
+// presses cross (and options, one time in four) for 3 flips out of 10, to pass
+// title screens and menus. Game files are only read.
 #include "../Native/maxps4_fex_runtime.h"
 #include <algorithm>
 #include <atomic>
@@ -89,13 +91,15 @@ bool write_png(const std::string& path, const maxps4_videoout_frame& frame, cons
     return bool(f);
 }
 // Stands in for the display: vblanks, flip completion, saved frames.
-void display(maxps4_fex_engine* engine, const std::string& directory, std::atomic<bool>& done) {
+void display(maxps4_fex_engine* engine, const std::string& directory, bool press, std::atomic<bool>& done) {
     uint64_t flips = 0;
     unsigned saved = 0;
     std::vector<uint8_t> pixels, last;
     while (!done) {
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
         maxps4_fex_engine_videoout_vblank(engine, 1);
+        const uint32_t button = flips / 10 % 4 == 3 ? 0x8 : 0x4000; // Options, cross.
+        maxps4_fex_engine_pad_update(engine, press && flips % 10 >= 7 ? button : 0, 128, 128, 128, 128, 0, 0, 1);
         maxps4_videoout_frame frame{};
         if (maxps4_fex_engine_videoout_snapshot(engine, &frame, nullptr, 0)) continue;
         pixels.resize(frame.byte_count);
@@ -122,7 +126,7 @@ void display(maxps4_fex_engine* engine, const std::string& directory, std::atomi
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images]\n", stderr); return 2; }
+    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images] [press]\n", stderr); return 2; }
     const std::filesystem::path root = std::filesystem::absolute(argv[1]);
     const std::string frames = argc > 2 ? argv[2] : "";
     if (!frames.empty()) std::filesystem::create_directories(frames);
@@ -142,7 +146,7 @@ int main(int argc, char** argv) {
     uint32_t backend = 0;
     std::fflush(stdout);
     std::atomic<bool> done{false};
-    std::thread screen(display, engine, frames, std::ref(done));
+    std::thread screen(display, engine, frames, argc > 3 && !std::strcmp(argv[3], "press"), std::ref(done));
     const int status = maxps4_fex_engine_run_orbis(engine, &value, &backend, &entry);
     done = true;
     screen.join();

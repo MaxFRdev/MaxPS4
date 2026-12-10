@@ -187,5 +187,28 @@ int main() {
     renderer.execute(two.words.data(), two.words.size());
     assert(renderer.stats.rendered == 6 && renderer.stats.failed == 2 && arena.at(0x13000)[0] == 0x22);
     assert(renderer.stats.failureReport().find("colour target format 8 number 0 swap 0 ×1") != std::string::npos);
+    { // A target large enough for several threads: each pixel once, in its place.
+        Arena large;
+        constexpr std::uint64_t big = 0x20000;
+        large.bytes.resize((big - Arena::start) + 1024 * 512 * 4);
+        std::memcpy(large.at(vs), arena.at(vs), 0x200);
+        Stream wide;
+        wide.words = s.words;
+        wide.words.resize(wide.words.size() - 3); // without its draw
+        wide.context(0x318, {std::uint32_t(big >> 8), 127, 8191, 0, (0xaU << 2) | (1U << 11), 0});
+        wide.context(0x10f, {u32(512), u32(512), u32(-256), u32(256), u32(0.5f), u32(0.5f)});
+        wide.context(0x0c, {0, 1024 | (512U << 16)});
+        wide.drawAuto(3);
+        PM4SoftwareRenderer threaded(large.memory);
+        threaded.execute(wide.words.data(), wide.words.size());
+        assert(threaded.stats.rendered == 1 && threaded.stats.failed == 0);
+        for (unsigned y = 0; y < 512; ++y) for (unsigned x = 0; x < 1024; ++x) {
+            const auto* p = large.at(big + (std::uint64_t(y) * 1024 + x) * 4);
+            assert(p[2] == std::uint8_t(std::lround(std::min((float(x) + 0.5f) / 16, 1.0f) * 255)) && p[3] == 255);
+        }
+        large.code(ps, {0xffffffffU}); // not a program: one failure, not one a thread
+        threaded.execute(wide.words.data(), wide.words.size());
+        assert(threaded.stats.rendered == 1 && threaded.stats.failed == 1);
+    }
     std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips");
 }

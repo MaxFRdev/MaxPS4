@@ -14,7 +14,11 @@
 #include "PM4DrawCollector.hpp"
 #include "PM4Blend.hpp"
 #include "PM4SurfaceFormat.hpp"
+#include <atomic>
 #include <cmath>
+#include <memory>
+#include <mutex>
+#include <thread>
 
 namespace maxps4::gpu {
 class PM4SoftwareRenderer {
@@ -39,6 +43,19 @@ private:
     // over an old target would have it read linearly too: not handled.
     std::unordered_set<std::uint64_t> surfaces_;
     PM4SurfaceFormat formats_[8], depthFormat_; // of the current draw
+    // Large triangles are drawn by several threads, one row of tiles at a time:
+    // tiles never share a pixel. Each has its programs' decoded code and its
+    // copies of the draw's textures.
+    struct Worker { GCNCodeCache code; GCNImageCache images; };
+    std::vector<std::unique_ptr<Worker>> workers_;
+    std::mutex failing_;
+    std::atomic<bool> failed_{false};
+    static constexpr int sharedTiles = 512; // 256x128 pixels
+    // One failure a draw, whichever thread meets it first.
+    void refuse(const std::string& message) {
+        const std::lock_guard<std::mutex> held(failing_);
+        if (!failed_.exchange(true)) stats.fail(message);
+    }
 
     static float f(std::uint32_t x) { return gcn_detail::f32(x); }
 
@@ -108,8 +125,9 @@ private:
             }
             return true;
         }
-        GCNCodeCache vsCache, psCache;
-        GCNImageCache images; // textures as they are for this draw
+        GCNCodeCache vsCache;
+        workers_.clear(); // textures as they are for this draw
+        failed_ = false;
         std::vector<Vertex> vertices;
         if (!runVertices(d, vertices, vsCache)) return false;
         std::vector<std::array<Vertex, 3>> triangles;
@@ -126,7 +144,7 @@ private:
         }
         // Every other triangle of a strip turns the other way.
         for (std::size_t k = 0; k < triangles.size(); ++k)
-            if (!rasterize(d, triangles[k], d.primitive == 6 && (k & 1), psCache, images)) return false;
+            if (!rasterize(d, triangles[k], d.primitive == 6 && (k & 1))) return false;
         return true;
     }
     static PM4Draw::ColourTarget colour(const PM4Draw& d, unsigned slot) {
@@ -165,7 +183,7 @@ private:
             if (!(covered & rowLanes(row))) continue;
             std::uint8_t texels[32];
             const std::uint64_t address = d.depthTarget + (std::uint64_t(ty + int(row)) * d.depthWidth + std::uint64_t(tx)) * bytes;
-            if (!memory_.read(address, texels, 8 * bytes)) { stats.fail("unreadable depth buffer"); return false; }
+            if (!memory_.read(address, texels, 8 * bytes)) { refuse("unreadable depth buffer"); return false; }
             for (unsigned column = 0; column < 8; ++column) {
                 const unsigned lane = laneAt(column, row);
                 if (!((covered >> lane) & 1)) continue;
@@ -175,14 +193,14 @@ private:
                 pixel(lane, value[0]);
                 if (store) depthFormat_.store(texels + column * bytes, value, raw, 1);
             }
-            if (store && !memory_.write(address, texels, 8 * bytes)) { stats.fail("unwritable depth buffer"); return false; }
+            if (store && !memory_.write(address, texels, 8 * bytes)) { refuse("unwritable depth buffer"); return false; }
         }
         return true;
     }
     static std::uint64_t rowLanes(unsigned row) { return 0x3333ull << (16 * (row >> 1)) << (2 * (row & 1)); }
     static unsigned laneAt(unsigned column, unsigned row) { return ((row >> 1) * 4 + (column >> 1)) * 4 + (column & 1) + 2 * (row & 1); }
 
-    bool rasterize(const PM4Draw& d, const std::array<Vertex, 3>& t, bool turned, GCNCodeCache& cache, GCNImageCache& images) {
+    bool rasterize(const PM4Draw& d, const std::array<Vertex, 3>& t, bool turned) {
         // Viewport transform (PA_CL_VPORT_*, PA_CL_VTE_CNTL).
         const std::uint32_t vte = d.vte;
         float sx[3], sy[3], sz[3], rw[3];
@@ -234,10 +252,10 @@ private:
                 planes[attr][c] = {p0, flat ? 0 : t[1].param[param][c] - p0, flat ? 0 : t[2].param[param][c] - p0};
             }
         }
-        for (int ty = minY & ~7; ty < maxY; ty += 8) {
+        const auto tileRow = [&](Worker& worker, GCNWave& wave, int ty) {
             for (int tx = minX & ~7; tx < maxX; tx += 8) {
-                GCNWave wave(memory_, 64, &cache);
-                wave.images = &images;
+                wave.reset();
+                wave.images = &worker.images;
                 wave.linearImages = &surfaces_;
                 std::uint64_t covered = 0;
                 float depths[64];
@@ -283,7 +301,7 @@ private:
                 for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
                 wave.setExec(covered);
                 wave.attribute = [&](unsigned attr, unsigned chan) { return planes[attr & 31][chan & 3]; };
-                if (!wave.run(d.ps)) { stats.fail("PS: " + wave.error); return false; }
+                if (!wave.run(d.ps)) { refuse("PS: " + wave.error); return false; }
                 // Lanes the program discarded export nothing.
                 std::uint64_t kept = wave.exports.empty() ? covered : 0;
                 for (const auto& e : wave.exports) {
@@ -292,8 +310,23 @@ private:
                 }
                 if (writesDepth && kept && !writeDepth(d, depths, kept, tx, ty)) return false;
             }
-        }
-        return true;
+            return true;
+        };
+        const int firstRow = minY >> 3, rows = ((maxY + 7) >> 3) - firstRow, columns = ((maxX + 7) >> 3) - (minX >> 3);
+        const unsigned cores = std::max(1u, std::thread::hardware_concurrency());
+        const unsigned threads = rows * columns < sharedTiles ? 1 : unsigned(std::min<int>(rows, int(std::min(cores, 16u))));
+        while (workers_.size() < threads) workers_.push_back(std::make_unique<Worker>());
+        std::atomic<int> next{0};
+        const auto work = [&](unsigned index) {
+            GCNWave wave(memory_, 64, &workers_[index]->code);
+            for (int row; !failed_ && (row = next.fetch_add(1)) < rows;)
+                if (!tileRow(*workers_[index], wave, (firstRow + row) * 8)) return;
+        };
+        std::vector<std::thread> others;
+        for (unsigned k = 1; k < threads; ++k) others.emplace_back(work, k);
+        work(0);
+        for (auto& thread : others) thread.join();
+        return !failed_;
     }
 
     bool writeColor(const PM4Draw& d, const PM4Draw::ColourTarget& target, const PM4SurfaceFormat& format, const GCNExport& e,
@@ -303,7 +336,7 @@ private:
             if (!(covered & e.mask & rowLanes(row))) continue;
             std::uint8_t pixels[8 * 16];
             const std::uint64_t address = target.base + (std::uint64_t(ty + int(row)) * d.pitch + std::uint64_t(tx)) * format.bytes;
-            if (!memory_.read(address, pixels, 8 * format.bytes)) { stats.fail("unreadable colour target"); return false; }
+            if (!memory_.read(address, pixels, 8 * format.bytes)) { refuse("unreadable colour target"); return false; }
             bool changed = false;
             for (unsigned column = 0; column < 8; ++column) {
                 const unsigned lane = laneAt(column, row);
@@ -329,7 +362,7 @@ private:
                 format.store(pixels + column * format.bytes, c, raw, target.mask);
                 changed = true;
             }
-            if (changed && !memory_.write(address, pixels, 8 * format.bytes)) { stats.fail("unwritable colour target"); return false; }
+            if (changed && !memory_.write(address, pixels, 8 * format.bytes)) { refuse("unwritable colour target"); return false; }
         }
         return true;
     }
