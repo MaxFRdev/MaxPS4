@@ -264,5 +264,31 @@ int main() {
         GCNWave lost(arena.memory, 1);
         assert(!lost.run(0x30000) && lost.error == "unreadable code");
     }
+    { // The legacy, packing and 64-bit shift operations (Sleeping Dogs' title screen uses v_mac_legacy_f32).
+        Arena arena;
+        struct Case { unsigned op; std::uint32_t a, b, c, old, result, high; };
+        const std::uint32_t inf = u32(INFINITY), nan = 0x7fc00000;
+        const Case cases[] = {
+            {262, u32(2.0f), u32(3.0f), 0, u32(1.0f), u32(7.0f), 0}, {262, 0, inf, 0, u32(5.0f), u32(5.0f), 0}, // 0 * anything is 0
+            {269, u32(1.0f), u32(2.0f), 0, 0, u32(1.0f), 0}, {269, nan, u32(2.0f), 0, 0, u32(2.0f), 0},
+            {270, u32(1.0f), u32(2.0f), 0, 0, u32(2.0f), 0}, {270, nan, u32(2.0f), 0, 0, u32(2.0f), 0},
+            {300, u32(300.0f), 1, 0, 0x11223344, 0x1122ff44, 0}, {350, u32(7.6f), 2, 0x11223344, 0, 0x11083344, 0},
+            {301, u32(-1.0f), u32(0.5f), 0, 0, 0x8001u | 0x4000u << 16, 0}, {302, u32(2.0f), u32(-1.0f), 0, 0, 0xffff, 0},
+            {304, 70000, 5, 0, 0, 0x5ffff, 0}, {305, 0xfffe0000, 40000, 0, 0, 0x7fff8000, 0},
+            {333, 0x01ff0203, 0x03ff0204, 0x01, 0, 0x02ff0204, 0},
+            {353, 0x80000001, 4, 0, 0, 0x10, 0x28}, {354, 0x80000001, 1, 0, 0, 0x40000000, 1}, {355, 1, 33, 0, 0, 1, 0}};
+        for (const Case& c : cases) {
+            // v4 = op(v0, v2, v3); v1 is the high half of v0 where it is 64-bit.
+            arena.code(0x10000, {0x34u << 26 | c.op << 17 | 4, 256u | 258u << 9 | 259u << 18, 0xbf810000});
+            GCNWave wave(arena.memory, 2);
+            wave.setExec(1);
+            for (unsigned lane = 0; lane < 2; ++lane) {
+                wave.v(0, lane) = c.a; wave.v(1, lane) = 2; wave.v(2, lane) = c.b; wave.v(3, lane) = c.c; wave.v(4, lane) = c.old; wave.v(5, lane) = 0;
+            }
+            if (!wave.run(0x10000)) { std::printf("%s\n", wave.error.c_str()); assert(false); }
+            if (wave.v(4, 0) != c.result || wave.v(5, 0) != c.high) std::printf("op %u: %08x %08x\n", c.op, wave.v(4, 0), wave.v(5, 0));
+            assert(wave.v(4, 0) == c.result && wave.v(5, 0) == c.high && wave.v(4, 1) == c.old);
+        }
+    }
     std::puts("PASS GCN interpreter: embedded VS, quad PS (interp, sample, swizzle, WQM, branch, compressed export), fetch-shader VS, packed vertex formats");
 }

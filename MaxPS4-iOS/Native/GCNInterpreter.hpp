@@ -1038,7 +1038,7 @@ private:
         // by the two wide opcodes only); zeroing 512 bytes per instruction was
         // a quarter of this function in CoD's resource scans.
         std::array<std::uint32_t, 64> results, high;
-        const bool wide = op == 374 || op == 375;
+        const bool wide = op == 374 || op == 375 || (op >= 353 && op <= 355);
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
             const std::uint32_t a = operand(0, lane), b = (op >= 384 && op < 512) ? 0 : operand(1, lane);
@@ -1051,6 +1051,9 @@ private:
             case 259: r = u32(fa + fb); break;
             case 260: r = u32(fa - fb); break;
             case 261: r = u32(fb - fa); break;
+            case 262: r = (fa == 0 || fb == 0) ? v(dst, lane) : u32(fa * fb + f32(v(dst, lane))); break; // v_mac_legacy_f32
+            case 269: r = u32(fa < fb ? fa : fb); break;  // v_min_legacy_f32: the second operand when unordered
+            case 270: r = u32(fa >= fb ? fa : fb); break; // v_max_legacy_f32
             case 263: r = (fa == 0 || fb == 0) ? 0 : u32(fa * fb); break;
             case 264: r = u32(fa * fb); break;
             case 265: r = std::uint32_t(std::int64_t(std::int32_t(a << 8) / 256) * (std::int32_t(b << 8) / 256)); break;
@@ -1086,6 +1089,24 @@ private:
             case 297: { const std::uint64_t sub = std::uint64_t(b) + cin; r = std::uint32_t(a - sub); if (sub > a) carry |= 1ull << lane; break; }
             case 298: { const std::uint64_t sub = std::uint64_t(a) + cin; r = std::uint32_t(b - sub); if (sub > b) carry |= 1ull << lane; break; }
             case 299: r = u32(std::ldexp(fa, std::int32_t(b))); break;
+            // v_cvt_pkaccum_u8_f32 (into the old value) and v_cvt_pk_u8_f32 (into c).
+            case 300: case 350: {
+                const unsigned shift = 8 * (b & 3);
+                r = ((op == 300 ? v(dst, lane) : c) & ~(0xffu << shift)) | std::min(gcn_detail::cvtU32(std::nearbyint(fa)), 255u) << shift;
+                break; }
+            case 301: case 302: r = pknorm(fa, op == 301) | pknorm(fb, op == 301) << 16; break;
+            case 304: r = std::min(a, 65535u) | std::min(b, 65535u) << 16; break;
+            case 305: { const auto narrow = [](std::uint32_t x) { return std::uint32_t(std::clamp(std::int32_t(x), -32768, 32767)) & 0xffffu; };
+                r = narrow(a) | narrow(b) << 16; break; }
+            case 333: // v_lerp_u8
+                for (unsigned k = 0; k < 32; k += 8) r |= ((((a >> k) & 0xff) + ((b >> k) & 0xff) + ((c >> k) & 1)) >> 1) << k;
+                break;
+            // v_lshl_b64, v_lshr_b64, v_ashr_i64: src0 is 64-bit.
+            case 353: case 354: case 355: {
+                const std::uint64_t x = scalarOr64(src[0], lane, i);
+                const unsigned n = b & 63;
+                const std::uint64_t y = op == 353 ? x << n : op == 354 ? x >> n : std::uint64_t(std::int64_t(x) >> n);
+                r = std::uint32_t(y); high[lane] = std::uint32_t(y >> 32); break; }
             case 303: r = gcn_detail::f16Rtz(fa) | std::uint32_t(gcn_detail::f16Rtz(fb)) << 16; break;
             case 320: r = (fa == 0 || fb == 0) ? u32(fc) : u32(fa * fb + fc); break;
             case 321: r = u32(fa * fb + fc); break;
@@ -1208,6 +1229,12 @@ private:
         else { id = x < 0 ? 1 : 0; sc = x < 0 ? z : -z; tc = -y; ma = 2 * x; }
         const float r = op == 324 ? id : op == 325 ? sc : op == 326 ? tc : ma;
         return gcn_detail::u32(r);
+    }
+
+    // One half of v_cvt_pknorm_i16_f32 / v_cvt_pknorm_u16_f32.
+    static std::uint32_t pknorm(float x, bool sign) {
+        const float inside = gcn_detail::fmin(gcn_detail::fmax(x, sign ? -1.0f : 0.0f), 1.0f);
+        return std::uint32_t(std::int32_t(std::nearbyint(inside * (sign ? 32767.0f : 65535.0f)))) & 0xffffu;
     }
 
     // ---- interpolation, cross-lane, memory, export ----
