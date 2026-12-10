@@ -98,5 +98,94 @@ int main() {
     renderer.execute(masked.words.data(), masked.words.size());
     assert(renderer.stats.draws == 5 && renderer.stats.skipped == 1 && renderer.stats.failed == 1);
     assert(renderer.stats.error == "primitive type 1");
-    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA target, scissor, skips");
+    // A 16_16_16_16 FLOAT target: the program's values, not clamped bytes.
+    const float columns[16] = {0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f, 6.5f, 7.5f, 8.5f, 9.5f, 10.5f, 11.5f, 12.5f, 13.5f, 14.5f, 15.5f};
+    auto half = [&](std::uint64_t a) { std::uint16_t h; std::memcpy(&h, arena.at(a), 2); return gcn_detail::f16(h); };
+    Stream hdr;
+    hdr.context(0x31c, {(0xcU << 2) | (7U << 8)});
+    hdr.set(0x79, 0x242, {0x11});
+    hdr.drawAuto(3);
+    renderer.execute(hdr.words.data(), hdr.words.size());
+    assert(renderer.stats.rendered == 4 && renderer.stats.failed == 1);
+    for (unsigned y = 0; y < 8; ++y) for (unsigned x = 0; x < 16; ++x) {
+        const std::uint64_t at = target + (y * 16 + x) * 8;
+        assert(half(at) == columns[x] / 16 && half(at + 2) == 0 && half(at + 6) == 1);
+    }
+    // Depth: the rectangle is at 0.5. Z LESS against 0.25 (rejected) and 0.75 (drawn, then written).
+    constexpr std::uint64_t depth = 0x12000;
+    for (unsigned k = 0; k < 16 * 8; ++k) { const float z = k % 16 < 8 ? 0.25f : 0.75f; std::memcpy(arena.at(depth + k * 4), &z, 4); }
+    std::memset(arena.at(target), 0, 16 * 8 * 4);
+    Stream z;
+    z.context(0x31c, {(0xaU << 2) | (1U << 11)});
+    z.context(0x10, {3}); z.context(0x12, {std::uint32_t(depth >> 8), 0, std::uint32_t(depth >> 8), 0, 1});
+    z.context(0x200, {2 | 4 | (1U << 4)});
+    z.drawAuto(3);
+    renderer.execute(z.words.data(), z.words.size());
+    assert(renderer.stats.rendered == 5 && renderer.stats.failed == 1);
+    for (unsigned k = 0; k < 16 * 8; ++k) {
+        float now; std::memcpy(&now, arena.at(depth + k * 4), 4);
+        const bool drawn = k % 16 >= 8;
+        assert(now == (drawn ? 0.5f : 0.25f) && (arena.at(target + k * 4)[3] == 255) == drawn);
+    }
+    // Formats: a pixel written then read back, within the format's precision.
+    struct Case { unsigned format, number, swap, bytes; float precision; };
+    for (const Case& c : {Case{1, 0, 0, 1, 0.003f}, {2, 7, 0, 2, 0.001f}, {2, 0, 0, 2, 0.0001f}, {3, 0, 0, 2, 0.003f}, {4, 7, 0, 4, 0},
+                          {5, 7, 0, 4, 0.001f}, {5, 1, 0, 4, 0.0001f}, {6, 7, 0, 4, 0.02f}, {9, 0, 0, 4, 0.17f}, {9, 0, 1, 4, 0.17f},
+                          {10, 0, 0, 4, 0.003f}, {10, 0, 1, 4, 0.003f}, {10, 1, 0, 4, 0.005f}, {10, 6, 1, 4, 0.005f}, {11, 7, 0, 8, 0},
+                          {12, 7, 0, 8, 0.001f}, {12, 0, 0, 8, 0.0001f}, {14, 7, 0, 16, 0}}) {
+        const auto format = PM4SurfaceFormat::make(c.format, c.number, c.swap);
+        assert(format.bytes == c.bytes);
+        const float in[4] = {0.8f, 0.3f, 0.55f, 0.7f};
+        const std::uint32_t none[4] = {};
+        std::uint8_t pixel[16] = {};
+        float out[4];
+        std::uint32_t raw[4];
+        format.store(pixel, in, none, 15);
+        format.load(pixel, out, raw);
+        for (unsigned k = 0; k < format.channels; ++k) assert(std::fabs(out[k] - in[k]) <= c.precision);
+        const float other[4] = {};
+        format.store(pixel, other, none, 14); // red is masked
+        format.load(pixel, out, raw);
+        assert(std::fabs(out[0] - in[0]) <= c.precision && (format.channels < 2 || out[1] == 0));
+    }
+    {
+        const std::uint32_t bits[4] = {0x80000001U, 7, 0, 0}; // raw bits in an integer target
+        const float none[4] = {};
+        std::uint8_t pixel[16] = {};
+        float c[4];
+        std::uint32_t raw[4];
+        const auto format = PM4SurfaceFormat::make(11, 4, 0);
+        format.store(pixel, none, bits, 15); format.load(pixel, c, raw);
+        assert(raw[0] == bits[0] && raw[1] == 7);
+    }
+    { // Every 16-bit float comes back as it was; large ones become infinite.
+        const auto format = PM4SurfaceFormat::make(2, 7, 0);
+        for (unsigned h = 0; h < 0x10000; ++h) {
+            const std::uint8_t in[2] = {std::uint8_t(h), std::uint8_t(h >> 8)};
+            std::uint8_t out[2] = {};
+            float c[4];
+            std::uint32_t raw[4];
+            format.load(in, c, raw);
+            format.store(out, c, raw, 1);
+            assert(std::isnan(c[0]) || (in[0] == out[0] && in[1] == out[1]));
+        }
+        const float large[4] = {1e9f};
+        std::uint8_t out[2];
+        format.store(out, large, nullptr, 1);
+        assert(out[0] == 0 && out[1] == 0x7c);
+    }
+    assert(!PM4SurfaceFormat::make(6, 0, 0).bytes && !PM4SurfaceFormat::make(8, 0, 0).bytes && !PM4SurfaceFormat::make(12, 7, 1).bytes);
+    // Two targets at once: the program only exports MRT0, so MRT1 keeps its bytes.
+    std::memset(arena.at(0x13000), 0x22, 16 * 8 * 4);
+    Stream two;
+    two.context(0x200, {0});
+    two.context(0x8e, {0xff});
+    two.context(0x318 + 15, {0x13000 >> 8, 1, 1, 0, 0xaU << 2, 0});
+    two.drawAuto(3);
+    two.context(0x31c, {8U << 2}); // an unknown format, counted by its name
+    two.drawAuto(3);
+    renderer.execute(two.words.data(), two.words.size());
+    assert(renderer.stats.rendered == 6 && renderer.stats.failed == 2 && arena.at(0x13000)[0] == 0x22);
+    assert(renderer.stats.failureReport().find("colour target format 8 number 0 swap 0 ×1") != std::string::npos);
+    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips");
 }

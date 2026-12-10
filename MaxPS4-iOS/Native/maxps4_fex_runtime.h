@@ -102,8 +102,8 @@ int32_t maxps4_fex_engine_videoout_target(maxps4_fex_engine* engine,
 int32_t maxps4_fex_engine_gnm_snapshot(maxps4_fex_engine* engine,
     maxps4_gnm_submission* submission, uint32_t* words, size_t capacity);
 int32_t maxps4_fex_engine_gnm_complete(maxps4_fex_engine* engine, uint64_t ticket, uint32_t success);
-// Software backend counters (any pointer may be null) and its first error,
-// NUL-terminated and truncated to `capacity`. No FEX runtime lock.
+// Software backend counters (any pointer may be null) and its failures, the most
+// frequent first with their counts, NUL-terminated and truncated to `capacity`. No FEX runtime lock.
 int32_t maxps4_fex_engine_gnm_software_status(maxps4_fex_engine* engine, uint32_t* draws,
     uint32_t* rendered, uint32_t* failed, char* error, size_t capacity);
 // Concurrent host input. Values use PS4 button bits and 0..255 stick/trigger

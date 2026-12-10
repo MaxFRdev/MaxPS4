@@ -109,10 +109,10 @@ void display(maxps4_fex_engine* engine, const std::string& directory, std::atomi
             std::fprintf(stderr, "flip %llu : %ux%u format 0x%x%s -> %s%s\n", (unsigned long long)flips,
                 frame.width, frame.height, frame.pixel_format, frame.tiled ? " tiled" : "", name + 1, ok ? "" : " (échec)");
             uint32_t draws = 0, rendered = 0, failed = 0;
-            char error[160] = {};
+            char error[600] = {};
             maxps4_fex_engine_gnm_software_status(engine, &draws, &rendered, &failed, error, sizeof error);
             std::fprintf(stderr, "GPU logiciel : %u dessins, %u rendus, %u échecs%s%s\n", draws, rendered, failed,
-                error[0] ? " ; premier : " : "", error);
+                error[0] ? " : " : "", error);
         }
         ++flips;
         maxps4_fex_engine_videoout_complete(engine, frame.ticket, 1);

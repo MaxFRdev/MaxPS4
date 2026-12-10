@@ -94,7 +94,22 @@ struct PM4DrawStats {
     }
     // error: the first failure; last: the latest (the host skips failed draws).
     std::string last;
-    void fail(const std::string& message) { ++failed; if (error.empty()) error = message; last = message; }
+    void fail(const std::string& message) {
+        ++failed; if (error.empty()) error = message;
+        last = message;
+        if (kinds.size() < 32 || kinds.count(message)) ++kinds[message];
+    }
+    // How often each failure happened (its first 32 messages), most frequent first.
+    std::map<std::string, unsigned> kinds;
+    std::string failureReport(std::size_t most = 6) const {
+        std::vector<std::pair<unsigned, std::string>> sorted;
+        for (const auto& [message, times] : kinds) sorted.emplace_back(times, message);
+        std::stable_sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        std::string text;
+        for (std::size_t k = 0; k < sorted.size() && k < most; ++k)
+            text += (k ? ", " : "") + sorted[k].second + " ×" + std::to_string(sorted[k].first);
+        return text;
+    }
     // Packets whose effect is not reproduced, by opcode: their draws, dispatches,
     // commands or copies are lost. Without this count a game using them only
     // shows a black screen and an empty report.

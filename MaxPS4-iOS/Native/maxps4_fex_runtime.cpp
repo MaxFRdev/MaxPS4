@@ -3244,8 +3244,9 @@ extern "C" int32_t maxps4_fex_engine_gnm_software_status(maxps4_fex_engine* engi
     if (rendered) *rendered = stats.rendered;
     if (failed) *failed = stats.failed;
     if (error && capacity) {
-        const size_t n = std::min(capacity - 1, stats.error.size());
-        std::memcpy(error, stats.error.data(), n);
+        const std::string report = stats.failureReport(); // Every kind of failure, with its count.
+        const size_t n = std::min(capacity - 1, report.size());
+        std::memcpy(error, report.data(), n);
         error[n] = 0;
     }
     return 0;

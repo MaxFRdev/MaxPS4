@@ -18,6 +18,7 @@
 #include <limits>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace maxps4::gpu {
@@ -466,6 +467,9 @@ public:
     // Pixel shaders: the parameter plane of attribute `attr`, channel `chan`.
     std::function<GCNAttributePlane(unsigned attr, unsigned chan)> attribute;
     GCNImageCache* images = nullptr;
+    // Surfaces the software renderer wrote linearly: read so, whatever tiling
+    // their descriptors name.
+    const std::unordered_set<std::uint64_t>* linearImages = nullptr;
     // Called with the whole extent of every memory resource an instruction
     // addresses (scalar loads, V#, T#), whatever EXEC: a draw's GPU copy of
     // guest memory is built from these (PM4ResourceScan.hpp).
@@ -510,7 +514,7 @@ public:
         std::fill(v_.begin(), v_.end(), 0);
         if (ldsTouched_) { std::fill(lds.begin(), lds.end(), 0); ldsTouched_ = false; } // scans reset per draw
         ldsBytes = 65536;
-        attribute = {}; resource = {}; imageResource = {}; stored = {}; buffer = {}; images = nullptr; tiledReadsZero = false; scalarLoad = {};
+        attribute = {}; resource = {}; imageResource = {}; stored = {}; buffer = {}; images = nullptr; linearImages = nullptr; tiledReadsZero = false; scalarLoad = {};
         skips = nullptr; skipsMissed = false; resultsUnneeded_ = false; tableLoads = nullptr;
         setExec(lanes_ == 64 ? ~0ull : ((1ull << lanes_) - 1));
     }
@@ -1646,6 +1650,7 @@ private:
                 (d[2] & 0x3fff) + 1, ((d[2] >> 14) & 0x3fff) + 1, ((d[4] >> 13) & 0x3fff) + 1,
                 (d[1] >> 20) & 0x3f, (d[1] >> 26) & 15, (d[3] >> 20) & 0x1f, d[3] >> 28,
                 {d[3] & 7, (d[3] >> 3) & 7, (d[3] >> 6) & 7, (d[3] >> 9) & 7}};
+        if (linearImages && linearImages->count(t.base)) t.tiling = 8;
         auto recordImage = [&] {
             if (!imageResource) return;
             imageSampler = {};

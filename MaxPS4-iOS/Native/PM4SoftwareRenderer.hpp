@@ -1,23 +1,29 @@
 #pragma once
 // Software execution of graphics PM4 streams through the GCN interpreter:
 // the draws PM4DrawCollector describes run their real vertex and pixel
-// programs, with viewport, scissor, rasterization in 8x8 tiles of 2x2 quads
-// and colour target 0 writes (8_8_8_8 UNORM).
+// programs, with viewport, scissor, culling, rasterization in 8x8 tiles of
+// 2x2 quads, the depth test and writes to every colour target (the Metal
+// renderer's formats, PM4SurfaceFormat.hpp).
+// Colour and depth buffers are written linearly in guest memory (PS4 tiling
+// is not implemented), where the display and later draws that sample them
+// read them back the same way.
 // Known limits, each reported or documented rather than guessed: no
-// clipping (triangles with w <= 0 are dropped), no depth/stencil, no
-// culling, colour target 0 only, render targets written linearly (PS4
-// tiling is not implemented; only the display reads these buffers), and
-// compute dispatches are counted but not run, instance 0 only. A reference,
-// not a fast path.
+// clipping (triangles with w <= 0 are dropped), no stencil, no depth from the
+// pixel program, and compute dispatches are counted but not run, instance 0
+// only. A reference, not a fast path.
 #include "PM4DrawCollector.hpp"
 #include "PM4Blend.hpp"
+#include "PM4SurfaceFormat.hpp"
 #include <cmath>
 
 namespace maxps4::gpu {
 class PM4SoftwareRenderer {
 public:
     using Stats = PM4DrawStats;
-    explicit PM4SoftwareRenderer(const GCNMemory& memory) : memory_(memory), collector_(memory, stats) {}
+    explicit PM4SoftwareRenderer(const GCNMemory& memory) : memory_(memory), collector_(memory, stats) {
+        collector_.otherTargetFormats = true;
+        collector_.depthOnlyDraws = true;
+    }
     Stats stats;
     // Executes one submission; register state persists across submissions.
     void execute(const std::uint32_t* words, std::size_t count) {
@@ -29,6 +35,10 @@ private:
     struct Vertex { float pos[4] = {0, 0, 0, 1}; std::array<std::array<float, 4>, 32> param{}; };
     const GCNMemory& memory_;
     PM4DrawCollector collector_;
+    // Buffers drawn into so far (linear). A game that loads a tiled texture
+    // over an old target would have it read linearly too: not handled.
+    std::unordered_set<std::uint64_t> surfaces_;
+    PM4SurfaceFormat formats_[8], depthFormat_; // of the current draw
 
     static float f(std::uint32_t x) { return gcn_detail::f32(x); }
 
@@ -61,7 +71,43 @@ private:
     bool render(const PM4Draw& d) {
         // Points are not rasterized here (the Metal renderer draws them).
         if (d.primitive == 1) { stats.fail("primitive type 1"); return false; }
-        if (!decodePM4Blend(d.blend).supported()) { stats.fail("blend mode"); return false; }
+        if (d.primitive == 2) { stats.fail("primitive type 2"); return false; }
+        for (unsigned slot = 0; slot < 8; ++slot) {
+            formats_[slot] = {};
+            const PM4Draw::ColourTarget t = colour(d, slot);
+            if (!t.base) continue;
+            formats_[slot] = PM4SurfaceFormat::make(t.format, t.number, t.swap);
+            if (!formats_[slot].bytes) {
+                stats.fail("colour target format " + std::to_string(t.format) + " number " + std::to_string(t.number) +
+                           " swap " + std::to_string(t.swap));
+                return false;
+            }
+            if (!formats_[slot].integer() && !decodePM4Blend(t.blend).supported()) { stats.fail("blend mode"); return false; }
+        }
+        // DB_Z_INFO FORMAT: 1 Z_16, 3 Z_32_FLOAT, stored as R16 UNORM and R32 FLOAT.
+        depthFormat_ = {};
+        if (d.depthTarget && (d.depthTest || d.depthClear)) { // not for the stencil alone
+            const unsigned z = collector_.context(0x10) & 3;
+            depthFormat_ = PM4SurfaceFormat::make(z == 1 ? 2 : 4, z == 1 ? 0 : 7, 0);
+            surfaces_.insert(d.depthTarget);
+        }
+        for (unsigned slot = 0; slot < 8; ++slot) if (formats_[slot].bytes) surfaces_.insert(colour(d, slot).base);
+        if (d.colour && d.fastClear && !clearTarget(d)) { stats.fail("unwritable colour target"); return false; }
+        // Gnm's embedded full-screen program has no guest code: it clears depth.
+        if (!d.vs && !d.colour) {
+            if (!d.depthClear) return true;
+            const float value[4] = {d.depthClearValue};
+            for (unsigned y = d.scissor[1]; y < d.scissor[3]; ++y) {
+                std::vector<std::uint8_t> row(std::size_t(d.depthWidth) * depthFormat_.bytes);
+                for (unsigned x = 0; x < d.depthWidth; ++x) depthFormat_.store(&row[std::size_t(x) * depthFormat_.bytes], value, nullptr, 1);
+                const std::uint64_t from = std::uint64_t(d.scissor[0]) * depthFormat_.bytes, to = std::uint64_t(d.scissor[2]) * depthFormat_.bytes;
+                if (from < to && to <= row.size() &&
+                    !memory_.write(d.depthTarget + std::uint64_t(y) * row.size() + from, row.data() + from, std::size_t(to - from))) {
+                    stats.fail("unwritable depth buffer"); return false;
+                }
+            }
+            return true;
+        }
         GCNCodeCache vsCache, psCache;
         GCNImageCache images; // textures as they are for this draw
         std::vector<Vertex> vertices;
@@ -78,11 +124,65 @@ private:
             triangles.push_back({vertices[k], vertices[k + 1], vertices[k + 2]});
             triangles.push_back({vertices[k + 2], vertices[k + 1], fourth});
         }
-        for (const auto& triangle : triangles) if (!rasterize(d, triangle, psCache, images)) return false;
+        // Every other triangle of a strip turns the other way.
+        for (std::size_t k = 0; k < triangles.size(); ++k)
+            if (!rasterize(d, triangles[k], d.primitive == 6 && (k & 1), psCache, images)) return false;
         return true;
     }
+    static PM4Draw::ColourTarget colour(const PM4Draw& d, unsigned slot) {
+        if (slot) return d.more[slot - 1];
+        PM4Draw::ColourTarget t;
+        if (d.colour) { t.base = d.target; t.format = d.format; t.number = d.number; t.swap = d.swap; t.mask = d.mask; t.blend = d.blend; }
+        return t;
+    }
+    bool clearTarget(const PM4Draw& d) {
+        std::vector<std::uint8_t> row(std::size_t(d.pitch) * formats_[0].bytes);
+        const auto* words = reinterpret_cast<const std::uint8_t*>(d.clearWords);
+        for (std::size_t k = 0; k < row.size(); ++k) row[k] = words[k % formats_[0].bytes % sizeof d.clearWords];
+        for (unsigned y = 0; y < d.height; ++y)
+            if (!memory_.write(d.target + std::uint64_t(y) * row.size(), row.data(), row.size())) return false;
+        return true;
+    }
+    // ZFUNC: never, <, =, <=, >, !=, >=, always.
+    static bool passes(unsigned func, float z, float stored) {
+        switch (func) {
+        case 0: return false; case 1: return z < stored; case 2: return z == stored; case 3: return z <= stored;
+        case 4: return z > stored; case 5: return z != stored; case 6: return z >= stored; default: return true;
+        }
+    }
+    // The tile's lanes that pass the depth test against the buffer.
+    bool testDepth(const PM4Draw& d, const float z[64], std::uint64_t& covered, int tx, int ty) {
+        return depthRows(d, covered, tx, ty, false, [&](unsigned lane, float& stored) {
+            if (!passes(d.depthFunc, z[lane], stored)) covered &= ~(1ull << lane);
+        });
+    }
+    bool writeDepth(const PM4Draw& d, const float z[64], std::uint64_t covered, int tx, int ty) {
+        return depthRows(d, covered, tx, ty, true, [&](unsigned lane, float& stored) { stored = d.depthClear ? d.depthClearValue : z[lane]; });
+    }
+    template <class Pixel> bool depthRows(const PM4Draw& d, const std::uint64_t& covered, int tx, int ty, bool store, Pixel&& pixel) {
+        const unsigned bytes = depthFormat_.bytes;
+        for (unsigned row = 0; row < 8; ++row) {
+            if (!(covered & rowLanes(row))) continue;
+            std::uint8_t texels[32];
+            const std::uint64_t address = d.depthTarget + (std::uint64_t(ty + int(row)) * d.depthWidth + std::uint64_t(tx)) * bytes;
+            if (!memory_.read(address, texels, 8 * bytes)) { stats.fail("unreadable depth buffer"); return false; }
+            for (unsigned column = 0; column < 8; ++column) {
+                const unsigned lane = laneAt(column, row);
+                if (!((covered >> lane) & 1)) continue;
+                float value[4];
+                std::uint32_t raw[4];
+                depthFormat_.load(texels + column * bytes, value, raw);
+                pixel(lane, value[0]);
+                if (store) depthFormat_.store(texels + column * bytes, value, raw, 1);
+            }
+            if (store && !memory_.write(address, texels, 8 * bytes)) { stats.fail("unwritable depth buffer"); return false; }
+        }
+        return true;
+    }
+    static std::uint64_t rowLanes(unsigned row) { return 0x3333ull << (16 * (row >> 1)) << (2 * (row & 1)); }
+    static unsigned laneAt(unsigned column, unsigned row) { return ((row >> 1) * 4 + (column >> 1)) * 4 + (column & 1) + 2 * (row & 1); }
 
-    bool rasterize(const PM4Draw& d, const std::array<Vertex, 3>& t, GCNCodeCache& cache, GCNImageCache& images) {
+    bool rasterize(const PM4Draw& d, const std::array<Vertex, 3>& t, bool turned, GCNCodeCache& cache, GCNImageCache& images) {
         // Viewport transform (PA_CL_VPORT_*, PA_CL_VTE_CNTL).
         const std::uint32_t vte = d.vte;
         float sx[3], sy[3], sz[3], rw[3];
@@ -99,11 +199,15 @@ private:
         }
         const float area = (sx[1] - sx[0]) * (sy[2] - sy[0]) - (sx[2] - sx[0]) * (sy[1] - sy[0]);
         if (area == 0 || !std::isfinite(area)) return true;
+        // Positive area: clockwise on screen (y goes down).
+        const bool front = ((area > 0) != turned) == d.frontClockwise;
+        if (d.primitive != 0x11 && ((d.cull >> (front ? 0 : 1)) & 1)) return true;
         int minX = int(d.scissor[0]), minY = int(d.scissor[1]), maxX = int(d.scissor[2]), maxY = int(d.scissor[3]);
         minX = std::max(minX, int(std::floor(std::min({sx[0], sx[1], sx[2]}))));
         minY = std::max(minY, int(std::floor(std::min({sy[0], sy[1], sy[2]}))));
         maxX = std::min(maxX, int(std::ceil(std::max({sx[0], sx[1], sx[2]}))) + 1);
         maxY = std::min(maxY, int(std::ceil(std::max({sy[0], sy[1], sy[2]}))) + 1);
+        if (depthFormat_.bytes) { maxX = std::min(maxX, int(d.depthWidth)); maxY = std::min(maxY, int(d.depthHeight)); }
         if (minX >= maxX || minY >= maxY) return true;
         const float sign = area > 0 ? 1.0f : -1.0f;
         // Top-left rule: a pixel exactly on an edge belongs to top or left edges only.
@@ -134,7 +238,9 @@ private:
             for (int tx = minX & ~7; tx < maxX; tx += 8) {
                 GCNWave wave(memory_, 64, &cache);
                 wave.images = &images;
+                wave.linearImages = &surfaces_;
                 std::uint64_t covered = 0;
+                float depths[64];
                 for (unsigned lane = 0; lane < 64; ++lane) {
                     const unsigned quad = lane >> 2;
                     const int x = tx + 2 * int(quad & 3) + int(lane & 1), y = ty + 2 * int(quad >> 2) + int((lane >> 1) & 1);
@@ -145,6 +251,7 @@ private:
                     if (inside && x >= minX && x < maxX && y >= minY && y < maxY) covered |= 1ull << lane;
                     // Barycentrics (also for helper lanes, by extrapolation).
                     const float b0 = e0 / (sign * area), b1 = e1 / (sign * area), b2 = e2 / (sign * area);
+                    depths[lane] = std::fmin(std::fmax(b0 * sz[0] + b1 * sz[1] + b2 * sz[2], 0.0f), 1.0f);
                     const float q0 = b0 * rw[0], q1 = b1 * rw[1], q2 = b2 * rw[2], qs = q0 + q1 + q2;
                     const float pi = qs != 0 ? q1 / qs : b1, pj = qs != 0 ? q2 / qs : b2;
                     // SPI_PS_INPUT_ADDR decides the input VGPR layout.
@@ -160,63 +267,75 @@ private:
                         else if (bit == 9) value[0] = py;
                         else if (bit == 10) value[0] = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
                         else if (bit == 11) value[0] = qs;
-                        else if (bit == 12) value[0] = area > 0 ? 1.0f : 0.0f;
+                        else if (bit == 12) value[0] = front || d.primitive == 0x11 ? 1.0f : 0.0f;
                         else if (bit == 14) { wave.v(reg, lane) = 1; ++reg; continue; }
                         for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, lane) = gcn_detail::u32(value[k]);
                         reg += sizes[bit];
                     }
                 }
+                if (covered && depthFormat_.bytes && d.depthTest && !d.depthClear && !testDepth(d, depths, covered, tx, ty)) return false;
                 if (!covered) continue;
+                const bool writesDepth = depthFormat_.bytes && (d.depthClear || (d.depthTest && d.depthWrite));
+                if (!d.ps) { // depth only, no pixel program
+                    if (writesDepth && !writeDepth(d, depths, covered, tx, ty)) return false;
+                    continue;
+                }
                 for (unsigned k = 0; k < d.psUserCount; ++k) wave.s[k] = d.psUser[k];
                 wave.setExec(covered);
                 wave.attribute = [&](unsigned attr, unsigned chan) { return planes[attr & 31][chan & 3]; };
                 if (!wave.run(d.ps)) { stats.fail("PS: " + wave.error); return false; }
+                // Lanes the program discarded export nothing.
+                std::uint64_t kept = wave.exports.empty() ? covered : 0;
                 for (const auto& e : wave.exports) {
-                    if (e.target != 0) continue;
-                    if (!writeColor(d, e, covered, tx, ty)) return false;
+                    kept |= e.mask & covered;
+                    if (e.target < 8 && formats_[e.target].bytes && !writeColor(d, colour(d, e.target), formats_[e.target], e, covered, tx, ty)) return false;
                 }
+                if (writesDepth && kept && !writeDepth(d, depths, kept, tx, ty)) return false;
             }
         }
         return true;
     }
 
-    bool writeColor(const PM4Draw& d, const GCNExport& e, std::uint64_t covered, int tx, int ty) {
+    bool writeColor(const PM4Draw& d, const PM4Draw::ColourTarget& target, const PM4SurfaceFormat& format, const GCNExport& e,
+                    std::uint64_t covered, int tx, int ty) {
         for (unsigned row = 0; row < 8; ++row) {
             // Rows of the tile with no covered pixel may lie past the target.
-            const std::uint64_t rowLanes = 0x3333ull << (16 * (row >> 1)) << (2 * (row & 1));
-            if (!(covered & e.mask & rowLanes)) continue;
-            std::uint8_t pixels[32];
-            const std::uint64_t address = d.target + (std::uint64_t(ty + int(row)) * d.pitch + std::uint64_t(tx)) * 4;
-            if (!memory_.read(address, pixels, sizeof pixels)) { stats.fail("unreadable colour target"); return false; }
+            if (!(covered & e.mask & rowLanes(row))) continue;
+            std::uint8_t pixels[8 * 16];
+            const std::uint64_t address = target.base + (std::uint64_t(ty + int(row)) * d.pitch + std::uint64_t(tx)) * format.bytes;
+            if (!memory_.read(address, pixels, 8 * format.bytes)) { stats.fail("unreadable colour target"); return false; }
             bool changed = false;
             for (unsigned column = 0; column < 8; ++column) {
-                const unsigned lane = ((row >> 1) * 4 + (column >> 1)) * 4 + (column & 1) + 2 * (row & 1);
+                const unsigned lane = laneAt(column, row);
                 if (!((covered >> lane) & 1) || !((e.mask >> lane) & 1)) continue;
-                float c[4];
+                float c[4] = {};
+                std::uint32_t raw[4] = {};
                 if (e.compressed) {
-                    c[0] = gcn_detail::f16(e.value[0][lane] & 0xffff); c[1] = gcn_detail::f16(e.value[0][lane] >> 16);
-                    c[2] = gcn_detail::f16(e.value[1][lane] & 0xffff); c[3] = gcn_detail::f16(e.value[1][lane] >> 16);
-                } else for (unsigned k = 0; k < 4; ++k) c[k] = (e.enable >> k) & 1 ? f(e.value[k][lane]) : (k == 3 ? 1.0f : 0.0f);
-                // Byte positions of R, G, B, A for CB COMP_SWAP STD, ALT, STD_REV, ALT_REV.
-                static const unsigned order[4][4] = {{0, 1, 2, 3}, {2, 1, 0, 3}, {3, 2, 1, 0}, {1, 2, 3, 0}};
-                std::uint8_t* p = pixels + 4 * column;
-                float dst[4];
-                for (unsigned k = 0; k < 4; ++k) dst[k] = float(p[order[d.swap][k]]) / 255.0f;
-                if ((d.blend >> 30) & 1) blendColor(d.blend, c, dst, d.blendConstant);
-                for (unsigned k = 0; k < 4; ++k) {
-                    if (!((d.mask >> k) & 1)) continue;
-                    const float v = std::isnan(c[k]) ? 0.0f : std::fmin(std::fmax(c[k], 0.0f), 1.0f);
-                    p[order[d.swap][k]] = std::uint8_t(std::lround(v * 255.0f));
+                    for (unsigned k = 0; k < 4; ++k) {
+                        raw[k] = (e.value[k >> 1][lane] >> (16 * (k & 1))) & 0xffff;
+                        if (format.number == 5) raw[k] = std::uint32_t(std::int32_t(std::int16_t(raw[k])));
+                        c[k] = gcn_detail::f16(raw[k] & 0xffff);
+                    }
+                } else for (unsigned k = 0; k < 4; ++k) {
+                    raw[k] = (e.enable >> k) & 1 ? e.value[k][lane] : 0;
+                    c[k] = (e.enable >> k) & 1 ? f(e.value[k][lane]) : (k == 3 ? 1.0f : 0.0f);
                 }
+                if (((target.blend >> 30) & 1) && !format.integer()) {
+                    float dst[4];
+                    std::uint32_t unused[4];
+                    format.load(pixels + column * format.bytes, dst, unused);
+                    blendColor(target.blend, c, dst, d.blendConstant, format.normalized());
+                }
+                format.store(pixels + column * format.bytes, c, raw, target.mask);
                 changed = true;
             }
-            if (changed && !memory_.write(address, pixels, sizeof pixels)) { stats.fail("unwritable colour target"); return false; }
+            if (changed && !memory_.write(address, pixels, 8 * format.bytes)) { stats.fail("unwritable colour target"); return false; }
         }
         return true;
     }
-    // UNORM blending; MIN/MAX compare unweighted components.
-    static void blendColor(std::uint32_t control, float c[4], const float dst[4], const float constant[4]) {
-        for (unsigned k = 0; k < 4; ++k)
+    // MIN/MAX compare unweighted components; only normalized targets clamp the source.
+    static void blendColor(std::uint32_t control, float c[4], const float dst[4], const float constant[4], bool clamp) {
+        for (unsigned k = 0; clamp && k < 4; ++k)
             c[k] = std::isnan(c[k]) ? 0.0f : std::fmin(std::fmax(c[k], 0.0f), 1.0f);
         auto factor = [&](unsigned code, unsigned k) -> float {
             switch (code) {
