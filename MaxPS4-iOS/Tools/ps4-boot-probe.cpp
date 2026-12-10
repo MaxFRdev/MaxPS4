@@ -1,5 +1,5 @@
 // Host command (Linux, FEX linked build): how far a game boots in the engine.
-// Usage: ps4-boot-probe <game directory> [frame directory] [press|-] [save directory]
+// Usage: ps4-boot-probe <game directory> [frame directory] [press|-] [save directory] [question file]
 // Loads <dir>/sce_module/*.prx then <dir>/eboot.bin, links them with the
 // engine's HLE (prepare_orbis_general) in import probe mode, so that every
 // missing import is a stub reported on stderr at its first call, mounts <dir> as /app0 and runs the
@@ -13,7 +13,9 @@
 // presses cross (and options, one time in four) for 3 flips out of 10, to pass
 // title screens and menus. The save directory, outside the game's, receives
 // sceSaveData's directories; without one, mounting a save fails. One flip in 60
-// also prints what each guest thread is doing. Game files are only read.
+// also prints what each guest thread is doing. The question file is read when it appears, then
+// removed: each line "<hex address> <decimal length>" prints that guest memory, so that
+// a stalled game can be examined without a debugger. Game files are only read.
 #include "../Native/maxps4_fex_runtime.h"
 #include <algorithm>
 #include <atomic>
@@ -28,6 +30,8 @@
 #include <iterator>
 #include <string>
 #include <vector>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace {
 // PNG with stored (uncompressed) deflate blocks: RGBA8, no dependency.
@@ -92,14 +96,36 @@ bool write_png(const std::string& path, const maxps4_videoout_frame& frame, cons
     chunk(f, "IEND", {});
     return bool(f);
 }
+// Answers the question file. Guest memory is at its own address in this process;
+// process_vm_readv refuses an unmapped address instead of faulting.
+void answer(const std::string& path) {
+    std::ifstream file(path);
+    if (!file) return;
+    std::string line;
+    while (std::getline(file, line)) {
+        unsigned long long at = 0;
+        unsigned length = 0;
+        if (std::sscanf(line.c_str(), "%llx %u", &at, &length) != 2 || !length || length > 1U << 20) continue;
+        std::vector<uint8_t> bytes(length);
+        iovec to{bytes.data(), length}, from{reinterpret_cast<void*>(uintptr_t(at)), length};
+        const ssize_t got = process_vm_readv(getpid(), &to, 1, &from, 1, 0);
+        std::string text;
+        char digits[4];
+        for (ssize_t i = 0; i < got; ++i) { std::snprintf(digits, sizeof digits, "%02x", bytes[size_t(i)]); text += digits; }
+        std::fprintf(stderr, "mem 0x%llx %zd %s\n", at, got, text.c_str());
+    }
+    file.close();
+    std::remove(path.c_str());
+}
 // Stands in for the display: vblanks, flip completion, saved frames.
-void display(maxps4_fex_engine* engine, const std::string& directory, bool press, std::atomic<bool>& done) {
+void display(maxps4_fex_engine* engine, const std::string& directory, bool press, const std::string& questions, std::atomic<bool>& done) {
     uint64_t flips = 0;
     unsigned saved = 0;
     std::vector<uint8_t> pixels, last;
     while (!done) {
         std::this_thread::sleep_for(std::chrono::milliseconds(16));
         maxps4_fex_engine_videoout_vblank(engine, 1);
+        if (!questions.empty()) answer(questions);
         const uint32_t button = flips / 10 % 4 == 3 ? 0x8 : 0x4000; // Options, cross.
         maxps4_fex_engine_pad_update(engine, press && flips % 10 >= 7 ? button : 0, 128, 128, 128, 128, 0, 0, 1);
         maxps4_videoout_frame frame{};
@@ -133,7 +159,7 @@ void display(maxps4_fex_engine* engine, const std::string& directory, bool press
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images] [press|-] [dossier des sauvegardes]\n", stderr); return 2; }
+    if (argc < 2) { std::fputs("usage: ps4-boot-probe <dossier du jeu> [dossier des images] [press|-] [dossier des sauvegardes] [fichier de questions]\n", stderr); return 2; }
     const std::filesystem::path root = std::filesystem::absolute(argv[1]);
     const std::string frames = argc > 2 ? argv[2] : "";
     if (!frames.empty()) std::filesystem::create_directories(frames);
@@ -158,7 +184,8 @@ int main(int argc, char** argv) {
     uint32_t backend = 0;
     std::fflush(stdout);
     std::atomic<bool> done{false};
-    std::thread screen(display, engine, frames, argc > 3 && !std::strcmp(argv[3], "press"), std::ref(done));
+    std::thread screen(display, engine, frames, argc > 3 && !std::strcmp(argv[3], "press"),
+        std::string(argc > 5 ? argv[5] : ""), std::ref(done));
     const int status = maxps4_fex_engine_run_orbis(engine, &value, &backend, &entry);
     done = true;
     screen.join();
