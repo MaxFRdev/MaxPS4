@@ -42,6 +42,8 @@
 #include <limits>
 #include <unistd.h>
 #include <cerrno>
+#include <memory>
+#include <utility>
 #include <mutex>
 #include "maxps4_hle_timing.h"
 #include "maxps4_fatal_fault_log.h"
@@ -289,12 +291,20 @@ public:
         return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count());
     }
-    // This guest thread's slot; null once all slots are taken.
+    // This guest thread's slot, else a free one, else that of a thread that
+    // ended; null when 32 threads are alive.
     Activity* activity_slot() {
         for (auto& a : activity) if (a.thread.load(std::memory_order_relaxed) == guest_thread) return &a;
         for (auto& a : activity) {
             uint64_t free = 0;
             if (a.thread.compare_exchange_strong(free, guest_thread)) return &a;
+        }
+        for (auto& a : activity) {
+            uint64_t ended = a.thread.load();
+            if (a.inside.load() || a.service.load() != uint32_t(maxps4::PS4KernelService::thread_exit) ||
+                !a.thread.compare_exchange_strong(ended, guest_thread)) continue;
+            a.service = 0; a.returned = 0; a.caller = 0; a.clear_times();
+            return &a;
         }
         return nullptr;
     }
@@ -302,6 +312,10 @@ public:
     static inline thread_local uint64_t guest_thread = 1;
     // Static TLS thread pointer of a child guest thread (0: the image's own).
     static inline thread_local uint64_t guest_tls = 0;
+    // A new guest thread's progress, which its creator waits for (GuestThreads::
+    // create): running guest code, then its first HLE call or its end.
+    enum : int { thread_starting, thread_running, thread_arrived };
+    static inline thread_local std::atomic<int>* arrival = nullptr;
     // The stop, for the report: when it was asked, when threads were told to
     // end, and how many ended at a call (the rest stop on a signal).
     std::atomic<uint64_t> stop_asked_ns {0}, stop_told_ns {0};
@@ -315,6 +329,7 @@ public:
         int64_t result = maxps4::ps4::kernel_error(maxps4::ps4::nosys);
         if (!linker && image && kernel && memory && r[x86::REG_RAX] <= UINT32_MAX &&
             image->hle_gate(state.rip, static_cast<uint32_t>(r[x86::REG_RAX]))) {
+            if (arrival) { arrival->store(thread_arrived); arrival = nullptr; }
             // Inside the call this thread counts as suspended at once (FEX
             // spilled its registers into State); see GuestControls.
             GuestControl* control = GuestControls::self;
@@ -1477,11 +1492,17 @@ public:
         slot->rsp = top - 8; slot->fs = tp; slot->value = 0;
         slot->finished = slot->joining = slot->ends_process = false;
         slot->detached = detached;
+        // Shared: the slot may serve another thread before this call returns.
+        const auto arrival = std::make_shared<std::atomic<int>>(int(ProbeAddressSpace::thread_starting));
         // Suspendable from now on: before it starts, it waits at its entry.
         slot->control.reset(id, slot->rsp, slot->entry);
         GuestControls::add(&slot->control);
         try {
-            slot->host = std::thread([this, thread = &*slot] { run(*thread); });
+            slot->host = std::thread([this, thread = &*slot, arrival] {
+                ProbeAddressSpace::arrival = arrival.get();
+                run(*thread);
+                ProbeAddressSpace::arrival = nullptr;
+            });
         } catch (const std::system_error&) {
             GuestControls::remove(&slot->control);
             identities.detach(id);
@@ -1489,6 +1510,26 @@ public:
         }
         slot->control.host.store(slot->host.native_handle());
         slot->used = true;
+        guard.unlock();
+        // On a PS4 the new thread runs on another core within microseconds;
+        // here FEX first sets it up and compiles its code. Some games count on
+        // the former: Sleeping Dogs passes a structure of a stack frame it
+        // leaves right after this call, and its loading screen then waited
+        // forever for a thread that had read something else. So let the thread
+        // reach its first HLE call (or its end), by when it has read its
+        // argument: at most 50 ms once it runs guest code, 1 s in all.
+        using Clock = std::chrono::steady_clock;
+        auto limit = Clock::now() + std::chrono::seconds(1);
+        for (bool running = false; !ending(); ) {
+            const int state = arrival->load();
+            if (state == ProbeAddressSpace::thread_arrived) break;
+            if (state == ProbeAddressSpace::thread_running && !running) {
+                running = true;
+                limit = std::min(limit, Clock::now() + std::chrono::milliseconds(50));
+            }
+            if (Clock::now() >= limit) break;
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
         return 0;
     }
     // scePthreadJoin(thread, void** value); pthread_timedjoin_np gives up
@@ -1716,6 +1757,7 @@ private:
                     thread.control.fex.store(fex);
                     GuestControls::self = &thread.control;
                     GuestControls::park_here(); // suspended before it started
+                    if (ProbeAddressSpace::arrival) ProbeAddressSpace::arrival->store(ProbeAddressSpace::thread_running);
                     context->ExecuteThread(fex);
                     GuestControls::self = nullptr;
                     { std::lock_guard listed(GuestControls::lock); thread.control.fex.store(nullptr); }
@@ -1732,6 +1774,8 @@ private:
                 context->DestroyThread(fex);
             }
         }
+        // It ended, perhaps without any call (or FEX refused it).
+        if (auto* arrival = std::exchange(ProbeAddressSpace::arrival, nullptr)) arrival->store(ProbeAddressSpace::thread_arrived);
         current = nullptr;
         GuestControls::remove(&thread.control);
         bool stop_main = false;

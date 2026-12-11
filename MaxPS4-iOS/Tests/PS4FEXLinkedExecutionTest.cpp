@@ -757,11 +757,11 @@ int main(int argc, char** argv) {
         std::puts("PASS general float arguments in XMM0/XMM1 -> sceFontStyleFrameSetScalePixel(12.5, 24) -> GetScalePixel -> exit(49)");
         maxps4_fex_engine_close(process);
     }
-    for (int which=0; which<2; ++which) {
+    for (int which=0; which<3; ++which) {
         // sceNpCreateThread (remapped to the guest thread service) and
         // sceNpJoinThread; pthread_timedjoin_np with an invalid, a past and a
-        // far deadline.
-        auto app = which ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app();
+        // far deadline; an argument the creator clears once the thread exists.
+        auto app = which==1 ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app(which==2);
         const maxps4_orbis_module modules[] = {
             {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
         maxps4_fex_engine* process = nullptr;
@@ -776,9 +776,10 @@ int main(int argc, char** argv) {
         const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
         maxps4_fex_cpu_report report{};
         CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
-        std::printf("general %s: run=%d exited=%u status=%d\n",which ? "timed join" : "NpCommon thread",ran,report.exited,report.exit_status);
-        CHECK(ran==0 && report.exited==1 && report.exit_status==(which ? 84 : 42));
-        std::puts(which ? "PASS general pthread_timedjoin_np: invalid deadline EINVAL, past deadline ETIMEDOUT (still joinable), far deadline joins -> exit(84)" :
+        std::printf("general %s: run=%d exited=%u status=%d\n",which==2 ? "passing argument" : which ? "timed join" : "NpCommon thread",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==(which==1 ? 84 : 42));
+        std::puts(which==2 ? "PASS general thread reads its argument before its creator goes on -> exit(42)" :
+                  which ? "PASS general pthread_timedjoin_np: invalid deadline EINVAL, past deadline ETIMEDOUT (still joinable), far deadline joins -> exit(84)" :
                           "PASS general sceNpCreateThread (name on the stack) -> sceNpJoinThread -> child's value -> exit(42)");
         maxps4_fex_engine_close(process);
     }

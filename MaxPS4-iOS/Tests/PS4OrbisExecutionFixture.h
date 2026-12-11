@@ -617,8 +617,10 @@ inline std::vector<uint8_t> make_general_float_args_app() {
 }
 // sceNpCreateThread(thread*, entry, 40, priority 0, stack 64 KiB, affinity 0,
 // name (stack)) and sceNpJoinThread: the child returns its argument + 2;
-// exits with it (42), or the failing call's error.
-inline std::vector<uint8_t> make_general_np_thread_app() {
+// exits with it (42), or the failing call's error. With `passing`, the argument
+// is the address of a word holding 40 that the creator clears as soon as the
+// call returns (Sleeping Dogs passes a structure of a stack frame it leaves).
+inline std::vector<uint8_t> make_general_np_thread_app(bool passing=false) {
     auto b=make_kernel_app();
     const std::initializer_list<const char*> nids={"fhJ5uKzcn0w","EjMsfO3GCIA"};
     use_libkernel_imports(b,nids);
@@ -633,7 +635,7 @@ inline std::vector<uint8_t> make_general_np_thread_app() {
     std::copy(names.begin(),names.end(),b.begin()+0x600);
     orbis_fixture::setTag(b,0x61000037,names.size());
     orbis_fixture::setTag(b,0x6100000f,module|(uint64_t{1}<<32)|(uint64_t{1}<<48));
-    constexpr uint64_t name=data+0x80, handle=data+0x100, value=data+0x108;
+    constexpr uint64_t name=data+0x80, handle=data+0x100, value=data+0x108, word=data+0x110;
     std::vector<uint8_t> code; std::vector<size_t> failures;
     auto emit=[&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(),bytes); };
     auto imm=[&](uint64_t v,size_t w) { for(size_t n=0;n<w;++n) code.push_back(uint8_t(v>>(8*n))); };
@@ -642,15 +644,20 @@ inline std::vector<uint8_t> make_general_np_thread_app() {
     };
     auto check=[&] { emit({0x85,0xc0,0x0f,0x85}); failures.push_back(code.size()); imm(0,4); };
     emit({0x53,0x48,0x89,0xf3});                                   // PUSH RBX; MOV RBX,RSI (exit)
+    if(passing) { rip({0xc7,0x05},word,4); imm(40,4); }            // word = 40
     emit({0x48,0x83,0xec,0x08}); rip({0x48,0x8d,0x05},name); emit({0x50}); // SUB RSP,8; PUSH name
     rip({0x48,0x8d,0x3d},handle); rip({0x48,0x8d,0x35},0); const size_t child_ref=code.size()-4;
-    emit({0xba,40,0,0,0, 0x31,0xc9, 0x41,0xb8}); imm(0x10000,4); emit({0x45,0x31,0xc9}); // EDX=40 ECX=0 R8D=64K R9D=0
-    rip({0xff,0x15},data); emit({0x48,0x83,0xc4,0x10}); check();  // create; ADD RSP,16
+    if(passing) rip({0x48,0x8d,0x15},word); else emit({0xba,40,0,0,0}); // RDX=&word or 40
+    emit({0x31,0xc9, 0x41,0xb8}); imm(0x10000,4); emit({0x45,0x31,0xc9}); // ECX=0 R8D=64K R9D=0
+    rip({0xff,0x15},data);                                         // create
+    if(passing) { rip({0xc7,0x05},word,4); imm(0,4); }             // word = 0
+    emit({0x48,0x83,0xc4,0x10}); check();                          // ADD RSP,16
     rip({0x48,0x8b,0x3d},handle); rip({0x48,0x8d,0x35},value); rip({0xff,0x15},data+8); check(); // join
     rip({0x8b,0x3d},value); emit({0xff,0xd3,0xf4});                // exit(value)
     const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
     for(size_t at:failures) put(code,at,fail-(at+4),4);
     const size_t child=code.size(); put(code,child_ref,child-(child_ref+4),4);
+    if(passing) emit({0x8b,0x3f});                                 // child: EDI = [RDI]
     emit({0x8d,0x47,0x02,0xc3});                                   // child: EAX = EDI + 2; RET
     b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
     put(b,64+8,0xc00); put(b,64+32,code.size()); put(b,64+40,code.size());
