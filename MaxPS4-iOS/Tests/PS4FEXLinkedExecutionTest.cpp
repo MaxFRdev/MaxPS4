@@ -757,11 +757,12 @@ int main(int argc, char** argv) {
         std::puts("PASS general float arguments in XMM0/XMM1 -> sceFontStyleFrameSetScalePixel(12.5, 24) -> GetScalePixel -> exit(49)");
         maxps4_fex_engine_close(process);
     }
-    for (int which=0; which<3; ++which) {
+    for (int which=0; which<4; ++which) {
         // sceNpCreateThread (remapped to the guest thread service) and
         // sceNpJoinThread; pthread_timedjoin_np with an invalid, a past and a
-        // far deadline; an argument the creator clears once the thread exists.
-        auto app = which==1 ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app(which==2);
+        // far deadline; an argument the creator clears once the thread exists;
+        // a thread that jumps to data, which ends the run as a fault.
+        auto app = which==1 ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app(which>=2,which==3);
         const maxps4_orbis_module modules[] = {
             {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
         maxps4_fex_engine* process = nullptr;
@@ -776,6 +777,16 @@ int main(int argc, char** argv) {
         const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
         maxps4_fex_cpu_report report{};
         CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        if (which==3) {
+            maxps4_fex_guest_fault fault{};
+            const int known = maxps4_fex_engine_last_guest_fault(process,&fault);
+            std::printf("general thread astray: run=%d fault=%d signal=%d rip=0x%llx address=0x%llx entry=0x%llx\n",ran,known,fault.signal,
+                        (unsigned long long)fault.rip,(unsigned long long)fault.address,(unsigned long long)fault.thread_entry);
+            CHECK(ran==-EFAULT && known==0 && fault.signal==SIGSEGV && fault.rip==fault.address && fault.thread_entry!=0);
+            std::puts("PASS general thread that jumps to data -> reported as a fault, not a silent end");
+            maxps4_fex_engine_close(process);
+            continue;
+        }
         std::printf("general %s: run=%d exited=%u status=%d\n",which==2 ? "passing argument" : which ? "timed join" : "NpCommon thread",ran,report.exited,report.exit_status);
         CHECK(ran==0 && report.exited==1 && report.exit_status==(which==1 ? 84 : 42));
         std::puts(which==2 ? "PASS general thread reads its argument before its creator goes on -> exit(42)" :

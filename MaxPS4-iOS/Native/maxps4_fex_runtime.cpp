@@ -313,8 +313,9 @@ public:
     // Static TLS thread pointer of a child guest thread (0: the image's own).
     static inline thread_local uint64_t guest_tls = 0;
     // A new guest thread's progress, which its creator waits for (GuestThreads::
-    // create): running guest code, then its first HLE call or its end.
-    enum : int { thread_starting, thread_running, thread_arrived };
+    // create): running guest code, then its first HLE call or its end, or that
+    // FEX could not set it up.
+    enum : int { thread_starting, thread_running, thread_arrived, thread_refused };
     static inline thread_local std::atomic<int>* arrival = nullptr;
     // The stop, for the report: when it was asked, when threads were told to
     // end, and how many ended at a call (the rest stop on a signal).
@@ -1381,6 +1382,12 @@ static maxps4_fex_guest_fault guest_fault(int signal, int code, uint64_t address
     }
     return fault;
 }
+// FEX compiles a jump to memory that holds no code into a page fault, and
+// with ExitOnHLT that fault only leaves ExecuteThread, as a normal end does.
+bool ran_into_no_code(const FEXCore::Core::CpuStateFrame& frame) {
+    const auto& fault = frame.SynchronousFaultData;
+    return fault.FaultToTopAndGeneratedException && fault.TrapNo == FEXCore::X86State::X86_TRAPNO_PF;
+}
 // Initial FEX state of one guest thread (main or child): zero integer
 // registers, RIP/RSP, FS base, a guarded CALL/RET stack and a GDT holding one
 // 64-bit user code segment. Owns that host memory until the thread is gone.
@@ -1490,7 +1497,7 @@ public:
         }
         slot->id = id; slot->entry = call.rdx; slot->arg = call.rcx;
         slot->rsp = top - 8; slot->fs = tp; slot->value = 0;
-        slot->finished = slot->joining = slot->ends_process = false;
+        slot->finished = slot->joining = slot->ends_process = slot->left = false;
         slot->detached = detached;
         // Shared: the slot may serve another thread before this call returns.
         const auto arrival = std::make_shared<std::atomic<int>>(int(ProbeAddressSpace::thread_starting));
@@ -1517,17 +1524,35 @@ public:
         // leaves right after this call, and its loading screen then waited
         // forever for a thread that had read something else. So let the thread
         // reach its first HLE call (or its end), by when it has read its
-        // argument: at most 50 ms once it runs guest code, 1 s in all.
+        // argument. A thread that computes without any call holds its creator
+        // up for nothing, a thread not waited for long enough on a loaded
+        // device jumps to whatever the stack holds by then: 1 s to start, then
+        // 500 ms.
         using Clock = std::chrono::steady_clock;
         auto limit = Clock::now() + std::chrono::seconds(1);
         for (bool running = false; !ending(); ) {
             const int state = arrival->load();
             if (state == ProbeAddressSpace::thread_arrived) break;
+            if (state == ProbeAddressSpace::thread_refused) {
+                // No guest code ran: the game must not wait for this thread.
+                guard.lock();
+                if (stopping || !slot->used || slot->id != id) return kernel_error(again);
+                slot->used = false;
+                std::thread host = std::move(slot->host);
+                guard.unlock();
+                if (host.joinable()) host.join();
+                identities.detach(id);
+                return kernel_error(again);
+            }
             if (state == ProbeAddressSpace::thread_running && !running) {
                 running = true;
-                limit = std::min(limit, Clock::now() + std::chrono::milliseconds(50));
+                limit = Clock::now() + std::chrono::milliseconds(500);
             }
-            if (Clock::now() >= limit) break;
+            if (Clock::now() >= limit) {
+                std::fprintf(stderr, "guest thread %llu: no call yet %s, its creator goes on\n", (unsigned long long)id,
+                             running ? "500 ms after it started" : "after 1 s, not started");
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         return 0;
@@ -1585,13 +1610,13 @@ public:
     // the SYSCALL ends the calling thread. On the main thread the process
     // lives on until its other threads end (wait()).
     void exit(uint64_t value) {
-        if (current) { current->value = value; return; }
+        if (current) { current->value = value; current->left = true; return; }
         std::lock_guard guard(lock);
         main_exited = true;
     }
     // The entry's exit function: called from a child thread, that thread ends
     // on the HLT after the SYSCALL and then stops the main run.
-    void process_exit() { if (current) current->ends_process = true; }
+    void process_exit() { if (current) current->ends_process = current->left = true; }
     bool main_thread_exited() const {
         std::lock_guard guard(lock);
         return main_exited;
@@ -1721,6 +1746,7 @@ public:
 private:
     struct Thread {
         bool used = false, joining = false, finished = false, ends_process = false, detached = false;
+        bool left = false; // It called its exit (or the process's).
         uint64_t id = 0, entry = 0, arg = 0, rsp = 0, fs = 0, value = 0;
         std::thread host;
         GuestControl control; // Listed from create() until run() ends.
@@ -1745,12 +1771,15 @@ private:
         current = &thread;
         maxps4_fex_guest_fault fault {};
         std::string detail;
-        bool skip = false;
+        bool skip = false, entered = false;
         { std::lock_guard guard(lock); skip = stopping; }
         if (!skip) {
             FEXThreadSetup setup(page);
             if (auto* fex = context->CreateThread(thread.entry, thread.rsp)) {
-                if (setup.prepare(fex, thread.entry, thread.rsp, thread.fs) == 0) {
+                if (const int error = setup.prepare(fex, thread.entry, thread.rsp, thread.fs)) {
+                    std::fprintf(stderr, "guest thread %llu not started: errno=%d\n", (unsigned long long)thread.id, -error);
+                } else {
+                    entered = true;
                     fex->CurrentFrame->State.gregs[FEXCore::X86State::REG_RDI] = thread.arg;
                     GuestFaultGuard guard(context, fex, config, 0, false, {}, nullptr,
                         [this](uint64_t a,size_t n,uint32_t p) { return memory.permitted(a,n,p); });
@@ -1761,7 +1790,11 @@ private:
                     context->ExecuteThread(fex);
                     GuestControls::self = nullptr;
                     { std::lock_guard listed(GuestControls::lock); thread.control.fex.store(nullptr); }
-                    const int signal = guard.signal.load();
+                    int signal = guard.signal.load();
+                    if (!signal && ran_into_no_code(*fex->CurrentFrame)) {
+                        signal = SIGSEGV;
+                        guard.code = SEGV_ACCERR; guard.address = fex->CurrentFrame->State.rip;
+                    }
                     // SIGURG only comes from finish(): a stop, not a fault.
                     if (signal && signal != SIGURG) {
                         fault = guest_fault(signal, guard.code, guard.address, fex->CurrentFrame->State,
@@ -1770,12 +1803,27 @@ private:
                         fault.thread_entry = thread.entry; fault.thread_rsp = thread.rsp;
                         detail = guard.host_detail();
                     }
+                    // Neither an exit, nor a fault, nor a stop: a HLT.
+                    if (!signal && !thread.left && !ending()) {
+                        const auto& state = fex->CurrentFrame->State;
+                        uint64_t words[4] {};
+                        guest_read(thread.arg, words, sizeof words);
+                        std::fprintf(stderr, "guest thread %llu ended without exit: entry 0x%llx argument 0x%llx {0x%llx 0x%llx 0x%llx 0x%llx} "
+                                     "rip 0x%llx rsp 0x%llx (start 0x%llx) rax 0x%llx rdi 0x%llx\n",
+                                     (unsigned long long)thread.id, (unsigned long long)thread.entry, (unsigned long long)thread.arg,
+                                     (unsigned long long)words[0], (unsigned long long)words[1], (unsigned long long)words[2], (unsigned long long)words[3],
+                                     (unsigned long long)state.rip, (unsigned long long)state.gregs[FEXCore::X86State::REG_RSP],
+                                     (unsigned long long)thread.rsp, (unsigned long long)state.gregs[FEXCore::X86State::REG_RAX],
+                                     (unsigned long long)state.gregs[FEXCore::X86State::REG_RDI]);
+                    }
                 }
                 context->DestroyThread(fex);
+            } else {
+                std::fprintf(stderr, "guest thread %llu not started: FEX refused it\n", (unsigned long long)thread.id);
             }
         }
         // It ended, perhaps without any call (or FEX refused it).
-        if (auto* arrival = std::exchange(ProbeAddressSpace::arrival, nullptr)) arrival->store(ProbeAddressSpace::thread_arrived);
+        if (auto* arrival = std::exchange(ProbeAddressSpace::arrival, nullptr)) arrival->store(skip || entered ? ProbeAddressSpace::thread_arrived : ProbeAddressSpace::thread_refused);
         current = nullptr;
         GuestControls::remove(&thread.control);
         bool stop_main = false;
@@ -1783,7 +1831,10 @@ private:
             std::lock_guard guard(lock);
             if (fault.signal && !first_fault.signal) { first_fault = fault; first_detail = detail; stop_main = stopping = true; }
             if (thread.ends_process) stop_main = stopping = true;
-            if (stop_main) GuestControls::released.store(true);
+            if (stop_main) {
+                GuestControls::released.store(true);
+                ending_.store(true, std::memory_order_relaxed); // The others end at their next call.
+            }
             thread.finished = true; // `thread` may be reused from here on.
         }
         changed.notify_all();
@@ -2298,6 +2349,10 @@ int32_t executeImage(maxps4_fex_engine* engine, maxps4::GuestELF& image,
         if (profiler.joinable()) profiler.join();
         { std::lock_guard sampling(engine->sample_lock); engine->main_guard = nullptr; }
         int signal = guard.signal.load();
+        if (!signal && ran_into_no_code(*thread->CurrentFrame)) {
+            signal = SIGSEGV;
+            guard.code = SEGV_ACCERR; guard.address = state.rip;
+        }
         // scePthreadExit on the main thread: the other threads carry on.
         const bool main_exit = threads && !signal && threads->main_thread_exited();
         if (main_exit) threads->wait();

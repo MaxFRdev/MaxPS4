@@ -620,7 +620,8 @@ inline std::vector<uint8_t> make_general_float_args_app() {
 // exits with it (42), or the failing call's error. With `passing`, the argument
 // is the address of a word holding 40 that the creator clears as soon as the
 // call returns (Sleeping Dogs passes a structure of a stack frame it leaves).
-inline std::vector<uint8_t> make_general_np_thread_app(bool passing=false) {
+// With `astray` too, the child jumps to that word instead: data, not code.
+inline std::vector<uint8_t> make_general_np_thread_app(bool passing=false,bool astray=false) {
     auto b=make_kernel_app();
     const std::initializer_list<const char*> nids={"fhJ5uKzcn0w","EjMsfO3GCIA"};
     use_libkernel_imports(b,nids);
@@ -657,6 +658,7 @@ inline std::vector<uint8_t> make_general_np_thread_app(bool passing=false) {
     const size_t fail=code.size(); emit({0x89,0xc7,0xff,0xd3,0xf4});
     for(size_t at:failures) put(code,at,fail-(at+4),4);
     const size_t child=code.size(); put(code,child_ref,child-(child_ref+4),4);
+    if(astray) emit({0xff,0xe7});                                  // child: JMP RDI
     if(passing) emit({0x8b,0x3f});                                 // child: EDI = [RDI]
     emit({0x8d,0x47,0x02,0xc3});                                   // child: EAX = EDI + 2; RET
     b.resize(0xc00+code.size()); std::copy(code.begin(),code.end(),b.begin()+0xc00);
