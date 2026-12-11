@@ -6,10 +6,21 @@
 #include "maxps4_ps4_user_service.h"
 #include "maxps4_ps4_pad.h"
 #include "maxps4_ps4_audio_out.h"
+#include "maxps4_ps4_ajm.h"
+#include "maxps4_ps4_audio3d.h"
+#include "maxps4_ps4_fiber.h"
+#include "maxps4_ps4_font.h"
 #include "maxps4_ps4_gnm.h"
 #include "maxps4_ps4_gnm_queue.h"
+#include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdio>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 #include <mutex>
@@ -18,7 +29,8 @@
 namespace maxps4 {
 // Entry snapshot for PS4 x86-64 System V calls. Host function addresses must
 // never be installed directly into guest GOT/PLT slots on ARM64.
-struct PS4KernelCall { uint64_t rdi = 0, rsi = 0, rdx = 0, rcx = 0, r8 = 0, r9 = 0, rsp = 0; };
+// `xmm`: the low floats of XMM0-XMM3, the first float arguments (libSceFont's scales).
+struct PS4KernelCall { uint64_t rdi = 0, rsi = 0, rdx = 0, rcx = 0, r8 = 0, r9 = 0, rsp = 0; float xmm[4] = {}; };
 enum class PS4KernelService : uint32_t {
     unresolved, open, read, close, lseek, stat, fstat,
     mmap, munmap, mprotect, clock_gettime, clock_getres, gettimeofday, process_time,
@@ -76,6 +88,9 @@ enum class PS4KernelService : uint32_t {
     save_init, save_term, save_mount2, save_umount,
     save_mount1, save_umount2, save_search, save_set_param, save_get_param, save_save_icon, save_load_icon,
     save_delete, save_mount_info, save_event, save_progress, save_memory_setup, save_memory_get, save_memory_set,
+    save_memory_setup2, save_memory_get2, save_memory_set2,
+    ajm_initialize, ajm_finalize, ajm_module_register, ajm_module_unregister, ajm_instance_create,
+    ajm_instance_destroy, ajm_job_control, ajm_job_run, ajm_batch_start, ajm_batch_wait,
     sema_create, sema_delete, sema_wait, sema_poll, sema_signal, sema_cancel,
     flag_create, flag_delete, flag_set, flag_clear, flag_wait, flag_poll, flag_cancel,
     process_counter, counter_frequency, kernel_sleep,
@@ -122,8 +137,159 @@ enum class PS4KernelService : uint32_t {
     gnm_ding_dong_marker, gnm_embedded_ps, gnm_compute_wait_address, gnm_compute_wait_semaphore,
     gnm_dispatch_indirect_mec, thread_getname,
     trophy_game_info, trophy_group_info, trophy_unlock_state, rtc_time_t,
-    attr_getschedparam, mutex_reltimedlock, sem_init, sem_destroy, sem_wait, sem_post, uuid_create,
-    net_pton, net_ntop
+    attr_getschedparam, thread_getschedparam, app_content_space, net_mac_address, net_ether_ntostr, mutex_reltimedlock, sem_init, sem_destroy, sem_wait, sem_post, sem_timedwait, sem_trywait, sem_getvalue, uuid_create,
+    net_pton, net_ntop,
+    // sceSystemServiceLoadExec(path, argv): the game replaces itself; the run
+    // ends like exit and the session boots `path` with argv[0] (runtime).
+    load_exec,
+    // libSceAvPlayer without a decoder: a player handle whose video has
+    // already ended (sceAvPlayerIsActive and GetVideoData, missing, answer 0),
+    // so a game goes past its intro videos instead of failing on a null player.
+    avplayer_init, avplayer_init_ex,
+    // libSceNgs2 without mixing: handles, buffer sizes, idle voices and silent
+    // renders, so a game using it starts (no sound from it).
+    ngs2_system_create, ngs2_rack_create, ngs2_voice_handle, ngs2_system_query, ngs2_rack_query,
+    ngs2_render, ngs2_info, ngs2_state_flags,
+    // sceSystemServiceParamGetString(id, char*, size): the console's name.
+    system_param_string,
+    // sceAppContentTemporaryDataMount(mountPoint*): /temp0 as Mount2 has it.
+    app_temp_mount1,
+    // scePthreadSemTimedwait(sem, u32 usec): sem_timedwait with a relative timeout.
+    psem_timedwait,
+    // Barriers (pthread_barrier_* and scePthreadBarrier*): missing, every
+    // wait returned at once and the threads they hold back raced ahead.
+    barrier_init, barrier_wait, barrier_destroy, barrierattr_init,
+    // sceKernelAio*: requests of several ids, and the states of several.
+    aio_read_multiple, aio_write_multiple, aio_states,
+    // sceKernelMapDirectMemory2: direct_map with a memory type, the alignment on the stack.
+    direct_map2,
+    // Event queue timers (PS4Threads::timer_event_add): periodic, and high-resolution one-shot.
+    timer_event_add, timer_event_delete, hrtimer_event_add, hrtimer_event_delete,
+    // sceRtc: tick arithmetic (out tick = in tick + add x unit; months and years by the calendar),
+    // date checks, local to UTC, time_t and Win32 FILETIME conversions.
+    rtc_add_micro, rtc_add_seconds, rtc_add_minutes, rtc_add_hours, rtc_add_days, rtc_add_weeks,
+    rtc_add_months, rtc_add_years, rtc_compare, rtc_check_valid, rtc_day_of_week, rtc_days_in_month,
+    rtc_leap_year, rtc_local_to_utc, rtc_set_time_t, rtc_get_filetime, rtc_set_filetime,
+    // scePadOpenExt(user, type, index, extParam*): Open without its parameter check.
+    pad_open_ext,
+    // readv/writev(fd, const iovec*, count), and sysconf(name).
+    readv, writev, sysconf,
+    // Timed locks: a deadline (CLOCK_REALTIME timespec*), or a relative time in microseconds.
+    // (pthread_cond_timedwait stays on cond_timedwait: the FEX gate converts its deadline.)
+    mutex_timedlock_abs, rwlock_rd_abs, rwlock_wr_abs, rwlock_rd_us, rwlock_wr_us,
+    // Attribute getters: what a new attribute holds (stack, guard size, policy, inheritance, zero).
+    attr_setstack, attr_getstack, attr_getguardsize, attr_getpolicy, attr_getinherit, out_zero,
+    // preadv/pwritev(fd, iovec*, count, offset); a zero written when its pointer is given
+    // (an old cancel state); the affinity mask of pthread_*affinity_np(x, size, set*);
+    // signal sets and masks (no signal is ever delivered); sceKernelError(errno),
+    // Gettimezone (UTC, as ConvertLocaltimeToUtc), GetOpenPsId, GetAllowedSdkVersionOnSystem.
+    preadv, pwritev, optional_zero, affinity_np, sigset_empty, sigset_add, sigset_del, sigset_member,
+    sig_mask, sig_action, sig_altstack, kernel_error_code, kernel_timezone, open_psid, allowed_sdk,
+    // libSceZlib: Initialize, Finalize, Inflate (done in the calling thread), WaitForDone, GetResult.
+    zlib_init, zlib_finalize, zlib_inflate, zlib_wait, zlib_result,
+    // sceSaveDataCheckBackupData / RestoreBackupData({userId, titleId*, dirName*, ...}*): no backup is ever made.
+    save_no_backup,
+    // libScePngDec: QueryMemorySize, Create, Delete, ParseHeader, Decode (8-bit RGBA/BGRA).
+    png_query, png_create, png_delete, png_parse_header, png_decode,
+    // libSceAudioIn without a microphone: Open/HqOpen, Input (silence, paced), Close, GetSilentState.
+    audioin_open, audioin_input, audioin_close, audioin_silent,
+    // sceRtcFormatRFC3339/RFC2822(char*, const tick* (null: now), int zoneMinutes) and their
+    // LocalTime forms (char*, const tick*); Get/SetDosTime.
+    rtc_format_3339, rtc_format_3339_local, rtc_format_2822, rtc_format_2822_local, rtc_get_dos, rtc_set_dos,
+    // sceAudioOutGetLastOutputTime(handle, u64* processTime), GetSystemState(state*).
+    audio_last_time, audio_system_state,
+    // libSceMouse / libSceKeyboard with no device: Open, Read (a disconnected mouse,
+    // no key down), Close.
+    mouse_open, mouse_read, mouse_close, keyboard_open, keyboard_read,
+    // 1 (true): sceSaveDataDialogIsReadyToDisplay. sceUserServiceGetUserColor(user, color*).
+    answer_true, user_color,
+    // pthread_mutex_isowned_np(mutex): 1 when the caller holds it. pthread_cond_reltimedwait_np(cond,
+    // mutex, u64 usec): cond_timedwait's relative wait, apart from the FEX gate's deadline conversion.
+    mutex_isowned, cond_reltimedwait,
+    // sceRtcParseRFC3339 / ParseDateTime(tick*, const char*): RFC 3339, or RFC 2822 too.
+    rtc_parse_3339, rtc_parse_any,
+    // GetMemoryPoolStats(context, {u64 pool, max in use, in use, s32}*) of libSceHttp, libSceSsl and
+    // libSceNpWebApi (zeros); sceNpPartyGetMembers (not in a party), sceNpPartyGetState(u16*).
+    pool_stats, ssl_ca_certs, np_party_members, np_party_state,
+    // libSceAudio3d (maxps4_ps4_audio3d.h).
+    audio3d_initialize, audio3d_terminate, audio3d_default_parameters, audio3d_port_open, audio3d_port_create,
+    audio3d_port_close, audio3d_object_reserve, audio3d_object_unreserve, audio3d_object_attribute,
+    audio3d_object_attributes, audio3d_bed_write, audio3d_bed_write2, audio3d_advance, audio3d_push, audio3d_flush,
+    audio3d_queue_level, audio3d_attributes_supported, audio3d_out_open, audio3d_out_output, audio3d_out_outputs,
+    audio3d_out_close,
+    main_soc_id, app_info, title_workaround, direct_type, pool_block_stats, debug_text, pad_class_information,
+    ngs2_reset_option, ajm_job_split, ajm_job_inline, ajm_codec_type, ajm_mp3_parse, trophy_no_icon, pad_ext_information, remoteplay_status,
+    net_epoll_create, net_epoll_control, net_epoll_wait, net_epoll_abort, net_epoll_destroy,
+    // libSceFiber (maxps4_ps4_fiber.h). Run, switch and return switch contexts:
+    // served by the FEX Orbis HLE gate through PS4Libkernel::fiber.
+    fiber_initialize, fiber_initialize_option, fiber_option_initialize, fiber_finalize, fiber_get_info,
+    fiber_rename, fiber_size_check_start, fiber_size_check_stop, fiber_get_self, fiber_frame_pointer,
+    fiber_run, fiber_attach_run, fiber_switch, fiber_attach_switch, fiber_return,
+    // scePadGetInfo(info*); sceNgs2SystemGetUserData(system, uintptr_t*).
+    pad_info, ngs2_user_data,
+    // sceVideoOutGetBufferLabelAddress(handle, uintptr_t*).
+    video_label_address,
+    // sceImeDialog: Init(param*, extended*), GetStatus, GetResult(result*), Term, Abort/ForceClose.
+    ime_dialog_init, ime_dialog_status, ime_dialog_result, ime_dialog_term, ime_dialog_abort,
+    // sceKernelMemoryPoolBatch(entries, count, s32* processed, flags).
+    pool_batch,
+    // POSIX kqueue() and kevent(kq, changes, nchanges, events, nevents, timespec*)
+    // over the Orbis event queues: user events and periodic timers.
+    posix_kqueue, posix_kevent,
+    // sceSaveDataTransferringMount (no other title's save: not found);
+    // sceAppContentGetEntitlementKey(label, entitlementLabel*, key*) (no keys).
+    save_transfer_mount, entitlement_key,
+    // sceGnmDraw(Index)IndirectMulti(cmdbuf, size, data_offset, max_count, stage,
+    // vertex_sgpr, instance_sgpr, flags): the last two on the stack.
+    gnm_draw_indirect_multi, gnm_draw_index_indirect_multi,
+    // sceVideoOutSubmitChangeBufferAttribute(handle, group, attribute*).
+    video_change_attribute,
+    // No PlayStation Camera, Move or VR headset: camera calls refused (not
+    // connected), sceMoveOpen's handle, sceHmdOpen refused (disconnected),
+    // sceHmdGetDeviceInformation(info*) not detected.
+    camera_not_connected, move_open, hmd_disconnected, hmd_device_info,
+    // sceNetGetRandom(u32*), sceNetGetSystemTime(u64*), sceNetUsleep(s32).
+    net_random, net_system_time, net_usleep,
+    // pthread_cleanup_push / pop: the handler stack of the calling thread.
+    // pop changes the caller's registers to run a handler (changes_registers).
+    cleanup_push, cleanup_pop,
+    // pthread_mutexattr_getkind_np(attr): the type, returned.
+    mutexattr_kind,
+    // pthread_timedjoin_np: a guest thread service, like thread_join.
+    thread_timedjoin,
+    // libSceNpCommon (what the NpToolkit modules games ship import): its
+    // mutexes, conditions and threads are libkernel's; NpId comparisons.
+    // np_thread_create is a guest thread service, like thread_create.
+    np_mutex_init, np_cond_init, np_cond_timedwait, np_thread_create,
+    np_cmp_npid, np_cmp_npid_order, np_cmp_online_id, np_platform_type,
+    np_sdk_version, np_clock_usec, np_valid_online_id,
+    // sceImeParamInit(SceImeParam*): 96 zero bytes, no user (-1).
+    ime_param_init,
+    // Audio3d speaker arrays: memory size, create / delete (a handle), mix
+    // coefficients (equal power on every speaker).
+    audio3d_speaker_size, audio3d_speaker_create, audio3d_speaker_delete, audio3d_speaker_mix,
+    // Retail firmware's answer to a debug-only query: SCE_GNM_ERROR_FAILURE.
+    gnm_debug_failure,
+    // pthread_suspend_user_context_np / resume / get_user_context_np: guest
+    // thread services (the FEX runtime's GuestControls), like thread_join.
+    thread_suspend, thread_resume, thread_get_context,
+    // libSceFont (PS4Font): float arguments arrive in PS4KernelCall::xmm.
+    font_memory_init, font_memory_term, font_create_library, font_create_library_edition,
+    font_destroy_library, font_create_renderer, font_create_renderer_edition, font_destroy_renderer,
+    font_library_call, font_open_set, font_open_file, font_open_memory, font_open_instance, font_close,
+    font_get_library, font_set_scale_pixel, font_set_scale_point, font_get_scale_pixel, font_get_scale_point,
+    font_set_dpi, font_render_scale_pixel, font_render_scale_point, font_get_render_scale_pixel,
+    font_get_render_scale_point, font_set_slant, font_get_slant, font_set_weight, font_get_weight,
+    font_render_slant, font_get_render_slant, font_render_weight, font_get_render_weight, font_bind,
+    font_unbind, font_call, font_horizontal_layout, font_vertical_layout, font_glyph_metrics,
+    font_render_glyph_metrics, font_kerning, font_surface_init, font_surface_scissor, font_surface_style,
+    font_render_glyph, font_style_init, font_style_scale_pixel, font_style_scale_point,
+    font_style_unset_scale, font_style_unset_slant, font_style_unset_weight, font_style_dpi, font_style_slant,
+    font_style_weight, font_style_get_scale_pixel, font_select_library, font_select_renderer,
+    font_select_glyphs,
+    // libSceHttp's URI and response helpers (maxps4_ps4_http_uri.h).
+    http_uri_parse, http_uri_build, http_uri_copy, http_uri_merge, http_uri_escape, http_uri_unescape,
+    http_uri_sweep, http_parse_status, http_parse_header
 };
 // Token bit of a trampoline whose function follows the POSIX convention: -1
 // with the error in the calling thread's errno (__Error) instead of an Orbis
@@ -148,7 +314,19 @@ constexpr bool general_only(PS4KernelService service) {
            service == PS4KernelService::thread_exit || service == PS4KernelService::thread_detach ||
            service == PS4KernelService::cond_wait || service == PS4KernelService::cond_timedwait ||
            service == PS4KernelService::equeue_wait || service == PS4KernelService::video_attribute ||
-           service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait;
+           service == PS4KernelService::sema_wait || service == PS4KernelService::flag_wait ||
+           service == PS4KernelService::zlib_wait || service == PS4KernelService::cond_reltimedwait ||
+           service == PS4KernelService::posix_kevent ||
+           // Fiber switches load guest addresses into the registers (identity mapping).
+           service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
+           service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
+           service == PS4KernelService::fiber_return ||
+           // pop jumps to a guest handler; push alone would only fill the stack.
+           service == PS4KernelService::cleanup_push || service == PS4KernelService::cleanup_pop ||
+           service == PS4KernelService::thread_timedjoin ||
+           service == PS4KernelService::np_thread_create || service == PS4KernelService::np_cond_timedwait ||
+           service == PS4KernelService::thread_suspend || service == PS4KernelService::thread_resume ||
+           service == PS4KernelService::thread_get_context;
 }
 // Implemented libkernel functions (name, NID, service), e.g. for an HLE registry.
 // `posix`: POSIX convention (see posix_token). `noreturn`: the trampoline ends
@@ -212,6 +390,22 @@ public:
     // `posix`: the trampoline's token had posix_token; an Orbis error result
     // becomes -1 with that error in the thread's errno cell.
     int64_t invoke(PS4KernelService service, const PS4KernelCall& call, uint64_t thread = 1, bool posix = false);
+    // The services that change the caller's registers: the fiber switches
+    // (run, switch, return to thread) and pthread_cleanup_pop, which runs a
+    // handler.
+    static bool changes_registers(PS4KernelService service) {
+        return service == PS4KernelService::fiber_run || service == PS4KernelService::fiber_attach_run ||
+               service == PS4KernelService::fiber_switch || service == PS4KernelService::fiber_attach_switch ||
+               service == PS4KernelService::fiber_return || service == PS4KernelService::cleanup_pop;
+    }
+    // One of them for `thread`, whose registers at the call are in
+    // `registers` (RSP at the return address the thunk's RET pops): when
+    // `switched` comes back true, it holds those to go on with (PS4Fibers).
+    // `exit`: where a fiber entry that returns goes.
+    int64_t change_registers(PS4KernelService service, const PS4KernelCall& call, uint64_t thread,
+                             PS4FiberRegisters& registers, uint64_t exit, bool& switched);
+    PS4Fibers& fibers() { return fibers_; }
+    PS4Font& font() { return font_; }
     // Fills a linked data object (stack_chk_guard, progname, errno_table) at
     // its guest address. Returns false for an unknown service or bad memory.
     bool initialize_data(PS4KernelService service, uint64_t address, uint64_t size);
@@ -221,10 +415,26 @@ public:
     PS4VideoOut& videoout() { return videoout_; }
     PS4Pad& pad() { return pad_; }
     PS4AudioOut& audio() { return audio_; }
+    PS4Ajm& ajm() { return ajm_; }
+    PS4Audio3d& audio3d() { return audio3d_; }
     PS4GnmQueue& graphics() { return graphics_; }
     // The last console_limit bytes the game wrote to its stdout and stderr.
     std::string console() { std::lock_guard<std::mutex> guard(lock_); return std::string(console_.begin(), console_.end()); }
+    std::vector<std::string> batch_log_; // Last sceKernelBatchMap entries (lock_).
     static constexpr size_t console_limit = 4096;
+    // How much of the 5056 MiB of direct memory the game holds, for the stop
+    // report: "allouée X Mio en N blocs · libre Y Mio".
+    std::string direct_report() {
+        std::lock_guard<std::mutex> guard(lock_);
+        uint64_t used = 0, largest = 0;
+        for (const auto& [at, bytes] : direct_) { used += bytes; largest = std::max(largest, bytes); }
+        const uint64_t total = uint64_t(5056) << 20;
+        char line[160];
+        std::snprintf(line, sizeof line, "allouée %llu Mio en %zu blocs (le plus grand %llu Mio) · libre %llu Mio",
+                      (unsigned long long)(used >> 20), direct_.size(), (unsigned long long)(largest >> 20),
+                      (unsigned long long)((used < total ? total - used : 0) >> 20));
+        return line;
+    }
     static constexpr int32_t abort_status = 134; // As a process killed by SIGABRT.
 private:
     PS4GuestMemory& memory_;
@@ -234,21 +444,65 @@ private:
     PS4UserService user_service_;
     PS4Pad pad_;
     PS4AudioOut audio_;
+    PS4Audio3d audio3d_;
+    PS4Fibers fibers_;
+    PS4Font font_;
+    // pthread_cleanup_push's handlers {routine, argument} per guest thread,
+    // the last pushed at the back. At most cleanup_limit per thread: a
+    // longjmp out of a push's scope leaves its handler behind for good.
+    static constexpr size_t cleanup_limit = 256;
+    std::mutex cleanups_lock_;
+    std::map<uint64_t, std::vector<std::pair<uint64_t, uint64_t>>> cleanups_;
+    std::mutex speaker_arrays_lock_;
+    std::map<uint64_t, uint32_t> speaker_arrays_; // handle -> speaker count
+    uint64_t speaker_array_next_ = 0;
+    PS4Ajm ajm_;
     PS4Gnm gnm_;
     PS4GnmQueue graphics_;
     uint64_t errno_table_ = 0, errno_table_size_ = 0, process_param_ = 0;
     uint64_t heap_trace_ = 0; // sceLibcHeapGetTraceInfo's zeroed tables, mapped on first use.
+    uint64_t video_labels_ = 0; // sceVideoOutGetBufferLabelAddress's 16 labels, mapped on first use.
     std::vector<char> console_;
     // sceGnmMapComputeQueue rings (vqid = index + 1): base, size and read
     // pointer the game gave, and how far DingDong has consumed it (dwords).
     struct ComputeQueue { uint64_t ring = 0, read_pointer = 0; uint32_t size = 0, offset = 0; };
     std::array<ComputeQueue, 64> compute_{};
     std::map<uint64_t, uint64_t> direct_; // Allocated physical ranges: start -> length.
+    // libSceNet epolls (id -> aborted): no socket ever opens, so waits only time out.
+    std::mutex epoll_lock_;
+    std::map<int32_t, bool> epolls_;
+    int32_t next_epoll_ = 0;
     std::string save_root_;
     int32_t system_language_ = 1;
+    // AvPlayer and Ngs2 handles: opaque, distinct, never dereferenced by a game.
+    std::atomic<uint64_t> media_handles_{0};
+    std::atomic<uint32_t> mice_open_{0}; // sceMouseOpen: bit per index (0, 1)
+    // Barriers by the handle a pthread_barrier_t holds. A wait blocks its
+    // thread in slices, so that reset() can release it when the game stops.
+    struct Barrier { std::mutex lock; std::condition_variable woken; uint32_t count = 0, arrived = 0; uint64_t generation = 0; };
+    std::mutex barriers_lock_;
+    std::map<uint64_t, std::shared_ptr<Barrier>> barriers_;
+    uint64_t next_barrier_ = 1;
+    std::atomic<uint64_t> barrier_epoch_{0}; // reset() moves it on: waits of the run before end
+    // libSceZlib: each inflate is done before Inflate returns; finished request ids
+    // wait in order for WaitForDone, their outcome for GetResult (the last 4096 kept).
+    struct ZlibResult { uint32_t length; int32_t status; };
+    std::mutex zlib_lock_;
+    std::condition_variable zlib_finished_cv_;
+    bool zlib_ready_ = false;
+    uint64_t zlib_next_ = 1, zlib_epoch_ = 0; // Initialize, Finalize and reset() move the epoch on
+    std::deque<uint64_t> zlib_finished_;
+    std::map<uint64_t, ZlibResult> zlib_results_;
+    // libSceAudioIn: ports of no device. Input hands silence one block at a time, at the
+    // block's pace (samples / rate), as a microphone would.
+    struct AudioInPort { bool open = false; uint32_t samples = 0, channels = 1, rate = 48000; std::chrono::steady_clock::time_point next{}; };
+    std::mutex audio_in_lock_;
+    std::array<AudioInPort, 7> audio_in_ports_{};
     uint32_t next_np_request_ = 0x10000001;
     uint32_t save_dialog_status_ = 0; // OrbisCommonDialogStatus: none, initialized, running, finished.
     uint32_t msg_dialog_status_ = 0, error_dialog_status_ = 0; // The same, for sceMsgDialog / sceErrorDialog.
+    // sceImeDialog: 0 none, 1 running, 2 finished; its end status (0 OK, 2 aborted).
+    uint32_t ime_dialog_status_ = 0, ime_dialog_end_ = 0;
     uint64_t sandbox_word_ = 0; // Guest address of the sandbox word (mapped on first use).
     // `v1`: sceSaveDataMount's layout (dirName pointer at 16, mode at 40)
     // instead of sceSaveDataMount2's (8 and 24).
@@ -290,6 +544,10 @@ private:
     File* file(int32_t descriptor);
     // A validated guest path: its mount and the path inside it ("" for the root).
     ps4::Error resolve(uint64_t address, size_t& mount, char* relative) const;
+    bool read_file(uint64_t path, std::vector<uint8_t>& data, size_t limit);
+    // A guest C string of at most `limit` bytes (its NUL not counted).
+    bool read_text(uint64_t address, size_t limit, std::string& text) const;
+    int64_t http(PS4KernelService service, const PS4KernelCall& call);
     // The directory holding `relative`'s last component (a new host
     // descriptor) and that component ("." for the mount root). Every
     // component is opened without following symbolic links.
@@ -298,6 +556,10 @@ private:
     int64_t file_service(PS4KernelService service, const PS4KernelCall& call);
     int64_t open(const PS4KernelCall& call);
     int64_t read(const PS4KernelCall& call);
+    // Host file <-> guest memory, transfer_limit bytes at a time; offset < 0
+    // uses the descriptor's own offset (read/write), else pread/pwrite.
+    int64_t transfer_in(int fd, uint64_t guest, size_t count, int64_t offset);
+    int64_t transfer_out(int fd, uint64_t guest, size_t count, int64_t offset);
     int64_t close(int32_t descriptor);
     int64_t lseek(const PS4KernelCall& call);
     int64_t stat(const PS4KernelCall& call, bool by_descriptor);

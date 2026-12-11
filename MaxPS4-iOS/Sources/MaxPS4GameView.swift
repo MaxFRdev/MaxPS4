@@ -178,6 +178,13 @@ struct MaxPS4GameView: View {
     @State private var showingMenu = false
     @State private var showingDetails = false
     @State private var details = ""
+    // The same snapshot as a file in Rapports (with the build line): sharing
+    // a long text failed, a file shares and opens in Fichiers.
+    @State private var detailsFile: URL?
+    @State private var detailsCopied = false
+    // A capture of two frames' GPU work (MaxPS4GameSession.startCapture) and its state.
+    @State private var captureFile: URL?
+    @State private var captureStatus = ""
 #if MAXPS4_FEX_APP
     @StateObject private var session = MaxPS4GameSession()
     @State private var device = MTLCreateSystemDefaultDevice()
@@ -213,26 +220,7 @@ struct MaxPS4GameView: View {
     private let poll = Timer.publish(every: 1.0 / 120, on: .main, in: .common).autoconnect()
 #endif
     init(directory: URL) {
-        self.directory = directory
-#if MAXPS4_FEX_APP
-        // Each game keeps its own settings under "<key>.<game ID>"; a game
-        // played for the first time starts from the app-wide values.
-        let id = MaxPS4Saves.gameID(for: directory), defaults = UserDefaults.standard
-        func own(_ key: String) -> String { key + "." + id }
-        func value<T>(_ key: String, _ fallback: T) -> T { defaults.object(forKey: key) as? T ?? fallback }
-        _touchScale = AppStorage(wrappedValue: value("maxps4.touch.scale", 1.0), own("maxps4.touch.scale"))
-        _touchOpacity = AppStorage(wrappedValue: value("maxps4.touch.opacity", 0.85), own("maxps4.touch.opacity"))
-        _stickAsDpad = AppStorage(wrappedValue: value("maxps4.pad.stickDpad", true), own("maxps4.pad.stickDpad"))
-        _rightStickShown = AppStorage(wrappedValue: value("maxps4.touch.rightStick", true), own("maxps4.touch.rightStick"))
-        // A game that had "Multijoueur local (2 manettes)" on keeps two controllers.
-        let legacyTwo = defaults.bool(forKey: own("maxps4.pad.localMultiplayer")) || defaults.bool(forKey: "maxps4.pad.localMultiplayer")
-        _padModeStored = AppStorage(wrappedValue: value("maxps4.pad.mode", legacyTwo ? MaxPS4PadMode.twoControllers.rawValue : MaxPS4PadMode.solo.rawValue),
-                                    own("maxps4.pad.mode"))
-        _nativeTextures = AppStorage(wrappedValue: value("maxps4.metal.nativeTextures", true), own("maxps4.metal.nativeTextures"))
-        _tso = AppStorage(wrappedValue: value("maxps4.fex.tso", true), own("maxps4.fex.tso"))
-        _scaling = AppStorage(wrappedValue: value("maxps4.display.scaling", "fit"), own("maxps4.display.scaling"))
-        _outputHeight = AppStorage(wrappedValue: value("maxps4.video.height", 1080), own("maxps4.video.height"))
-#endif
+        self.directory = directory // Every game reads the app-wide options (Réglages › Jeux).
     }
     var body: some View {
         ZStack {
@@ -269,7 +257,7 @@ struct MaxPS4GameView: View {
                         Text(session.report).font(.footnote).multilineTextAlignment(.center)
                     }
                     .padding(20)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .maxGlass(RoundedRectangle(cornerRadius: 20), fallback: 0.08)
                     .padding(30).allowsHitTesting(false)
                 }
                 if !session.running {
@@ -286,19 +274,27 @@ struct MaxPS4GameView: View {
 #if MAXPS4_FEX_APP
                         releaseInputs()
 #endif
-                        showingMenu = true
+                        withAnimation(.spring(duration: 0.3)) { showingMenu = true }
                     } label: {
                         Image(systemName: "ellipsis")
                             .font(.headline).frame(width: 44, height: 44)
-                            .background(.black.opacity(0.35), in: Circle())
-                            .overlay(Circle().stroke(.cyan.opacity(0.4)))
+                            .maxGlass(Circle(), tint: nil, fallbackStyle: Color.black.opacity(0.35))
+                            .contentShape(Circle())
                     }
+                    .buttonStyle(.plain)
                     .accessibilityLabel("Menu du jeu")
                     .accessibilityIdentifier("maxps4.game.menu")
                     Spacer()
                 }
                 Spacer()
             }.padding(12)
+            // The pause menu: a Liquid Glass bubble over the paused game.
+            if showingMenu {
+                Color.black.opacity(0.35).ignoresSafeArea()
+                    .onTapGesture { withAnimation(.spring(duration: 0.3)) { showingMenu = false } }
+                    .transition(.opacity)
+                pauseBubble.transition(.scale(scale: 0.85).combined(with: .opacity))
+            }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden(true)
@@ -309,92 +305,6 @@ struct MaxPS4GameView: View {
         .persistentSystemOverlays(.hidden)
         // Controls sit near the edges: touches there reach them first, not the system.
         .defersSystemGestures(on: .all)
-        .sheet(isPresented: $showingMenu) {
-            NavigationStack {
-                ZStack {
-                    MaxPS4Background()
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 22) {
-                            Text(directory.lastPathComponent).font(.title2.bold())
-                            Button("Revenir au jeu") { showingMenu = false }
-                                .buttonStyle(.borderedProminent).tint(.cyan)
-#if MAXPS4_FEX_APP
-                            Picker("Affichage", selection: $scaling) {
-                                Text("Ajuster").tag("fit")
-                                Text("Remplir").tag("fill")
-                                Text("Étirer").tag("stretch")
-                            }.pickerStyle(.segmented)
-                            Toggle("Afficher les images par seconde", isOn: $fpsCounter)
-                                .font(.subheadline).tint(.cyan)
-                            VStack(alignment: .leading, spacing: 10) {
-                                Text("Commandes").font(.headline)
-                                Toggle("Stick gauche comme croix directionnelle", isOn: $stickAsDpad)
-                                Toggle("Stick droit tactile", isOn: $rightStickShown)
-                                Picker("Joueurs", selection: $padModeStored) {
-                                    Text("Solo").tag(MaxPS4PadMode.solo.rawValue)
-                                    Text("2 manettes").tag(MaxPS4PadMode.twoControllers.rawValue)
-                                    Text("Manette + tactile").tag(MaxPS4PadMode.hybrid.rawValue)
-                                }.pickerStyle(.segmented)
-                                switch padMode {
-                                case .solo:
-                                    EmptyView()
-                                case .twoControllers:
-                                    Text("Joueur 1 : " + (playerNames[0].map { $0 + " + commandes tactiles" } ?? "commandes tactiles"))
-                                        .foregroundStyle(.secondary)
-                                    Text("Joueur 2 : " + (playerNames[1] ?? "aucune manette"))
-                                        .foregroundStyle(playerNames[1] == nil ? .orange : .secondary)
-                                    Text("La première manette connectée est le joueur 1, la deuxième le joueur 2.")
-                                        .font(.caption).foregroundStyle(.secondary)
-                                case .hybrid:
-                                    Text("Joueur 1 : " + (playerNames[0].map { "manette Bluetooth (" + $0 + ")" } ?? "aucune manette Bluetooth connectée"))
-                                        .foregroundStyle(playerNames[0] == nil ? .orange : .secondary)
-                                    Text("Joueur 2 : écran tactile").foregroundStyle(.secondary)
-                                    if playerNames[0] == nil {
-                                        Text("Connectez une manette Bluetooth pour le joueur 1 (Réglages iOS, Bluetooth).")
-                                            .font(.caption).foregroundStyle(.orange)
-                                    }
-                                }
-                                Text("Taille des commandes tactiles")
-                                Slider(value: $touchScale, in: 0.7...1.5)
-                                Text("Opacité des commandes tactiles")
-                                Slider(value: $touchOpacity, in: 0.25...1)
-                            }.font(.subheadline).tint(.cyan)
-                            if session.running {
-                                Button("Arrêter la session", role: .destructive) {
-                                    touch = 0; leftStick = .zero; rightStick = .zero; session.stop(); showingMenu = false
-                                }
-                            }
-                            // A snapshot of the report, refreshed on demand: the live
-                            // report changes every second while the game runs.
-                            if developer {
-                            DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
-                                VStack(alignment: .leading, spacing: 12) {
-                                    // One lazily laid-out view per line: a single Text of
-                                    // the whole report stalled the menu while it was laid out.
-                                    LazyVStack(alignment: .leading, spacing: 2) {
-                                        ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
-                                            Text(verbatim: String($0.element)).font(.footnote.monospaced())
-                                        }
-                                    }
-                                    HStack {
-                                        Button("Actualiser") { details = session.sharedReport }
-                                        Spacer()
-                                        ShareLink(item: details) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
-                                    }
-                                }.padding(.top, 8)
-                            }
-                            .tint(.cyan)
-                            .onChange(of: showingDetails) { _, open in if open { details = session.sharedReport } }
-                            }
-#endif
-                            Button("Quitter le jeu", role: .destructive) { dismiss() }
-                        }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                }
-                .navigationTitle("Menu du jeu").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("Fermer") { showingMenu = false } }
-            }.preferredColorScheme(.dark)
-        }
 #if MAXPS4_FEX_APP
         .onReceive(poll) { _ in
             guard session.running, scenePhase == .active, !showingMenu else { return }
@@ -423,7 +333,10 @@ struct MaxPS4GameView: View {
         }
         // The game waits while its menu is open.
         // Keep the guest paused if iOS is inactive, even when the menu closes.
-        .onChange(of: showingMenu) { _, open in session.setPaused(open || scenePhase != .active) }
+        .onChange(of: showingMenu) { _, open in
+            session.setPaused(open || scenePhase != .active)
+            if open { captureStatus = session.captureState }
+        }
         .onDisappear { touch = 0; leftStick = .zero; rightStick = .zero; session.stop(); UIApplication.shared.isIdleTimerDisabled = false }
         .onChange(of: scenePhase) { _, phase in
             // An interruption, Control Center included (it reached .background on an
@@ -434,6 +347,95 @@ struct MaxPS4GameView: View {
         // A running game keeps the screen awake: auto-lock would stop it.
         .onChange(of: session.running, initial: true) { _, running in UIApplication.shared.isIdleTimerDisabled = running }
 #endif
+    }
+    // The pause menu, a Liquid Glass bubble: resume or quit, who plays in a
+    // two-player mode, and the session report (to send with a problem).
+    // Options are in Réglages › Jeux. In landscape the bubble can be taller
+    // than the screen: it scrolls then, so the report stays reachable.
+    private var pauseBubble: some View {
+        ViewThatFits(in: .vertical) {
+            pauseBubbleContent
+            ScrollView { pauseBubbleContent }.scrollBounceBehavior(.basedOnSize)
+        }
+        .frame(maxWidth: 420)
+        .maxGlass(RoundedRectangle(cornerRadius: 30), fallback: 0.12)
+        .padding(24)
+    }
+#if MAXPS4_FEX_APP
+    private func refreshDetails() {
+        captureStatus = session.captureState
+        details = session.sharedReport
+        detailsCopied = false
+        detailsFile = MaxPS4Reports.save(details, for: directory)
+    }
+#endif
+    private var pauseBubbleContent: some View {
+        VStack(spacing: 14) {
+            Text(directory.lastPathComponent).font(.title3.bold()).lineLimit(1)
+            Button { withAnimation(.spring(duration: 0.3)) { showingMenu = false } } label: {
+                Label("Reprendre", systemImage: "play.fill").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+            }.maxGlassButton(prominent: true).tint(.cyan)
+            Button(role: .destructive) { dismiss() } label: {
+                Label("Quitter le jeu", systemImage: "xmark").font(.headline).frame(maxWidth: .infinity).padding(.vertical, 6)
+            }.maxGlassButton()
+#if MAXPS4_FEX_APP
+            if padMode != .solo {
+                Text(padMode == .twoControllers
+                     ? "J1 : " + (playerNames[0] ?? "tactile") + " · J2 : " + (playerNames[1] ?? "aucune manette")
+                     : "J1 : " + (playerNames[0] ?? "aucune manette Bluetooth") + " · J2 : tactile")
+                    .font(.footnote)
+                    .foregroundStyle((padMode == .twoControllers ? playerNames[1] : playerNames[0]) == nil ? .orange : .secondary)
+            }
+            // A snapshot of the report, refreshed on demand: the live
+            // report changes every second while the game runs.
+            DisclosureGroup("Détails de la session", isExpanded: $showingDetails) {
+                VStack(alignment: .leading, spacing: 12) {
+                    // One lazily laid-out view per line: a single Text of
+                    // the whole report stalled the menu while it was laid out.
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(Array(details.split(separator: "\n", omittingEmptySubsequences: false).enumerated()), id: \.offset) {
+                                Text(verbatim: String($0.element)).font(.footnote.monospaced())
+                            }
+                        }.textSelection(.enabled)
+                    }.frame(maxHeight: 200)
+                    HStack {
+                        Button("Actualiser") { refreshDetails() }
+                        Spacer()
+                        Button {
+                            UIPasteboard.general.string = details
+                            detailsCopied = true
+                        } label: {
+                            Label(detailsCopied ? LocalizedStringKey("Copié") : "Copier", systemImage: detailsCopied ? "checkmark" : "doc.on.doc")
+                        }
+                        Spacer()
+                        if let detailsFile {
+                            ShareLink(item: detailsFile) { Label("Partager", systemImage: "square.and.arrow.up") }
+                        }
+                    }
+                    // Two frames of the game's GPU work, to replay away from the iPhone:
+                    // recorded once the menu is closed.
+                    HStack {
+                        Button {
+                            captureFile = session.startCapture(game: directory)
+                            captureStatus = session.captureState
+                            withAnimation(.spring(duration: 0.3)) { showingMenu = false }
+                        } label: { Label("Capturer 2 images", systemImage: "record.circle") }
+                        Spacer()
+                        if let captureFile, captureStatus.hasPrefix("terminée") {
+                            ShareLink(item: captureFile) { Label("Partager", systemImage: "square.and.arrow.up") }
+                        }
+                    }
+                    if !captureStatus.isEmpty {
+                        Text("Capture : " + captureStatus).font(.caption2).foregroundStyle(.secondary)
+                    }
+                }.padding(.top, 8)
+            }
+            .tint(.cyan)
+            .onChange(of: showingDetails) { _, open in if open { refreshDetails() } }
+#endif
+        }
+        .padding(24)
     }
 #if MAXPS4_FEX_APP
     // Start, end-of-session outcome and per-game settings, shown while no game runs.
@@ -473,7 +475,7 @@ struct MaxPS4GameView: View {
                               nativeTextures: !developer || nativeTextures, tso: !developer || tso,
                               outputHeight: outputHeight, profiling: developer && profiling,
                               frameTiming: developer && frameTiming)
-            }.buttonStyle(.borderedProminent).tint(.cyan)
+            }.maxGlassButton(prominent: true).tint(.cyan)
             Picker("Affichage", selection: $scaling) {
                 Text("Ajuster").tag("fit")
                 Text("Remplir").tag("fill")
@@ -495,11 +497,11 @@ struct MaxPS4GameView: View {
                 Toggle("Mesures de régularité Metal (diagnostic)", isOn: $frameTiming)
                     .font(.footnote).frame(maxWidth: 320)
             }
-            Text("Ces réglages sont mémorisés pour ce jeu.")
+            Text("Les autres options sont dans Réglages › Jeux.")
                 .font(.caption2).foregroundStyle(.secondary).frame(maxWidth: 320)
         }
         .padding(28)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.08)
         .padding(24)
     }
     // The touch controls plus every connected controller, as one DualShock 4.
@@ -769,6 +771,21 @@ struct MaxPS4GameView: View {
 }
 
 #if MAXPS4_FEX_APP
+// The touch pad's vibrations: a short tap when a button goes down (stronger
+// for a stick click), unless "Vibrations des touches" is off.
+final class MaxPS4Haptics {
+    static let key = "maxps4.touch.haptics"
+    private let light = UIImpactFeedbackGenerator(style: .light)
+    private let medium = UIImpactFeedbackGenerator(style: .medium)
+    private var enabled: Bool { UserDefaults.standard.object(forKey: Self.key) as? Bool ?? true }
+    func prepare() { if enabled { light.prepare() } }
+    func tap(heavier: Bool = false) {
+        guard enabled else { return }
+        let generator = heavier ? medium : light
+        generator.impactOccurred(intensity: heavier ? 1.0 : 0.75)
+        generator.prepare()
+    }
+}
 // A touch control read straight from UIKit touches: no gesture recognizer or
 // SwiftUI update between the finger and the pad. `reading` gives the buttons a
 // point of the control presses, `changed` receives them.
@@ -797,9 +814,12 @@ private struct ControlTouchLayer: UIViewRepresentable {
         private var pressed: UInt32 = 0
         private var pressedAt: TimeInterval = 0
         private var release: DispatchWorkItem?
+        private let haptics = MaxPS4Haptics()
         private func press(_ bits: UInt32) {
             release?.cancel(); release = nil
             guard bits != pressed else { return }
+            // A tap for each button newly down, a thumb sliding onto a diagonal included.
+            if bits & ~pressed != 0 { haptics.tap() }
             if pressed == 0 { pressedAt = ProcessInfo.processInfo.systemUptime }
             pressed = bits
             changed(bits)
@@ -815,6 +835,7 @@ private struct ControlTouchLayer: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard finger == nil, let touch = touches.first else { return }
             finger = touch
+            haptics.prepare()
             press(reading(touch.location(in: self), bounds.size))
             arrived(ProcessInfo.processInfo.systemUptime - touch.timestamp)
         }
@@ -853,6 +874,7 @@ private struct StickTouchLayer: UIViewRepresentable {
         private var finger: UITouch?
         private var lifted: TimeInterval = 0
         private var clickedAt: TimeInterval?
+        private let haptics = MaxPS4Haptics()
         private func lift(_ touch: UITouch) {
             finger = nil; lifted = touch.timestamp
             moved(nil)
@@ -864,7 +886,8 @@ private struct StickTouchLayer: UIViewRepresentable {
         override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
             guard finger == nil, let touch = touches.first else { return }
             finger = touch
-            if touch.timestamp - lifted < Self.secondTouch { clickedAt = touch.timestamp; clicked(true) }
+            if touch.timestamp - lifted < Self.secondTouch { clickedAt = touch.timestamp; clicked(true); haptics.tap(heavier: true) }
+            else { haptics.prepare() }
             moved(touch.location(in: self))
             arrived(ProcessInfo.processInfo.systemUptime - touch.timestamp)
         }

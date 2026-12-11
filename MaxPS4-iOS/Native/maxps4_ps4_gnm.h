@@ -73,6 +73,20 @@ public:
               instance_sgpr ? instance_sgpr + base : 0, indexed ? 0U : 2U}, flags & 1);
         p.nop(3); return store(output,p);
     }
+    // Draw(Index)IndirectMulti: DRAW_INDIRECT_MULTI (0x2c) or
+    // DRAW_INDEX_INDIRECT_MULTI (0x38), up to `count` argument records of 16
+    // or 20 bytes from data_offset; indexed draws from VS, ES or LS only.
+    int64_t draw_indirect_multi(uint64_t output, uint32_t size, uint32_t data_offset, uint32_t count, uint32_t stage,
+                                uint32_t vertex_sgpr, uint32_t instance_sgpr, uint32_t flags, bool indexed) {
+        static constexpr uint32_t sgpr_base[] = {0, 0, 0x4c, 0, 0xcc, 0, 0x14c};
+        if (size != 11 || stage > 6 || vertex_sgpr >= 16 || instance_sgpr >= 16) return -1;
+        if (indexed && stage != 2 && stage != 4 && stage != 6) return -1;
+        const uint32_t base = sgpr_base[stage];
+        Packet p;
+        p.add(indexed ? 0x38 : 0x2c, {data_offset, vertex_sgpr ? vertex_sgpr + base : 0,
+              instance_sgpr ? instance_sgpr + base : 0, count, indexed ? 20U : 16U, indexed ? 0U : 2U}, flags & 1);
+        p.nop(3); return store(output,p);
+    }
     // DISPATCH_INDIRECT (0x16), compute.
     int64_t dispatch_indirect(uint64_t output, uint32_t size, uint32_t data_offset, uint32_t flags) {
         if (size != 7) return -1;

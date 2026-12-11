@@ -21,8 +21,8 @@
 using namespace maxps4::gpu;
 using namespace gcn_test;
 namespace {
-struct State { uint64_t base, size; uint32_t vs[16], ps[17], flags, count; uint64_t ranges[48]; };
-static_assert(sizeof(State) == 544, "GCNDrawState layout");
+struct State { uint64_t base, size; uint32_t vs[16], ps[17], flags, count; uint64_t ranges[48]; uint32_t stepRate[2]; };
+static_assert(sizeof(State) == 552, "GCNDrawState layout");
 std::string replaced(std::string s, const std::string& from, const std::string& to) {
     std::size_t count = 0;
     for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size(), ++count) s.replace(at, from.size(), to);
@@ -137,7 +137,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
     return image.sample(linear, in.position.xy / float2(1920.0f, 1080.0f), level(0.0f));
 }
 )MSL";
-        const std::string noSample = replaced(ps.source, "gcn_sample(M, t, sm, false, gf(v4), gf(v5))", "float4(gf(v4), gf(v5), 0.0f, 1.0f)");
+        const std::string noSample = replaced(ps.source, "gcn_sample(M, t, sm, false, gf(v4), gf(v5), gf(v6))", "float4(gf(v4), gf(v5), 0.0f, 1.0f)");
         auto noQuad = [&](std::string s) {
             s = replaced(s, "gcn_quad_any(Q, L, ", "(");
             return replaced(s, "gcn_quad_shuffle(Q, L, ", "gcn_no_shuffle(");
@@ -153,8 +153,8 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         const std::string clampOnly = replaced(prelude, "GCN_FN int gcn_wrap(int x, int size, uint mode, GCN_THREAD bool& border) {",
             "GCN_FN int gcn_wrap(int x, int size, uint mode, GCN_THREAD bool& border) { return x < 0 ? 0 : (x >= size ? size - 1 : x);");
         const std::string oneTap = replaced(prelude, "uint taps = linear ? 4u : 1u;", "uint taps = 1u;");
-        const std::string noLookup = replaced(prelude, "resolved = gcn_locate(M, base, footprint, offset);",
-            "offset = M.ranges[5]; resolved = true;");
+        const std::string noLookup = replaced(prelude, "gcn_locate(M, base, footprint, offset)",
+            "((offset = M.ranges[5]), true)");
         // The runtime before per-axis wrapping (same results, measured in the same run).
         // The translator's text keeps its own line ending: match each line alone.
         const std::string slotArray = replaced(replaced(prelude, "return (k == 0u ? M.p : k == 1u ? M.s.x[0] : k == 2u ? M.s.x[1] : k == 3u ? M.s.x[2] :", "return k == 0u ? M.p + o : M.s.x[min(k, GCN_SLOTS) - 1u] + o;"),
@@ -179,41 +179,52 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         };
         const std::string entry1800 = gameEntry(game1800), entry2000 = gameEntry(game2000);
         // No software path: a T# or S# no bound texture matches reads as zero.
-        const std::string noFallback = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
-                                                "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);\n    if (true) return float4(0.0f, 0.0f, 0.0f, 0.0f);");
+        const std::string noFallback = gcnNativeOnlyMetal(nativePrelude);
+        // The software path out of line: one copy called from every sample.
+        const std::string outlined = replaced(nativePrelude, "GCN_FN float4 gcn_sample_software(", "__attribute__((noinline)) float4 gcn_sample_software(");
+        // The native path out of line: one eight-way choice of texture for every sample.
+        auto outlineNative = [&](const std::string& prelude) {
+            return replaced(prelude, "GCN_FN bool gcn_native_sample(", "__attribute__((noinline)) bool gcn_native_sample(");
+        };
         // No image read at all: what is left is the program's arithmetic and scalar loads.
-        const std::string noImages = replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+        const std::string noImages = replaced(replaced(nativePrelude, "if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+                                                       "if (true) return float4(u, v, 0.5f, 1.0f);"),
+                                              "if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);",
                                               "if (true) return float4(u, v, 0.5f, 1.0f);");
         // Scalar loads read from a small constant table, no search and no pointer
         // choice: the best a table of values from the CPU scan could do.
         auto uniformLoads = [&](std::string source, uint64_t table) {
-            std::string data = "GCN_FN bool gcn_uniform_span(ulong n, thread ulong& at, thread uint& hint) { return true; }\nconstant uint gcn_uniform[320] = {";
+            std::string data = "constant uint gcn_uniform[320] = {";
             for (unsigned n = 0; n < 320; ++n) {
                 uint32_t word; std::memcpy(&word, arena.bytes.data() + (table - Arena::start) + 4 * n, 4);
                 data += std::to_string(word) + "u,";
             }
             data += "};\n";
             const std::string first = "((a - " + std::to_string(table) + "ul) >> 2)";
-            source = replaced(source, "gcn_ld32_hint(M, a, gcn_hint)", "gcn_uniform[" + first + "]");
-            source = replaced(source, "gcn_locate_hint(M, a, ", "gcn_uniform_span(");
-            source = replaced(source, "gcn_packed32(M, at + 4ul * k)", "gcn_uniform[" + first + " + k]");
+            data += "GCN_FN void gcn_uniform_words(ulong a, uint n, thread uint& hint, thread uint* w) { for (uint k = 0u; k < n; ++k) w[k] = gcn_uniform[" + first + " + k]; }\n";
+            source = replaced(source, "gcn_scalar_word(M, a, o, lim, gcn_hint)", "gcn_uniform[" + first + "]");
+            source = replaced(source, "gcn_scalar_words(M, a, o, lim, ", "gcn_uniform_words(a, ");
             return data + source;
         };
         const std::string uniform1800 = uniformLoads(game1800.source, table1800), uniform2000 = uniformLoads(game2000.source, table2000);
         std::vector<std::uint32_t> sites1800, sites2000; // Filled by the scan, below.
-        auto noSites = [&](const std::string& source) { return replaced(source, "gcn_site_hit(M, ", "false && gcn_site_hit(M, "); };
         // The table's cost, part by part: its address check kept without the search
         // behind it, then the check gone too (each load takes the table's words).
         auto noSearch = [&](std::string source) {
-            source = replaced(source, "gcn_ld32_hint(M, a, gcn_hint)", "0u");
-            source = replaced(source, "gcn_locate_hint(M, a, ", "gcn_no_span(");
-            source = replaced(source, "gcn_packed32(M, at + 4ul * k)", "0u");
-            return "GCN_FN bool gcn_no_span(ulong n, thread ulong& at, thread uint& hint) { return true; }\n" + source;
+            source = replaced(source, "gcn_scalar_word(M, a, o, lim, gcn_hint)", "0u");
+            source = replaced(source, "gcn_scalar_words(M, a, o, lim, ", "gcn_no_words(");
+            return "GCN_FN void gcn_no_words(uint n, thread uint& hint, thread uint* w) { for (uint k = 0u; k < n; ++k) w[k] = 0u; }\n" + source;
         };
         auto noCheck = [&](const std::string& source) {
             return "GCN_FN bool gcn_site_always(GCNMemory M, uint at, ulong a) { return true; }\n" + replaced(source, "gcn_site_hit(M, ", "gcn_site_always(M, ");
         };
         struct Variant { const char* name; std::string source; const char* fragment; bool draws; std::string prelude = {}; int native = -1; unsigned state = 0; const std::vector<std::uint32_t>* sites = nullptr; bool size = false; };
+        // Dropped once measured (each passed the watchdog only on its first draw
+        // after minutes): the 1800 program with its fourth image in software, all
+        // four bound, without table code, with the table and three or four bound,
+        // and its loop forms with the table; then every form keeping the scalar
+        // table's check (as bound, loops, outlined loads, the check split in two):
+        // the renderer draws with direct loads.
         std::vector<Variant> variants = {
             {"empty pass (clear only)", "", "", false},
             {"trivial Metal fragment", vs.source + ps.source + entry + trivial, "trivial_fragment", true},
@@ -233,48 +244,32 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             {"native: Metal sampler filters", vs.source + ps.source + nativeEntry, "gcn_fragment", true, nativePrelude, 1},
             {"native: texel reads (before 50aaa47)", vs.source + ps.source + nativeEntry, "gcn_fragment", true, texelOnly, 1},
             {"native: no T# match (GCN filters)", vs.source + ps.source + nativeEntry, "gcn_fragment", true, nativePrelude, 0},
-            {"PS 1800: fourth image in software", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 3, 4},
-            {"PS 1800: four images bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4},
-            {"PS 1800: no table code, three bound", vs.source + noSites(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 3, 4},
-            {"PS 1800: no table code, four bound", vs.source + noSites(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4},
-            {"PS 1800: scalar table, three bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 3, 4, &sites1800},
-            {"PS 1800: scalar table, four bound", vs.source + game1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
-            {"PS 1800: table, no software path", vs.source + game1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
-            {"PS 1800: no software path", vs.source + game1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 5},
             {"PS 1800: no image reads", vs.source + game1800.source + entry1800, "gcn_fragment", true, noImages, 2, 5},
-            {"PS 1800: constant scalar loads", vs.source + uniform1800 + entry1800, "gcn_fragment", true, nativePrelude, 2, 5},
             {"PS 1800: constant, no software path", vs.source + uniform1800 + entry1800, "gcn_fragment", true, noFallback, 2, 5},
-            {"PS 2000: as bound", vs.source + game2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6},
             {"PS 2000: no software path", vs.source + game2000.source + entry2000, "gcn_fragment", true, noFallback, 2, 6},
             {"PS 2000: no image reads", vs.source + game2000.source + entry2000, "gcn_fragment", true, noImages, 2, 6},
             {"PS 2000: constant scalar loads", vs.source + uniform2000 + entry2000, "gcn_fragment", true, nativePrelude, 2, 6},
             {"PS 2000: constant, no software path", vs.source + uniform2000 + entry2000, "gcn_fragment", true, noFallback, 2, 6},
-            {"PS 2000: scalar table", vs.source + game2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
-            {"PS 1800: loop, table, no software path", vs.source + loop1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
-            {"PS 1800: loop, no software path", vs.source + loop1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 5},
-            {"PS 1800: loop, constant, no software path", vs.source + uniformLoads(loop1800.source, table1800) + entry1800, "gcn_fragment", true, noFallback, 2, 5},
-            {"PS 2000: loop, as bound", vs.source + loop2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6},
-            {"PS 2000: loop, scalar table", vs.source + loop2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 1800: direct loads", vs.source + direct1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: direct, no software path", vs.source + direct1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 2000: direct loads", vs.source + direct2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 2000: direct, no software path", vs.source + direct2000.source + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000},
             // Built for size, as most programs run on the iPhone: default builds wait.
+            {"PS 1800: direct loads, software outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlined, 2, 4, &sites1800},
+            {"PS 2000: direct loads, software outlined", vs.source + direct2000.source + entry2000, "gcn_fragment", true, outlined, 2, 6, &sites2000},
+            {"PS 1800: direct, no software path, native outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlineNative(noFallback), 2, 4, &sites1800},
+            {"PS 1800: direct loads, all outlined", vs.source + direct1800.source + entry1800, "gcn_fragment", true, outlineNative(outlined), 2, 4, &sites1800},
+            {"PS 2000: direct, no software path, native outlined", vs.source + direct2000.source + entry2000, "gcn_fragment", true, outlineNative(noFallback), 2, 6, &sites2000},
             {"PS 1800: direct loads, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 1800: direct, no software path, size", vs.source + direct1800.source + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800, true},
-            {"PS 1800: loop, table, size", vs.source + loop1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800, true},
             {"PS 2000: direct loads, size", vs.source + direct2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000, true},
             {"PS 2000: direct, no software path, size", vs.source + direct2000.source + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000, true},
-            {"PS 2000: loop, table, size", vs.source + loop2000.source + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000, true},
-            {"PS 1800: loop, scalar table, four bound", vs.source + loop1800.source + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
-            {"PS 1800: table, no search", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no check", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, nativePrelude, 2, 4, &sites1800},
             {"PS 1800: table, no search, no software", vs.source + noSearch(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: table, no check, no software", vs.source + noCheck(game1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 1800: loop, no check, no software", vs.source + noCheck(loop1800.source) + entry1800, "gcn_fragment", true, noFallback, 2, 4, &sites1800},
             {"PS 2000: table, no check", vs.source + noCheck(game2000.source) + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 2000: table, no check, no software", vs.source + noCheck(game2000.source) + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000},
-            {"PS 2000: loop, no check", vs.source + noCheck(loop2000.source) + entry2000, "gcn_fragment", true, nativePrelude, 2, 6, &sites2000},
             {"PS 2000: loop, no check, no software", vs.source + noCheck(loop2000.source) + entry2000, "gcn_fragment", true, noFallback, 2, 6, &sites2000},
             {"math: 32 instructions, precise", vs.source + math.source + mathEntry, "gcn_fragment", true},
             {"math: 32 instructions, fast", vs.source + math.source + mathEntry, "gcn_fragment", true, fastMath},
@@ -378,17 +373,27 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         imageDescriptor.storageMode = MTLStorageModeShared;
         id<MTLTexture> linearImage = [linearBytes newTextureWithDescriptor:imageDescriptor offset:0 bytesPerRow:imageW * 4];
         assert(linearImage);
-        MTLArgumentDescriptor* fields[21];
-        const MTLDataType types[21] = {MTLDataTypeTexture, MTLDataTypeUInt, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture,
-                                       MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4,
-                                       MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeUInt4,
-                                       MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
-        for (unsigned k = 0; k < 21; ++k) {
+        // GCNNativeTexture's 41 fields, as PM4MetalRenderer encodes them (eight
+        // T#s since 0bec7d2). With the first 21 alone the buffer ended before the
+        // fields the program reads: every variant sampling natively hit a GPU
+        // timeout (several minutes each on the CI's Mac).
+        constexpr unsigned fieldCount = 41;
+        MTLArgumentDescriptor* fields[fieldCount];
+        MTLDataType types[fieldCount] = {MTLDataTypeTexture, MTLDataTypeUInt, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture,
+                                         MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4,
+                                         MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeSampler, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeUInt4,
+                                         MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
+        // Images 4-7: texture, low, high, sampler, S# from field 21 on.
+        for (unsigned k = 21; k < fieldCount; ++k) {
+            static const MTLDataType slot[5] = {MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
+            types[k] = slot[(k - 21) % 5];
+        }
+        for (unsigned k = 0; k < fieldCount; ++k) {
             fields[k] = [MTLArgumentDescriptor argumentDescriptor];
             fields[k].dataType = types[k]; fields[k].index = k;
             if (types[k] == MTLDataTypeTexture) fields[k].textureType = MTLTextureType2D;
         }
-        id<MTLArgumentEncoder> nativeArguments = [device newArgumentEncoderWithArguments:[NSArray arrayWithObjects:fields count:21]];
+        id<MTLArgumentEncoder> nativeArguments = [device newArgumentEncoderWithArguments:[NSArray arrayWithObjects:fields count:fieldCount]];
         // The S# (t[8..11]): wrap, bilinear, as PM4MetalRenderer builds its sampler.
         MTLSamplerDescriptor* samplerDescriptor = [MTLSamplerDescriptor new];
         samplerDescriptor.minFilter = samplerDescriptor.magFilter = MTLSamplerMinMagFilterLinear;
@@ -425,8 +430,16 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         id<MTLCommandQueue> queue = [device newCommandQueue];
         std::vector<std::vector<double>> samples(variants.size());
         constexpr unsigned runs = 34, warmup = 4;
-        for (unsigned run = 0; run < runs; ++run) for (std::size_t turn = 0; turn < variants.size(); ++turn) {
-            const std::size_t k = (turn + run) % variants.size(); // rotate the order between runs
+        // A game variant alone in its process first draws 8x8, then 128x128
+        // pixels (runs -2 and -1, scissored). Measured on the CI's GPU: the first
+        // draw of a pipeline takes 0.6 to 6 s even on 64 pixels, the next one
+        // about 1 ms at 128x128. A one-time cost (the program's final compile,
+        // paid at first use there), and the "timeouts" are that cost passing the
+        // watchdog: the 8x8 probe measures it, variant against variant.
+        const int probes = argc > 1 ? 2 : 0;
+        for (int run = -probes; run < int(runs); ++run) for (std::size_t turn = 0; turn < variants.size(); ++turn) {
+            const std::size_t k = (turn + std::size_t(run + probes)) % variants.size(); // rotate the order between runs
+            const NSUInteger probe = run == -2 ? 8 : run == -1 ? 128 : 0;
             id<MTLCommandBuffer> command = [queue commandBuffer];
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
             pass.colorAttachments[0].texture = target;
@@ -436,6 +449,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
             if (variants[k].draws) {
                 [encoder setRenderPipelineState:pipelines[k]];
                 [encoder setViewport:MTLViewport{0, 0, double(screenW), double(screenH), 0, 1}];
+                if (probe) [encoder setScissorRect:MTLScissorRect{screenW / 2, screenH / 2, probe, probe}];
                 [encoder setVertexBuffer:memory offset:0 atIndex:0]; [encoder setFragmentBuffer:memory offset:0 atIndex:0];
                 State drawn = states[variants[k].state];
                 // As the renderer does, bound for whichever program declares it.
@@ -453,13 +467,20 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
                 }
                 [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             }
+            NSDate* submitted = [NSDate date];
             [encoder endEncoding]; [command commit]; [command waitUntilCompleted];
+            const double waited = -[submitted timeIntervalSinceNow];
             if (command.status != MTLCommandBufferStatusCompleted || command.error) {
-                std::printf("SHADER FAILED %s: %s\n", variants[k].name, command.error.localizedDescription.UTF8String);
+                std::printf("SHADER FAILED %s%s: %s (after %.1f s)\n", variants[k].name, probe == 8 ? " on 8x8 pixels" : probe ? " on 128x128 pixels" : "",
+                            command.error.localizedDescription.UTF8String, waited);
                 variants[k].draws = false;
                 continue;
             }
-            if (run >= warmup && command.GPUStartTime > 0) samples[k].push_back((command.GPUEndTime - command.GPUStartTime) * 1000);
+            if (probe && variants[k].draws && command.GPUStartTime > 0)
+                std::printf("SHADER PROBE %s %lux%lu pixels: %.3f ms GPU\n", variants[k].name, (unsigned long)probe, (unsigned long)probe,
+                            (command.GPUEndTime - command.GPUStartTime) * 1000);
+            if (probe) continue;
+            if (run >= int(warmup) && command.GPUStartTime > 0) samples[k].push_back((command.GPUEndTime - command.GPUStartTime) * 1000);
         }
         // A variant alone in its process left its image in the target: variants that
         // should draw the same must print the same numbers.

@@ -41,9 +41,55 @@ struct MaxPS4HomeView: View {
         let query = gameSearch.trimmingCharacters(in: .whitespacesAndNewlines)
         return folders.local.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
     }
+    // Automatic test runs (scripts/maxps4-autotest.py): a game asked for by
+    // Documents/MaxPS4-autolaunch.txt (its TITLE_ID, or "recent"), the
+    // -MaxPS4AutoLaunch argument or MAXPS4_AUTOLAUNCH starts by itself, once
+    // the JIT is active; MaxPS4 asks StikDebug for it first when it is not.
+    @State private var autoLaunchTitle: String?
+    private func autoLaunch(afterActivation: Bool) {
+        if autoLaunchTitle == nil, !afterActivation { autoLaunchTitle = MaxPS4AutoLaunch.consume() }
+        guard let title = autoLaunchTitle, playingFolder == nil else { return }
+        folders.scanDocuments()
+        let game = title.lowercased() == "recent" ? folders.recent :
+            folders.local.first { MaxPS4Saves.gameID(for: $0.url).caseInsensitiveCompare(title) == .orderedSame }?.url
+        guard let game else { message = "Lancement automatique : jeu \(title) introuvable"; autoLaunchTitle = nil; return }
+#if MAXPS4_FEX_APP
+        if maxps4_jit_state() != 2 {
+            // Asked once; after StikDebug, launched whatever its outcome (the
+            // report then says why the JIT is missing).
+            if !afterActivation { message = MaxPS4StikActivation.begin { message = $0 }; return }
+            _ = MaxPS4StikActivation.confirmation()
+        }
+#endif
+        autoLaunchTitle = nil
+        playingFolder = MaxPS4PlayingFolder(url: game)
+    }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
-    var body: some View {
+    // iOS 26 and later: the system's tab bar, floating in Liquid Glass and
+    // shrinking while a page scrolls down. Before: the app's own bar.
+    @ViewBuilder
+    private var tabs: some View {
+#if compiler(>=6.2)
+        if #available(iOS 26.0, macOS 26.0, *) {
+            TabView(selection: $selectedTab) {
+                Tab("Accueil", systemImage: "house.fill", value: MaxPS4Tab.home) { page(home) }
+                Tab("Bibliothèque", systemImage: "square.grid.2x2.fill", value: MaxPS4Tab.games) { page(library) }
+                Tab("Réglages", systemImage: "gearshape.fill", value: MaxPS4Tab.settings) { page(settings) }
+            }
+            .tint(.cyan)
+            .tabBarMinimizeBehavior(.onScrollDown)
+        } else {
+            ownTabs
+        }
+#else
+        ownTabs
+#endif
+    }
+    private func page<Content: View>(_ content: Content) -> some View {
+        ZStack { MaxPS4Background(); content }
+    }
+    private var ownTabs: some View {
         ZStack {
             MaxPS4Background()
             Group {
@@ -54,8 +100,11 @@ struct MaxPS4HomeView: View {
                 }
             }
         }
-        .preferredColorScheme(.dark)
         .safeAreaInset(edge: .bottom) { tabBar }
+    }
+    var body: some View {
+        tabs
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showingGameDirectory) { MaxPS4GameDirectoryView() }
         .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url) }
         .sheet(item: $detailsFolder) { folder in
@@ -65,7 +114,13 @@ struct MaxPS4HomeView: View {
             }
         }
         // Back from the Files app: pick up games copied into MaxPS4's folder.
-        .onChange(of: scenePhase) { _, phase in if phase == .active { folders.scanDocuments() } }
+        // Back from StikDebug: an automatic launch waiting for the JIT goes on.
+        .onChange(of: scenePhase) { _, phase in
+            guard phase == .active else { return }
+            folders.scanDocuments()
+            autoLaunch(afterActivation: true)
+        }
+        .task { autoLaunch(afterActivation: false) }
         .sheet(isPresented: $showingJIT) { MaxPS4JITSetupView() }
         .sheet(item: $selectedGameDetails, onDismiss: {
             selectedTitleInfo = nil
@@ -95,6 +150,11 @@ struct MaxPS4HomeView: View {
         .confirmationDialog("Vider la bibliothèque ?", isPresented: $confirmingClear, titleVisibility: .visible) {
             Button("Supprimer les fichiers importés", role: .destructive) { emulator.removeAll() }
         } message: { Text("Les copies importées dans MaxPS4 seront supprimées.") }
+        .onAppear {
+            if let closed = MaxPS4Reports.lastClosure, message == nil {
+                message = "L'app s'est fermée pendant le dernier lancement. Rapport de fermeture : Fichiers › MaxPS4 › Rapports › \(closed.lastPathComponent)"
+            }
+        }
         .alert("MaxPS4", isPresented: Binding(
             get: { message != nil }, set: { if !$0 { message = nil } }
         )) { Button("Fermer", role: .cancel) { message = nil } } message: { Text(message ?? "") }
@@ -121,7 +181,7 @@ struct MaxPS4HomeView: View {
                         Label("JIT", systemImage: "bolt.fill")
                             .font(.subheadline.weight(.semibold))
                             .padding(.horizontal, 14).padding(.vertical, 8)
-                            .background(.white.opacity(0.08), in: Capsule())
+                            .maxGlass(Capsule(), fallback: 0.08)
                     }
                     .tint(.cyan)
                     .accessibilityLabel("Activer le JIT")
@@ -133,7 +193,7 @@ struct MaxPS4HomeView: View {
                             play: { playingFolder = MaxPS4PlayingFolder(url: recent) }) {
                         detailsFolder = MaxPS4PlayingFolder(url: recent)
                     }
-                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))
+                    .maxGlass(RoundedRectangle(cornerRadius: 18), fallback: 0.05)
                 }
                 Text("Mes jeux").font(.title3.bold())
                 if libraryEmpty {
@@ -168,7 +228,7 @@ struct MaxPS4HomeView: View {
                             Divider().overlay(.white.opacity(0.08))
                         }
                     }
-                    .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))
+                    .maxGlass(RoundedRectangle(cornerRadius: 18), fallback: 0.05)
                 }
                 Menu {
                     Button { showingGameDirectory = true } label: { Label("Choisir un dossier", systemImage: "folder") }
@@ -176,7 +236,7 @@ struct MaxPS4HomeView: View {
                 } label: {
                     Label("Ajouter un jeu", systemImage: "plus")
                         .font(.headline).frame(maxWidth: .infinity).padding(.vertical, 14)
-                        .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 18))
+                        .maxGlass(RoundedRectangle(cornerRadius: 18), fallback: 0.05)
                 }
                 .tint(.cyan)
                 .accessibilityIdentifier("maxps4.openGameDirectory")
@@ -243,10 +303,11 @@ struct MaxPS4HomeView: View {
                     .onChange(of: language) { _, code in MaxPS4Language.apply(code) }
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
+                .maxGlass(RoundedRectangle(cornerRadius: 22), fallback: 0.055)
                 secondaryAction(icon: "bolt.fill", title: "JIT et StikDebug", subtitle: "Activation et état de préparation") {
                     showingJIT = true
                 }
+                MaxPS4GameSettingsSection()
                 entitlementStatus
                 VStack(alignment: .leading, spacing: 14) {
                     Label("Stockage", systemImage: "internaldrive").font(.headline)
@@ -261,7 +322,7 @@ struct MaxPS4HomeView: View {
                         .disabled(emulator.games.isEmpty)
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
+                .maxGlass(RoundedRectangle(cornerRadius: 22), fallback: 0.055)
                 Text("MaxPS4 · \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")\((Bundle.main.object(forInfoDictionaryKey: "MaxPS4ReleaseChannel") as? String).map { " " + $0 } ?? "") · build \(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "")")
                     .font(.footnote).foregroundStyle(.white.opacity(0.55))
                     // Hidden from players: five taps on the version line turn the
@@ -283,10 +344,10 @@ struct MaxPS4HomeView: View {
             Text("Ta bibliothèque commence ici").font(.headline)
             Text("Copie le dossier d’un jeu dans « Sur mon iPhone › MaxPS4 › Jeux » avec l’app Fichiers, lance-le depuis son dossier ou importe un fichier.")
                 .font(.subheadline).foregroundStyle(.white.opacity(0.58)).multilineTextAlignment(.center)
-            Button("Importer un fichier") { importingGame = true }.buttonStyle(.bordered).tint(.cyan)
+            Button("Importer un fichier") { importingGame = true }.maxGlassButton().tint(.cyan)
         }
         .frame(maxWidth: .infinity).padding(.vertical, 30).padding(.horizontal, 16)
-        .background(.white.opacity(0.025), in: RoundedRectangle(cornerRadius: 24))
+        .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.025)
         .overlay(RoundedRectangle(cornerRadius: 24).stroke(.blue.opacity(0.32), style: StrokeStyle(lineWidth: 1, dash: [7,6])))
     }
 
@@ -438,7 +499,7 @@ struct MaxPS4HomeView: View {
             tabButton(.settings, icon: "gearshape.fill", title: "Réglages")
         }
         .padding(.horizontal, 12).padding(.vertical, 11)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+        .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.08)
         .overlay(RoundedRectangle(cornerRadius: 24).stroke(.white.opacity(0.10)))
         .padding(.horizontal, 20).padding(.bottom, 8)
     }
@@ -464,7 +525,7 @@ struct MaxPS4HomeView: View {
                 Image(systemName: icon)
                     .font(.title2)
                     .frame(width: 52, height: 52)
-                    .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 15))
+                    .maxGlass(RoundedRectangle(cornerRadius: 15), fallback: 0.14)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
@@ -480,16 +541,17 @@ struct MaxPS4HomeView: View {
             }
             .foregroundStyle(.white)
             .padding(18)
-            .background(
-                LinearGradient(
+            .maxGlass(
+                RoundedRectangle(cornerRadius: 24),
+                tint: Color(red: 0.0, green: 0.45, blue: 1.0).opacity(0.8),
+                fallbackStyle: LinearGradient(
                     colors: [
                         Color(red: 0.02, green: 0.31, blue: 0.95),
                         Color(red: 0.0, green: 0.56, blue: 1.0)
                     ],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
-                ),
-                in: RoundedRectangle(cornerRadius: 24)
+                )
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
@@ -529,7 +591,7 @@ struct MaxPS4HomeView: View {
                 .font(.caption2).foregroundStyle(.white.opacity(0.45))
         }
         .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
+        .maxGlass(RoundedRectangle(cornerRadius: 22), fallback: 0.055)
     }
 
     private func secondaryAction(
@@ -543,7 +605,7 @@ struct MaxPS4HomeView: View {
                 Image(systemName: icon)
                     .font(.title2)
                     .frame(width: 52, height: 52)
-                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 15))
+                    .maxGlass(RoundedRectangle(cornerRadius: 15), fallback: 0.08)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text(title)
@@ -558,7 +620,7 @@ struct MaxPS4HomeView: View {
             }
             .foregroundStyle(.white)
             .padding(18)
-            .background(.white.opacity(0.045), in: RoundedRectangle(cornerRadius: 24))
+            .maxGlass(RoundedRectangle(cornerRadius: 24), fallback: 0.045)
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
                     .stroke(.blue.opacity(0.22), lineWidth: 1)
@@ -609,7 +671,7 @@ struct MaxPS4HomeView: View {
                         .autocorrectionDisabled()
                 }
                 .padding(14)
-                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16))
+                .maxGlass(RoundedRectangle(cornerRadius: 16), fallback: 0.07)
                 Picker("Tri", selection: $gameFilter) {
                     Text("Tous").tag(0)
                     Text("Récents").tag(1)
@@ -730,7 +792,7 @@ private struct MaxPS4TitleInfoView: View {
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+        .maxGlass(RoundedRectangle(cornerRadius: 14), fallback: 0.08)
     }
 
     @ViewBuilder

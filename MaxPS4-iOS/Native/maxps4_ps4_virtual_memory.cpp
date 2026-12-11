@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <new>
 #include <sys/mman.h>
+#include <cstdio>
 #if defined(__APPLE__)
 #include <mach/mach.h>
 #endif
@@ -15,10 +16,45 @@ namespace {
 // a mapping: Darwin's mmap may ignore an address hint even for a free span,
 // so iOS asks vm_allocate for that fixed span (it fails if anything is
 // there). `status` is the host's answer (0: granted).
+#if defined(__APPLE__)
+// With extended virtual addressing, iOS covers [0x1000000000, 0x7000000000)
+// with one empty guard reservation (user tag VM_MEMORY_GUARD, no access,
+// no maximum access), where PS4 games place fixed mappings (Call of Duty:
+// Modern Warfare Remastered at 0x2001000000). Whether [address, address +
+// size) lies inside such a guard.
+bool in_guard(uint64_t address, uint64_t size) {
+    vm_address_t region = vm_address_t(address);
+    vm_size_t region_size = 0;
+    natural_t depth = 0;
+    vm_region_submap_info_data_64_t info {};
+    mach_msg_type_number_t count = VM_REGION_SUBMAP_INFO_COUNT_64;
+    if (::vm_region_recurse_64(::mach_task_self(), &region, &region_size, &depth,
+                               reinterpret_cast<vm_region_recurse_info_t>(&info), &count) != KERN_SUCCESS)
+        return false;
+    return region <= address && region + region_size >= address + size && info.user_tag == VM_MEMORY_GUARD &&
+           info.protection == VM_PROT_NONE && info.max_protection == VM_PROT_NONE && !info.is_submap;
+}
+#endif
 bool reserve_exact(uint64_t address, uint64_t size, int& status) {
 #if defined(__APPLE__)
     vm_address_t at = vm_address_t(address);
-    const kern_return_t kr = ::vm_allocate(::mach_task_self(), &at, vm_size_t(size), VM_FLAGS_FIXED);
+    kern_return_t kr = ::vm_allocate(::mach_task_self(), &at, vm_size_t(size), VM_FLAGS_FIXED);
+    if (kr == KERN_NO_SPACE && in_guard(address, size)) {
+        // Inside iOS's empty guard, which is permanent (vm_deallocate only
+        // splits it): overwrite that span instead, with vm_allocate, then
+        // mmap. Their answers, for the report: 2000 + vm_allocate's,
+        // 3000 + mmap's errno.
+        at = vm_address_t(address);
+        const kern_return_t overwrite = ::vm_allocate(::mach_task_self(), &at, vm_size_t(size),
+                                                      VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE);
+        if (overwrite == KERN_SUCCESS && at == vm_address_t(address)) kr = KERN_SUCCESS;
+        else {
+            void* want = reinterpret_cast<void*>(address);
+            void* got = ::mmap(want, size_t(size), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+            if (got == want) { kr = KERN_SUCCESS; at = vm_address_t(address); }
+            else kr = kern_return_t(got == MAP_FAILED ? 3000 + errno : 2000 + int(overwrite));
+        }
+    }
     status = int(kr);
     if (kr != KERN_SUCCESS) return false;
     if (at != vm_address_t(address) || ::mprotect(reinterpret_cast<void*>(address), size_t(size), PROT_NONE) != 0) {
@@ -55,6 +91,47 @@ bool in_app_area(uint64_t address, uint64_t size) {
 void PS4VirtualMemory::app_area(uint64_t& base, uint64_t& size, int& status) {
     base = app_area_reservation.base; size = app_area_reservation.size; status = app_area_reservation.status;
 }
+std::string PS4VirtualMemory::host_map(uint64_t from, uint64_t to) {
+#if defined(__APPLE__)
+    std::string out;
+    char line[160];
+    task_vm_info_data_t info {};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (::task_info(::mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS &&
+        count >= TASK_VM_INFO_REV2_COUNT) {
+        std::snprintf(line, sizeof line, "espace d'adresses iOS 0x%llx - 0x%llx",
+                      (unsigned long long)info.min_address, (unsigned long long)info.max_address);
+        out += line;
+    }
+    vm_address_t address = vm_address_t(from);
+    unsigned shown = 0;
+    while (address < to && shown < 8) {
+        vm_size_t size = 0;
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t region {};
+        mach_msg_type_number_t region_count = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (::vm_region_recurse_64(::mach_task_self(), &address, &size, &depth,
+                                   reinterpret_cast<vm_region_recurse_info_t>(&region), &region_count) != KERN_SUCCESS)
+            break;
+        if (address >= to) break;
+        std::snprintf(line, sizeof line, "%s0x%llx +0x%llx prot %d/%d tag %u", out.empty() ? "" : " · ",
+                      (unsigned long long)address, (unsigned long long)size, region.protection, region.max_protection,
+                      region.user_tag);
+        out += line;
+        ++shown;
+        address += size;
+    }
+    if (!shown) {
+        std::snprintf(line, sizeof line, "%saucune mapping entre 0x%llx et 0x%llx", out.empty() ? "" : " · ",
+                      (unsigned long long)from, (unsigned long long)to);
+        out += line;
+    }
+    return out;
+#else
+    (void)from; (void)to;
+    return {};
+#endif
+}
 Error PS4VirtualMemory::permissions(uint32_t protection, uint8_t& out) {
     // PS4 PROT_READ=1, WRITE=2, EXEC=4, unlike ELF p_flags.
     if (protection & ~7U) return notsup;
@@ -77,11 +154,15 @@ size_t PS4VirtualMemory::holding(uint64_t address) const {
     return i < regions_.size() && address >= regions_[i].address ? i : SIZE_MAX;
 }
 void PS4VirtualMemory::insert(Region region) {
+    changed();
+    region.uniform = uniform_of(region.pages);
     const auto at = std::lower_bound(regions_.begin(), regions_.end(), region.address,
         [](const Region& r, uint64_t value) { return r.address < value; });
     regions_.insert(at, std::move(region));
 }
-bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection) const {
+bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection,
+    uint64_t* direct) const {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     // The page holding `address` or, with `next`, the first mapped one after it.
     const Region* best = nullptr;
     size_t first = 0;
@@ -102,7 +183,13 @@ bool PS4VirtualMemory::query(uint64_t address, bool next, uint64_t& start, uint6
     start = best->address + begin * page_size;
     end = best->address + (last + 1) * page_size;
     protection = ((p & 4U) ? 1U : 0U) | (p & 2U) | ((p & 1U) ? 4U : 0U);
+    if (direct) *direct = best->direct == not_direct ? not_direct : best->direct + begin * page_size;
     return true;
+}
+void PS4VirtualMemory::set_direct(uint64_t address, uint64_t offset) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
+    const size_t r = holding(address);
+    if (r != SIZE_MAX && regions_[r].address == address) regions_[r].direct = offset;
 }
 bool PS4VirtualMemory::rounded(uint64_t length, uint64_t& out) {
     if (!length || length > UINT64_MAX - (page_size - 1)) return false;
@@ -129,6 +216,7 @@ bool PS4VirtualMemory::host_protect(uint64_t address, uint64_t length, uint8_t p
 }
 Error PS4VirtualMemory::map(uint64_t hint, uint64_t length, uint32_t protection,
     uint32_t flags, int32_t descriptor, int64_t offset, uint64_t& result) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     // Anonymous PRIVATE only, never file mappings. General images (host
     // pages) also take an address hint and MAP_FIXED (0x10); bounded images
     // take neither: never pretend to implement them.
@@ -159,6 +247,7 @@ void PS4VirtualMemory::release(uint64_t address, uint64_t size) {
 }
 Error PS4VirtualMemory::place(uint64_t hint, uint64_t length, uint64_t alignment, uint32_t protection,
     bool fixed, uint64_t& result) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     // Refusals are recorded too (result 0, the PS4 error): a game that runs
     // out of memory usually only says so in its own way (Mortal Kombat's
     // video decoder: VPX_CODEC_MEM_ERROR).
@@ -305,6 +394,9 @@ Error PS4VirtualMemory::place_unrecorded(uint64_t hint, uint64_t length, uint64_
     auto page_end = [](uint64_t end) {
         return end > UINT64_MAX - (page_size - 1) ? UINT64_MAX : (end + page_size - 1) / page_size * page_size;
     };
+    // A game's own fixed area (set_placement_end) is not ours to fill.
+    if (host && !fixed && placement_end_ > window && placement_end_ < window + window_bytes)
+        window_bytes = placement_end_ - window;
     uint64_t start = host ? window : base;
     if (host && hint > window && hint < window + window_bytes) start = hint; // A search start, not a demand.
     uint64_t candidate = fixed ? hint : align(start);
@@ -388,6 +480,7 @@ bool PS4VirtualMemory::pieces(uint64_t address, uint64_t size, std::vector<std::
     return true;
 }
 Error PS4VirtualMemory::unmap(uint64_t address, uint64_t length) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     uint64_t size;
     if (address % page_size || !rounded(length, size)) return inval;
     std::vector<std::pair<uint64_t, uint64_t>> spans;
@@ -400,6 +493,7 @@ Error PS4VirtualMemory::unmap(uint64_t address, uint64_t length) {
 Error PS4VirtualMemory::unmap_one(uint64_t address, uint64_t size) {
     Region* region = range(address, size);
     if (!region) return nomem;
+    changed();
     const size_t first = size_t((address - region->address) / page_size);
     if (hosted(*region)) {
         // Host pages: the span leaves the region, which keeps what lies before
@@ -413,8 +507,10 @@ Error PS4VirtualMemory::unmap_one(uint64_t address, uint64_t size) {
         auto keep = [&](size_t from, size_t to) {
             if (from == to) return;
             const uint64_t at = old.address + from * page_size;
-            insert({at, (to - from) * page_size, reinterpret_cast<uint8_t*>(at), {},
-                std::vector<uint8_t>(old.pages.begin() + long(from), old.pages.begin() + long(to)), old.outside});
+            Region part{at, (to - from) * page_size, reinterpret_cast<uint8_t*>(at), {},
+                std::vector<uint8_t>(old.pages.begin() + long(from), old.pages.begin() + long(to)), old.outside};
+            if (old.direct != not_direct) part.direct = old.direct + from * page_size;
+            insert(std::move(part));
         };
         keep(0, first);
         keep(last, old.pages.size());
@@ -429,10 +525,11 @@ Error PS4VirtualMemory::unmap_one(uint64_t address, uint64_t size) {
         used_ -= size_t(region->size);
         const size_t index = size_t(region - regions_.data());
         regions_.erase(regions_.begin() + long(index));
-    }
+    } else region->uniform = uniform_of(region->pages);
     return ok;
 }
 Error PS4VirtualMemory::protect(uint64_t address, uint64_t length, uint32_t protection) {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     uint8_t permission;
     Error e = permissions(protection, permission);
     if (e) return e;
@@ -447,12 +544,16 @@ Error PS4VirtualMemory::protect(uint64_t address, uint64_t length, uint32_t prot
 Error PS4VirtualMemory::protect_one(uint64_t address, uint64_t size, uint8_t permission) {
     Region* region = range(address, size);
     if (!region) return nomem;
+    changed();
     if (hosted(*region) && !host_protect(address, size, permission)) return nomem;
     const size_t first = size_t((address - region->address) / page_size);
     std::fill_n(region->pages.begin() + long(first), size_t(size / page_size), permission);
+    region->uniform = uniform_of(region->pages);
     return ok;
 }
 void PS4VirtualMemory::reset() {
+    std::lock_guard<std::recursive_mutex> held(lock_);
+    changed();
     // Host pages go back to PROT_NONE (and zero) only while they still lie in
     // the current image's window; a cleared image already released them.
     for (const auto& region : regions_) {
@@ -462,24 +563,81 @@ void PS4VirtualMemory::reset() {
     regions_.clear(); used_ = 0;
 }
 size_t PS4VirtualMemory::contiguous(uint64_t address, size_t limit, uint32_t permissions) const {
+    std::lock_guard<std::recursive_mutex> held(lock_);
     if (!limit || !permissions || (permissions & ~7U)) return 0;
-    const size_t r = holding(address);
+    size_t r = holding(address);
     if (r == SIZE_MAX) return 0;
-    const Region& region = regions_[r];
-    const uint64_t relative = address - region.address;
-    const size_t first = size_t(relative / page_size);
-    // Only the pages `limit` reaches: a region can hold a million of them.
-    const uint64_t reach = (relative + std::min<uint64_t>(limit, region.size - relative) + page_size - 1) / page_size;
-    const size_t end = size_t(std::min<uint64_t>(reach, region.pages.size()));
-    size_t last = first;
-    while (last < end && region.pages[last] != 0xff &&
-           (region.pages[last] & permissions) == permissions) ++last;
-    if (last == first) return 0;
-    return std::min(limit, size_t(last * page_size - relative));
+    // Through the following regions too while they continue both the guest
+    // range and the host bytes (adjacent maps in the window): CoD's second
+    // frame buffer starts in the first one's last page and goes on in its own map.
+    size_t total = 0;
+    uint64_t at = address;
+    while (total < limit) {
+        const Region& region = regions_[r];
+        const uint64_t relative = at - region.address;
+        const size_t first = size_t(relative / page_size);
+        const size_t want = limit - total;
+        // Only the pages `want` reaches: a region can hold a million of them.
+        const uint64_t reach = (relative + std::min<uint64_t>(want, region.size - relative) + page_size - 1) / page_size;
+        const size_t end = size_t(std::min<uint64_t>(reach, region.pages.size()));
+        size_t last = first;
+        while (last < end && region.pages[last] != 0xff &&
+               (region.pages[last] & permissions) == permissions) ++last;
+        const size_t got = last == first ? 0 : std::min<size_t>(want, size_t(last * page_size - relative));
+        total += got;
+        if (total >= limit || last < region.pages.size() || region.address + region.size - at != got) break;
+        const size_t next = r + 1;
+        if (next >= regions_.size() || regions_[next].address != region.address + region.size ||
+            regions_[next].data != region.data + region.size) break;
+        at = regions_[next].address;
+        r = next;
+    }
+    return total;
 }
 const uint8_t* PS4VirtualMemory::translate(uint64_t address, size_t size, uint32_t permissions) const {
+    // A few spans per thread (a whole region whose pages all have the same
+    // permissions, else a run of pages around a request), each with the
+    // permissions it was found with, valid for one generation (generation_).
+    // The last one hit is tried first. A returned pointer outlives the lock
+    // either way: the caller copies through it after.
+    struct Span { const PS4VirtualMemory* owner = nullptr; uint64_t generation = 0, low = 0, high = 0; uint32_t permissions = 0; const uint8_t* host = nullptr; };
+    static thread_local std::array<Span, 8> spans;
+    static thread_local unsigned recent = 0, next = 0;
+    const uint64_t generation = generation_.load(std::memory_order_acquire);
+    if (size && address <= UINT64_MAX - size)
+        for (unsigned k = 0; k < spans.size(); ++k) {
+            const unsigned at = (recent + k) % spans.size();
+            const Span& span = spans[at];
+            if (span.owner == this && span.generation == generation && (span.permissions & permissions) == permissions &&
+                address >= span.low && address + size <= span.high) {
+                recent = at;
+                return span.host + (address - span.low);
+            }
+        }
+    std::lock_guard<std::recursive_mutex> held(lock_);
     if (!size || contiguous(address, size, permissions) != size) return nullptr;
     const size_t r = holding(address);
-    return r == SIZE_MAX ? nullptr : regions_[r].data + (address - regions_[r].address);
+    if (r == SIZE_MAX) return nullptr;
+    const Region& region = regions_[r];
+    const uint8_t* pointer = region.data + (address - region.address);
+    // Within this region only (a span through adjacent regions is not kept).
+    if (permissions && !(permissions & ~7U) && address + size <= region.address + region.size) {
+        uint64_t low = region.address, high = region.address + region.size;
+        if (region.uniform == 0xfe || (region.uniform & permissions) != permissions) {
+            // Mixed pages: those around the request with these permissions, at
+            // most 16 pages before it and 64 after, so that a miss stays cheap.
+            const size_t first = size_t((address - region.address) / page_size);
+            const size_t last = size_t((address + size - 1 - region.address) / page_size);
+            auto usable = [&](size_t page) { return region.pages[page] != 0xff && (region.pages[page] & permissions) == permissions; };
+            size_t from = first, to = last + 1;
+            while (from > 0 && first - from < 16 && usable(from - 1)) --from;
+            while (to < region.pages.size() && to - last < 64 && usable(to)) ++to;
+            low = region.address + from * page_size;
+            high = std::min(region.address + uint64_t(to) * page_size, high);
+        }
+        recent = next++ % spans.size();
+        spans[recent] = {this, generation, low, high, permissions, region.data + (low - region.address)};
+    }
+    return pointer;
 }
 } // namespace maxps4

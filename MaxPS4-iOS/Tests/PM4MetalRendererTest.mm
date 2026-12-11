@@ -14,6 +14,7 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <algorithm>
 #include <atomic>
 #include <tuple>
 #include <dispatch/dispatch.h>
@@ -208,6 +209,36 @@ int main() {
             assert(compare("triangle fan CPU/GPU", pixels,
                            fanArena.bytes.data() + (pm4_primitive_test::target - Arena::start)));
         }
+        // Points (primitive 1) of PA_SU_POINT_SIZE: four 4-pixel squares centred
+        // on the quad's corners, at the target's corners and the middle of its
+        // top and bottom edges, clipped: 4 + 8 + 8 + 4 pixels.
+        {
+            Arena pointArena;
+            auto words = pm4_primitive_test::scene(pointArena, 1, 0);
+            words.insert(words.end() - 3, {0xc0016900u, 0x280, 0x00200020}); // half size 2.0 pixels (12.4)
+            PM4DrawStats pointStats;
+            PM4DrawCollector pointCollector(pointArena.memory, pointStats);
+            PM4MetalRenderer pointRenderer(device, pointArena.memory, nil, 0);
+            id<MTLCommandBuffer> pointCommands = [queue commandBuffer];
+            pointCollector.execute(words.data(), words.size(), [&](const PM4Draw& draw) {
+                if (pointRenderer.encode(draw, pointCommands)) ++pointStats.rendered;
+                else pointStats.fail(pointRenderer.error);
+            });
+            [pointCommands commit]; [pointCommands waitUntilCompleted];
+            if (pointStats.failed) std::printf("FAIL points: %s\n", pointStats.error.c_str());
+            assert(pointCommands.status == MTLCommandBufferStatusCompleted && !pointCommands.error);
+            assert(pointStats.rendered == 1 && pointStats.failed == 0);
+            std::uint8_t pixels[width * height * 4] = {};
+            readPixels(device, queue, pointRenderer.target(pm4_primitive_test::target), pixels);
+            unsigned lit = 0;
+            for (unsigned k = 0; k < width * height; ++k) {
+                const std::uint8_t* p = pixels + 4 * k;
+                if (p[0] || p[1] || p[2] || p[3]) { ++lit; assert(p[0] == 16 && p[1] == 32 && p[2] == 64 && p[3] == 64); }
+            }
+            if (lit != 24) std::printf("FAIL points: %u pixels lit, 24 expected\n", lit);
+            assert(lit == 24);
+            std::puts("PASS points of PA_SU_POINT_SIZE drawn as Metal points");
+        }
         // Restart markers split fans/strips before they reach the shader.
         // The marker names a valid central vertex; no bridge may reach the gap.
         for (const unsigned primitive : {5u, 6u}) for (const unsigned indexBytes : {2u, 4u}) {
@@ -280,6 +311,8 @@ int main() {
                 }
             };
             // Every pixel of the target must be `bgra`; `draws` reached the GPU.
+            unsigned lastPipelines = 0, lastShared = 0; // the last check's pipelines built, depth-only draws shared
+            unsigned lastReused = 0, lastScans = 0, lastRecalled = 0; // the last check's draws on the previous draw's copy, scan, pipeline
             auto check = [&](const char* name, Scene& scene, const std::uint8_t (&bgra)[4], unsigned depthDraws, unsigned depthOnly) {
                 PM4DrawStats stats;
                 PM4DrawCollector sceneCollector(scene.arena.memory, stats);
@@ -304,6 +337,8 @@ int main() {
                 for (unsigned n = 0; n < width * height; ++n) std::memcpy(expected + 4 * n, bgra, 4);
                 readPixels(device, queue, renderer.target(depthTarget), pixels);
                 assert(compare(name, pixels, expected));
+                lastPipelines = renderer.pipelinesBuilt; lastShared = renderer.depthOnlyShared;
+                lastReused = renderer.copiesReused; lastScans = renderer.scansReused; lastRecalled = renderer.pipelinesRecalled;
             };
             const std::uint8_t green[4] = {0, 255, 0, 255}, red[4] = {0, 0, 255, 255};
             {
@@ -319,6 +354,19 @@ int main() {
                 flat.ps(greenPS); flat.triangle(0.2f, forward);
                 flat.ps(redPS); flat.triangle(0.8f, forward);
                 check("depth off: last draw wins", flat, red, 0, 0);
+                // The same triangle drawn again (its user data unchanged) with
+                // another pixel program: it reads the previous draw's copy.
+                Scene again;
+                again.ps(redPS); again.triangle(0.5f, forward);
+                again.ps(greenPS); again.st.words.insert(again.st.words.end(), {0xc0012d00U, 3, 2});
+                check("a draw on the previous one's copy", again, green, 0, 0);
+                assert(lastReused == 1 && lastScans == 0 && lastRecalled == 0); // another pixel program: scanned again
+                // The same draw twice: the second takes the first one's scan too.
+                Scene twice;
+                twice.ps(greenPS); twice.triangle(0.5f, forward);
+                twice.st.words.insert(twice.st.words.end(), {0xc0012d00U, 3, 2});
+                check("a draw on the previous one's scan", twice, green, 0, 0);
+                assert(lastReused == 1 && lastScans == 1 && lastRecalled == 1);
             }
             {
                 // A depth pre-pass with no colour and no pixel program (PS 0),
@@ -332,6 +380,25 @@ int main() {
                 scene.ps(redPS); scene.triangle(0.8f, forward);
                 scene.ps(greenPS); scene.triangle(0.1f, forward);
                 check("depth-only pre-pass", scene, green, 3, 1);
+            }
+            {
+                // Depth-only draws with pixel programs that never discard: once
+                // each program is known (first draw), later ones share a single
+                // pipeline without it (3 built for 4 draws, 2 of them shared).
+                Scene scene;
+                scene.depthBufferOn();
+                scene.st.set(0x69, 0x200, {2 | 4 | (1 << 4)});
+                scene.st.set(0x69, 0x8e, {0});
+                scene.ps(greenPS); scene.triangle(0.4f, forward);
+                scene.ps(redPS); scene.triangle(0.3f, forward);
+                scene.ps(greenPS); scene.triangle(0.25f, forward);
+                scene.ps(redPS); scene.triangle(0.2f, forward);
+                scene.st.set(0x69, 0x8e, {0xf});
+                scene.ps(redPS); scene.triangle(0.5f, forward);
+                scene.ps(greenPS); scene.triangle(0.1f, forward);
+                check("depth-only draws share a pipeline", scene, green, 6, 4);
+                if (lastPipelines != 5 || lastShared != 2) std::printf("shared depth-only: %u pipelines, %u shared\n", lastPipelines, lastShared);
+                assert(lastPipelines == 5 && lastShared == 2); // 3 depth-only, then red and green with colour
             }
             {
                 // A depth clear (DB_RENDER_CONTROL) back to 1 lets a far triangle
@@ -399,7 +466,7 @@ int main() {
                 both.ps(redPS); both.triangle(0.5f, forward);
                 check("cull both faces", both, green, 0, 0);
             }
-            std::puts("PASS depth test, depth-only pre-pass with no pixel program, depth clear, face culling (both windings, flipped Y)");
+            std::puts("PASS depth test, depth-only pre-pass with no pixel program, depth-only draws sharing a pipeline, depth clear, face culling (both windings, flipped Y)");
             // Other colour target formats: the green triangle into 16_16_16_16 FLOAT
             // (8 bytes a pixel, halves 0, 1, 0, 1) and 2_10_10_10 UNORM (G and A all ones).
             for (const auto& [info, expected, bytes] : {std::tuple<std::uint32_t, std::uint64_t, unsigned>{(0xcu << 2) | (7u << 8), 0x3c0000003c000000ull, 8},
@@ -443,7 +510,12 @@ int main() {
             assert(PM4MetalRenderer::targetFormat(0xa, 0, 1) == MTLPixelFormatBGRA8Unorm);
             assert(PM4MetalRenderer::targetFormat(0xa, 6, 0) == MTLPixelFormatRGBA8Unorm_sRGB);
             assert(PM4MetalRenderer::targetFormat(0xc, 7, 1) == MTLPixelFormatInvalid);
-            assert(PM4MetalRenderer::targetFormat(0xa, 4, 0) == MTLPixelFormatInvalid); // UINT
+            // Integer targets: their Metal Uint/Sint formats; swapped ones stay out.
+            assert(PM4MetalRenderer::targetFormat(0xa, 4, 0) == MTLPixelFormatRGBA8Uint);
+            assert(PM4MetalRenderer::targetFormat(0x4, 5, 0) == MTLPixelFormatR32Sint);
+            assert(PM4MetalRenderer::targetFormat(0xa, 4, 1) == MTLPixelFormatInvalid);
+            assert(PM4MetalRenderer::integerFormat(MTLPixelFormatRGBA8Uint) == 1 && PM4MetalRenderer::integerFormat(MTLPixelFormatR32Sint) == 2 &&
+                   PM4MetalRenderer::integerFormat(MTLPixelFormatRGBA8Unorm) == 0);
             std::puts("PASS colour targets in 16_16_16_16 FLOAT and 2_10_10_10 UNORM");
         }
         // Blend the same foreground/background with all supported operations.
@@ -613,8 +685,10 @@ int main() {
             [batch commit]; [batch waitUntilCompleted];
             assert(batch.status == MTLCommandBufferStatusCompleted && !batch.error);
             assert(batched.renderPasses == 2 * (iteration + 1));
-            assert(batched.buffersBuilt == 3);
-            assert(batched.buffersReused == 3 * iteration);
+            // Only the textured draw needs a private memory upload. Both
+            // constant draws use the same immutable buffer, even in one pass.
+            assert(batched.buffersBuilt == 1);
+            assert(batched.buffersReused == iteration);
             for (const auto address : {targetA, targetB}) {
                 std::uint8_t pixels[width * height * 4]{};
                 readPixels(device, queue, batched.target(address), pixels);
@@ -622,7 +696,7 @@ int main() {
             }
         }
         std::puts("PASS batching: 3 draws in 2 passes, identical pixels across 3 submissions");
-        std::puts("PASS uploads: 3 buffers allocated, 6 reused after GPU completion across 3 submissions");
+        std::puts("PASS uploads: only the textured draw needs a pooled buffer, reused across submissions");
         // Two draws in one command buffer must retain different texture bytes,
         // even if the guest overwrites that texture between their snapshots.
         PM4Draw textured;
@@ -676,7 +750,8 @@ int main() {
             reader:^BOOL(uint64_t address, void* destination, size_t count) {
                 return reader->memory.read(address,destination,count);
             }];
-        assert(bridge && !bridge.failure);
+        assert(bridge && !bridge.failure && bridge.displayProbes);
+        bridge.displayProbes = NO; // the pass counts below exclude the diagnostic reads
         MaxPS4GameMetalBridge* profilingBridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device
             reader:^BOOL(uint64_t address, void* destination, size_t count) {
                 return reader->memory.read(address,destination,count);
@@ -697,6 +772,7 @@ int main() {
         assert([profilingBridge submit:s.words.data() count:s.words.size()]==0);
         const double normalSubmit=profilingBridge.submitMilliseconds-beforeSubmit;
         drainProfilingBridge();
+        [profilingBridge refreshReport];
         assert(profilingBridge.profiledDraws==0 && ![profilingBridge.report containsString:@"GPU par programme"]);
         // Frame timing is separately opt-in: it records bounded aggregate
         // samples and does not turn on the intrusive draw-by-draw profiler.
@@ -745,6 +821,7 @@ int main() {
         const bool bridgeB=compare("app bridge B",before,arena.bytes.data()+(targetB-Arena::start));
         assert(separateOK && bridgeA && bridgeB);
         assert([bridge submit:s.words.data() count:s.words.size()]==0);
+        [bridge refreshReport]; // the report is otherwise rebuilt at most every 250 ms
         assert([bridge.report containsString:@"5 passes"]);
         readback([bridge copyTargetAtAddress:targetB width:width height:height],after);
         assert(compare("batched app bridge",after,arena.bytes.data()+(targetB-Arena::start)));
@@ -839,6 +916,7 @@ int main() {
         assert(barrierFinished);
         if (!guestWrites.load()) std::printf("FAIL no guest write reached the barrier:\n%s\n", barrier.report.UTF8String);
         assert(guestWrites.load() >= 5);
+        [barrier refreshReport];
         assert([barrier.report containsString:@"Barrières compute : 5 ("] && [barrier.report containsString:@"CS 0x11000"]);
         std::puts("PASS compute barrier completes with submissions and display copies in flight");
         // The same with Gnmx's fill: no kernel, no barrier, into guest memory
@@ -866,11 +944,13 @@ int main() {
             assert([barrier submit:stream.words.data() count:stream.words.size()] == 0);
         };
         fill(fillGuest,64);
+        [barrier refreshReport];
         if (![barrier.report containsString:@"remplissages 1 "]) std::printf("FAIL fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"Barrières compute : 5 ("] && [barrier.report containsString:@"remplissages 1 "]);
         std::uint32_t filled[2]; assert(computeArena.memory.read(fillGuest+63*4,filled,8));
         assert(filled[0] == fillValue && filled[1] == 0);
         fill(targetB,width*height);
+        [barrier refreshReport];
         assert([barrier.report containsString:@"remplissages 2 "]);
         std::uint8_t cleared[width*height*4]{};
         id<MTLTexture> filledTarget = [barrier copyTargetAtAddress:targetB width:width height:height];
@@ -878,13 +958,103 @@ int main() {
         readPixels(device,queue,filledTarget,cleared);
         for (unsigned n = 0; n < width*height; ++n) { std::uint32_t pixel; std::memcpy(&pixel,cleared+4*n,4); assert(pixel == fillValue); }
         fill(fillGuest,64,fillMulCS);
+        [barrier refreshReport];
         if (![barrier.report containsString:@"remplissages 3 "]) std::printf("FAIL multiplying fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"remplissages 3 "]);
         std::puts("PASS fill dispatches reach guest memory and targets without a kernel");
+        {
+            Arena atomicArena;
+            loadImageAtomicCS(atomicArena);
+            PM4Dispatch c;
+            c.program = imageAtomicCS;
+            std::copy_n(imageAtomicSgprs, 8, c.user);
+            c.userCount = 8;
+            std::fill_n(c.threads, 3, 1);
+            std::fill_n(c.groups, 3, 1);
+            PM4MetalRenderer renderer(device, atomicArena.memory, nil, 0, false,
+                [&](std::uint64_t guest, const void* bytes, std::size_t count, std::uint64_t*) -> std::int32_t {
+                    return atomicArena.memory.write(guest, bytes, count) ? 0 : -1;
+                });
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            const bool ran = renderer.dispatch(c, commands);
+            if (!ran) std::printf("FAIL image atomic dispatch: %s\n", renderer.error.c_str());
+            assert(ran && renderer.dispatchesEncoded == 1);
+            [commands commit]; [commands waitUntilCompleted];
+            assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+            assert(renderer.writebackGuestWrites());
+            std::uint32_t image[16] = {};
+            assert(atomicArena.memory.read(imageAtomicData, image, sizeof image));
+            for (unsigned n = 0; n < 16; ++n) assert(image[n] == 100u + n + (n == 5 ? 3u : 0u));
+            std::puts("PASS compute image atomic add writes back only the updated texel value");
+        }
+        // A kernel's large range (1 MiB and more) is read and stored in place,
+        // in the host memory under guest memory (hostView): the same records
+        // as through a copy, and nothing written back.
+        {
+            constexpr std::uint64_t placedDestination = 0x200000;
+            std::uint32_t sgprs[16]; std::memcpy(sgprs, computeSgprs, sizeof sgprs);
+            sgprs[4] = std::uint32_t(placedDestination); sgprs[6] = 0x40000; // 1 MiB of 4-byte records
+            PM4Dispatch c;
+            c.program = computeCS; std::memcpy(c.user, sgprs, sizeof sgprs); c.userCount = 16; c.rsrc2 = 0xa0;
+            c.threads[0] = 32; c.threads[1] = c.threads[2] = 1; c.groups[0] = 2; c.groups[1] = c.groups[2] = 1;
+            Arena copiedArena, placedArena;
+            for (Arena* a : {&copiedArena, &placedArena}) { a->bytes.resize(0x400000); loadComputeCS(*a); }
+            auto run = [&](PM4MetalRenderer& renderer) {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                const bool ran = renderer.dispatch(c, commands);
+                if (!ran) std::printf("FAIL dispatch: %s\n", renderer.error.c_str());
+                assert(ran);
+                [commands commit]; [commands waitUntilCompleted];
+                assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+                assert(renderer.writebackGuestWrites());
+            };
+            Arena* copiedMemory = &copiedArena;
+            PM4MetalRenderer copying(device, copiedArena.memory, nil, 0, false,
+                [copiedMemory](std::uint64_t a, const void* d, std::size_t n, std::uint64_t*) -> std::int32_t { return copiedMemory->memory.write(a, d, n) ? 0 : -1; });
+            run(copying);
+            assert(copying.computeInPlace() == 0);
+            const std::size_t page = getpagesize(), hostBytes = placedArena.bytes.size();
+            void* host = nullptr;
+            assert(posix_memalign(&host, page, hostBytes) == 0);
+            std::memcpy(host, placedArena.bytes.data(), hostBytes);
+            std::atomic<unsigned> writtenBack{0}; auto* writes = &writtenBack;
+            PM4MetalRenderer placing(device, placedArena.memory, nil, 0, false,
+                [writes](std::uint64_t, const void*, std::size_t n, std::uint64_t*) -> std::int32_t { *writes += unsigned(n); return 0; });
+            placing.hostView = [host, hostBytes](std::uint64_t a, std::size_t n) -> const void* {
+                return a >= Arena::start && a - Arena::start + n <= hostBytes ? static_cast<std::uint8_t*>(host) + (a - Arena::start) : nullptr;
+            };
+            run(placing);
+            if (placing.computeInPlace() != 1) std::printf("FAIL %u ranges in place\n", placing.computeInPlace());
+            assert(placing.computeInPlace() == 1 && writtenBack.load() == 0);
+            const std::uint8_t* stored = static_cast<const std::uint8_t*>(host) + (placedDestination - Arena::start);
+            const std::uint8_t* expected = copiedArena.bytes.data() + (placedDestination - Arena::start);
+            assert(std::any_of(expected, expected + 4 * 64, [](std::uint8_t b) { return b != 0; }));
+            assert(std::memcmp(stored, expected, 4 * 64) == 0);
+            // A second kernel in the same command buffer reading that range binds
+            // it in place after the first (computeFence_): no wait asked for.
+            {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                assert(placing.dispatch(c, commands));
+                const bool second = placing.dispatch(c, commands);
+                if (!second) std::printf("FAIL second in-place dispatch: %s\n", placing.error.c_str());
+                assert(second && !placing.takeFlushWanted() && placing.readsInPlace == 1);
+                [commands commit]; [commands waitUntilCompleted];
+                assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+                assert(placing.writebackGuestWrites() && writtenBack.load() == 0);
+                assert(std::memcmp(stored, expected, 4 * 64) == 0);
+            }
+            free(host);
+            std::puts("PASS a kernel stores its large range in place: the same records, nothing copied back");
+        }
+        // An unreadable stream is left out and reported; the game keeps running
+        // (40a2d326: CoD's loading screens ended on one unreadable draw).
         const uint32_t bad[]={0};
-        assert([bridge submit:bad count:1]!=0 && bridge.failure);
-        assert([bridge submit:s.words.data() count:s.words.size()]!=0);
-        std::puts("PASS app Metal bridge: persistent submissions, GPU completion, display copies, failure latch");
+        assert([bridge submit:bad count:1]==0 && !bridge.failure);
+        [bridge refreshReport];
+        if (![bridge.report containsString:@"Dernier dessin écarté"]) std::printf("FAIL refusal not reported:\n%s\n", bridge.report.UTF8String);
+        assert([bridge.report containsString:@"Dernier dessin écarté"]);
+        assert([bridge submit:s.words.data() count:s.words.size()]==0 && !bridge.failure);
+        std::puts("PASS app Metal bridge: persistent submissions, GPU completion, display copies, unreadable streams left out");
         // Scene A: green where the second draw's scissor allowed, gradient elsewhere.
         const std::uint8_t* a = arena.bytes.data() + (targetA - Arena::start);
         assert(a[1] == 255 && a[2] == 0 && a[4 * 8 + 2] == 135 && a[4 * 8 + 1] == 0);

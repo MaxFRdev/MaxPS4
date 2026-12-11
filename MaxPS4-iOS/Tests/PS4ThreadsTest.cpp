@@ -46,7 +46,10 @@ int main() {
     assert(call(S::mutex_destroy) == kernel_error(inval));
     assert(call(S::mutex_trylock) == kernel_error(inval));
     assert(call(S::mutex_trylock, UINT64_MAX) == kernel_error(fault));
-    assert(call(S::mutex_init, 0x10001) == kernel_error(fault));
+    // Any alignment, as on the PS4 (Sleeping Dogs: 4-byte aligned mutexes).
+    assert(call(S::mutex_init, 0x10804) == 0 && call(S::mutex_lock, 0x10804) == 0);
+    assert(call(S::mutex_unlock, 0x10804) == 0 && call(S::mutex_destroy, 0x10804) == 0);
+    assert(call(S::mutex_init, 0x10811) == 0 && call(S::mutex_destroy, 0x10811) == 0);
     assert(call(S::mutex_init) == 0);
     assert(memory.read(0x10000, wire, sizeof(wire)) && get_le(wire, 8) > token);
     // Host workers represent externally scheduled guest IDs; this test exercises

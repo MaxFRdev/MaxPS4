@@ -55,7 +55,7 @@ struct MaxPS4FEXDiagnosticView: View {
                             running = false
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .maxGlassButton(prominent: true)
                     .disabled(running)
                     Button("Tester ELF PS4 / libkernel") {
                         running = true
@@ -68,7 +68,7 @@ struct MaxPS4FEXDiagnosticView: View {
                             running = false
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .maxGlassButton(prominent: true)
                     .disabled(running)
                     .accessibilityIdentifier("maxps4-ps4-libkernel-test")
                     if let ps4LibkernelReport {
@@ -87,7 +87,7 @@ struct MaxPS4FEXDiagnosticView: View {
                             running = false
                         }
                     }
-                    .buttonStyle(.borderedProminent)
+                    .maxGlassButton(prominent: true)
                     .disabled(running)
                     .accessibilityIdentifier("maxps4-guest-threads-test")
                     Text("Deux images x86-64 intégrées, en mode général : deux threads qui doivent tourner en même temps, puis un mutex avec une variable de condition. Activer le JIT avec StikDebug d’abord.")

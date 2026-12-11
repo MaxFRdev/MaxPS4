@@ -22,8 +22,8 @@
 using namespace maxps4::gpu;
 using namespace gcn_test;
 namespace {
-struct State { uint64_t base, size; uint32_t vs[16], ps[17], flags, count; uint64_t ranges[48]; };
-static_assert(sizeof(State) == 544, "GCNDrawState layout");
+struct State { uint64_t base, size; uint32_t vs[16], ps[17], flags, count; uint64_t ranges[48]; uint32_t stepRate[2]; };
+static_assert(sizeof(State) == 552, "GCNDrawState layout");
 id<MTLArgumentEncoder> nativeEncoder(id<MTLDevice> device) {
     auto argument = [](MTLDataType type, NSUInteger index) {
         MTLArgumentDescriptor* a = [MTLArgumentDescriptor argumentDescriptor];
@@ -302,6 +302,38 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
             const auto zeros = compose(elsewhere, composed + 0x800000);
             assert(renderer.targetReads == before + 1 && read != zeros);
             std::puts("PASS tiled T# of a colour target reads the target's Metal texture");
+        }
+        // 3a. A texture in 2D macro tiling (tile mode 14, Thin_2dThin): the same
+        //     image stored through gcnElementOffset must draw the same pixels as
+        //     its linear copy (it read as zero before: black 3D textures).
+        {
+            Arena tiledArena;
+            constexpr uint64_t tiledImage = image + imageW * imageH * 4;
+            tiledArena.bytes = arena.bytes;
+            tiledArena.bytes.resize(tiledImage + imageW * imageH * 4 - Arena::start);
+            for (unsigned y = 0; y < imageH; ++y) for (unsigned x = 0; x < imageW; ++x)
+                tiledArena.put(tiledImage + gcnElementOffset(14, x, y, imageW, 4), noise(y * imageW + x + 7));
+            auto draw = [&](uint64_t source, uint32_t word3) {
+                PM4MetalRenderer renderer(device, tiledArena.memory, nil, 0, true);
+                const uint32_t t[12] = {std::uint32_t(source >> 8), 10u << 20, (imageW - 1) | ((imageH - 1) << 14), word3,
+                                        (imageW - 1) << 13, 0, 0, 0, 0, 0, 0x500000, 0};
+                PM4Draw c = d;
+                std::memcpy(c.psUser, t, sizeof t);
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                const bool encoded = renderer.encode(c, commands);
+                if (!encoded) std::printf("macro tiled texture: %s\n", renderer.error.c_str());
+                assert(encoded);
+                [commands commit]; [commands waitUntilCompleted];
+                assert(commands.status == MTLCommandBufferStatusCompleted && !commands.error);
+                return std::make_pair(pixels(renderer.target(target)), renderer.texturesDecoded);
+            };
+            const auto linear = draw(image, 0x90800facu);
+            const auto tiled = draw(tiledImage, 0x90e00facu);
+            if (tiled.second == 0 || tiled.first != linear.first) {
+                std::printf("FAIL macro tiled texture: %u decoded, pixels %s\n", tiled.second, tiled.first == linear.first ? "equal" : "differ");
+                return 1;
+            }
+            std::puts("PASS a 2D macro-tiled texture (tile mode 14) draws the same pixels as its linear copy");
         }
         // 3b. A T# narrower than the colour target it reads, as Mortal Kombat's
         //     1332 wide T# on a 1344 wide target: Metal's sampler must filter it

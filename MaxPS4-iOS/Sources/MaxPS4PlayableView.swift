@@ -26,7 +26,7 @@ struct MaxPS4PlayableView: View {
                     if session.running { session.stop() }
                     else if let url = selected ?? Bundle.main.url(forResource: animatedDemo ? "PlayableAnimatedDemo" : "PlayableDemo", withExtension: nil) { session.start(url: url) }
                     else { session.missingDemo() }
-                }.buttonStyle(.borderedProminent)
+                }.maxGlassButton(prominent: true)
                 Button("Importer une démo Orbis…") { importing = true }.disabled(session.running)
                 Toggle("Commandes tactiles", isOn: $touchVisible)
                     .onChange(of: touchVisible) { visible in if !visible { touch = 0; session.input(0) } }

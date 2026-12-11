@@ -1,6 +1,7 @@
 #include "maxps4_ps4_threads.h"
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 
 namespace maxps4 {
 using namespace ps4;
@@ -32,12 +33,15 @@ Error PS4Threads::detach(uint64_t thread) {
         if (threads_[i] == thread) { threads_[i] = 0; values_[i].fill(0); break; }
     return ok;
 }
+// A slot need not be 8-byte aligned: Orbis's libkernel stores a pointer
+// there, which x86 allows anywhere. Sleeping Dogs keeps mutexes at 4-byte
+// aligned addresses; refused (EFAULT), its init, lock and destroy all failed.
 bool PS4Threads::writable(uint64_t slot) const {
-    return slot && !(slot & 7U) && memory_.permitted(slot, 8, 6) && !memory_.permitted(slot, 8, 1);
+    return slot && memory_.permitted(slot, 8, 6) && !memory_.permitted(slot, 8, 1);
 }
 bool PS4Threads::read_token(uint64_t slot, uint64_t& token) const {
     uint8_t wire[8];
-    if (!slot || (slot & 7U) || !memory_.read(slot, wire, 8)) return false;
+    if (!slot || !memory_.read(slot, wire, 8)) return false;
     token = get_le(wire, 8);
     return true;
 }
@@ -212,6 +216,12 @@ Error PS4Threads::mutexattr_gettype(uint64_t slot, uint64_t output) {
     if (!attr) return error;
     return write_output(output, attr->type, 4) ? ok : fault;
 }
+Error PS4Threads::mutexattr_kind(uint64_t token, uint32_t& type) {
+    std::lock_guard<std::mutex> lock(guard_);
+    for (const auto& attr : mutexattrs_)
+        if (token && attr.token == token) { type = attr.type; return ok; }
+    return inval;
+}
 Error PS4Threads::mutexattr_accept(uint64_t slot) {
     std::lock_guard<std::mutex> lock(guard_);
     Error error = ok;
@@ -226,6 +236,14 @@ Error PS4Threads::init(uint64_t slot, uint64_t attributes, uint64_t name) {
         if (!attr) return error;
         type = attr->type;
     }
+    return init_locked(slot, type, name);
+}
+Error PS4Threads::init_typed(uint64_t slot, uint32_t type, uint64_t name) {
+    if (type < error_check || type > adaptive) return inval;
+    std::lock_guard<std::mutex> lock(guard_);
+    return init_locked(slot, type, name);
+}
+Error PS4Threads::init_locked(uint64_t slot, uint32_t type, uint64_t name) {
     if (!writable(slot)) return fault;
     if (name) {
         char text[1024];
@@ -240,6 +258,12 @@ Error PS4Threads::init(uint64_t slot, uint64_t attributes, uint64_t name) {
         return ok;
     }
     return again;
+}
+bool PS4Threads::mutex_owned(uint64_t slot, uint64_t thread) {
+    std::lock_guard<std::mutex> lock(guard_);
+    if (!slot || !thread) return false;
+    const Mutex* mutex = lookup(slot);
+    return mutex && mutex->owner == thread;
 }
 Error PS4Threads::trylock(uint64_t slot, uint64_t thread) {
     std::lock_guard<std::mutex> lock(guard_);
@@ -271,13 +295,13 @@ Error PS4Threads::lock(uint64_t slot, uint64_t thread) {
         }
         if (mutex->type != normal) return deadlk;
         // A normal mutex locked again by its owner deadlocks, as POSIX says.
-        changed_.wait(lock, [&] { return interrupted_; });
+        channel(&interrupt_only_).wait(lock, [&] { return interrupted_; });
         return intr;
     }
     // A free mutex can be destroyed before this thread wakes: never take
     // another mutex's record.
     const uint64_t token = mutex->token;
-    changed_.wait(lock, [&] { return interrupted_ || mutex->token != token || !mutex->owner; });
+    channel(mutex).wait(lock, [&] { return interrupted_ || mutex->token != token || !mutex->owner; });
     if (interrupted_) return intr;
     if (mutex->token != token) return inval;
     mutex->owner = thread;
@@ -285,6 +309,7 @@ Error PS4Threads::lock(uint64_t slot, uint64_t thread) {
     return ok;
 }
 Error PS4Threads::unlock(uint64_t slot, uint64_t thread) {
+    const Mutex* freed = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         if (!known_locked(thread)) return inval;
@@ -296,8 +321,9 @@ Error PS4Threads::unlock(uint64_t slot, uint64_t thread) {
         if (mutex->owner != thread) return perm;
         if (--mutex->count) return ok;
         mutex->owner = 0;
+        freed = mutex;
     }
-    changed_.notify_all();
+    notify(freed);
     return ok;
 }
 Error PS4Threads::destroy(uint64_t slot) {
@@ -377,21 +403,21 @@ Error PS4Threads::cond_wait(uint64_t cond_slot, uint64_t mutex_slot, uint64_t th
     ++cond->waiters;
     mutex->owner = 0;
     mutex->count = 0;
-    changed_.notify_all();
+    notify(mutex);
     auto signalled = [&] { return cond->generation != generation && cond->wakeups; };
     auto woken = [&] { return interrupted_ || signalled(); };
     if (timed) {
         // Saturate: an enormous timeout is an untimed wait.
         const auto limit = std::chrono::microseconds(std::min<uint64_t>(timeout_us, uint64_t(1) << 50));
-        changed_.wait_for(lock, limit, woken);
+        channel(cond).wait_for(lock, limit, woken);
     } else {
-        changed_.wait(lock, woken);
+        channel(cond).wait(lock, woken);
     }
     const bool consumed = !interrupted_ && signalled();
     --cond->waiters;
     if (consumed) --cond->wakeups;
     cond->wakeups = std::min(cond->wakeups, cond->waiters);
-    changed_.wait(lock, [&] { return interrupted_ || mutex->token != mutex_token || !mutex->owner; });
+    channel(mutex).wait(lock, [&] { return interrupted_ || mutex->token != mutex_token || !mutex->owner; });
     if (interrupted_) return intr;
     if (mutex->token != mutex_token) return inval;
     mutex->owner = thread;
@@ -399,6 +425,7 @@ Error PS4Threads::cond_wait(uint64_t cond_slot, uint64_t mutex_slot, uint64_t th
     return consumed ? ok : timedout;
 }
 Error PS4Threads::cond_signal(uint64_t slot, bool all) {
+    const Cond* signalled = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         Error error = ok;
@@ -407,8 +434,9 @@ Error PS4Threads::cond_signal(uint64_t slot, bool all) {
         if (cond->wakeups >= cond->waiters) return ok; // Nobody left to wake.
         cond->wakeups = all ? cond->waiters : cond->wakeups + 1;
         ++cond->generation;
+        signalled = cond;
     }
-    changed_.notify_all();
+    notify(signalled);
     return ok;
 }
 PS4Threads::RwLock* PS4Threads::acquire_rwlock(uint64_t slot, Error& error) {
@@ -463,7 +491,7 @@ Error PS4Threads::rwlock_lock(uint64_t slot, uint64_t thread, bool write, bool w
     auto free = [&] { return !rw->writer && (!write || !rw->readers); };
     if (!free()) {
         if (!wait) return busy;
-        changed_.wait(lock, [&] { return interrupted_ || rw->token != token || free(); });
+        channel(rw).wait(lock, [&] { return interrupted_ || rw->token != token || free(); });
         if (interrupted_) return intr;
         if (rw->token != token) return inval;
     }
@@ -472,6 +500,7 @@ Error PS4Threads::rwlock_lock(uint64_t slot, uint64_t thread, bool write, bool w
     return ok;
 }
 Error PS4Threads::rwlock_unlock(uint64_t slot, uint64_t thread) {
+    const RwLock* released = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         if (!known_locked(thread)) return inval;
@@ -483,8 +512,9 @@ Error PS4Threads::rwlock_unlock(uint64_t slot, uint64_t thread) {
         if (found->writer == thread) found->writer = 0;
         else if (found->readers) --found->readers; // Readers are not tracked per thread.
         else return perm;
+        released = &*found;
     }
-    changed_.notify_all();
+    notify(released);
     return ok;
 }
 Error PS4Threads::key_create(uint64_t output, uint64_t destructor) {
@@ -526,7 +556,7 @@ size_t PS4Threads::index(uint64_t thread) const {
 Error PS4Threads::sleep(uint64_t microseconds) {
     std::unique_lock<std::mutex> lock(guard_);
     const auto limit = std::chrono::microseconds(std::min<uint64_t>(microseconds, uint64_t(1) << 50));
-    return changed_.wait_for(lock, limit, [&] { return interrupted_; }) ? intr : ok;
+    return channel(&interrupt_only_).wait_for(lock, limit, [&] { return interrupted_; }) ? intr : ok;
 }
 PS4Threads::Equeue* PS4Threads::find_equeue(uint64_t handle) {
     for (auto& queue : equeues_) if (handle && queue.token == handle) return &queue;
@@ -552,13 +582,15 @@ Error PS4Threads::equeue_create(uint64_t output, uint64_t name) {
     return nomem;
 }
 Error PS4Threads::equeue_delete(uint64_t handle) {
+    const Equeue* deleted = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto* queue = find_equeue(handle);
         if (!queue) return badf;
         *queue = {};
+        deleted = queue;
     }
-    changed_.notify_all(); // An outstanding wait must not survive deletion/reuse.
+    notify(deleted); // An outstanding wait must not survive deletion/reuse.
     return ok;
 }
 Error PS4Threads::user_event_add(uint64_t handle, int32_t id, bool edge) {
@@ -575,6 +607,53 @@ Error PS4Threads::user_event_add(uint64_t handle, int32_t id, bool edge) {
     *entry = {true, edge, pending, ident, 0};
     return ok;
 }
+Error PS4Threads::timer_event_add(uint64_t handle, int32_t id, uint64_t period_ns, uint64_t user_data, bool once) {
+    const int16_t filter = once ? -15 : -7;
+    const Equeue* timed = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(guard_);
+        auto* queue = find_equeue(handle);
+        if (!queue) return badf;
+        const uint64_t ident = uint64_t(int64_t(id));
+        Event* entry = nullptr;
+        for (auto& event : queue->events) if (event.used && event.filter == filter && event.id == ident) { entry = &event; break; }
+        if (!entry) for (auto& event : queue->events) if (!event.used) { entry = &event; break; }
+        if (!entry) return nomem;
+        // A timer of 0 is due at once; one re-added starts over.
+        *entry = {true, true, false, ident, user_data, 0, 0, filter, 0};
+        entry->period_ns = std::max<uint64_t>(period_ns, 1);
+        entry->due = std::chrono::steady_clock::now() + std::chrono::nanoseconds(entry->period_ns);
+        timed = queue;
+    }
+    notify(timed); // A waiter sleeping until a later deadline looks again.
+    return ok;
+}
+Error PS4Threads::timer_event_delete(uint64_t handle, int32_t id, bool once) {
+    std::lock_guard<std::mutex> lock(guard_);
+    auto* queue = find_equeue(handle);
+    if (!queue) return badf;
+    for (auto& event : queue->events)
+        if (event.used && event.filter == (once ? -15 : -7) && event.id == uint64_t(int64_t(id))) { event = {}; return ok; }
+    return noent;
+}
+std::chrono::steady_clock::time_point PS4Threads::fire_timers(Equeue& queue) {
+    const auto now = std::chrono::steady_clock::now();
+    auto next = std::chrono::steady_clock::time_point::max();
+    for (auto& event : queue.events) {
+        if (!event.used || !event.period_ns) continue;
+        if (event.due <= now) {
+            const uint64_t late = uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(now - event.due).count());
+            const uint64_t expired = 1 + late / event.period_ns;
+            // Expirations add up until a wait returns them (data), as a kqueue timer's.
+            event.data = event.triggered ? event.data + expired : expired;
+            event.triggered = true;
+            if (event.filter == -15) { event.period_ns = 0; continue; } // Once.
+            event.due += std::chrono::nanoseconds(expired * event.period_ns);
+        }
+        next = std::min(next, event.due);
+    }
+    return next;
+}
 Error PS4Threads::user_event_delete(uint64_t handle, int32_t id) {
     std::lock_guard<std::mutex> lock(guard_);
     auto* queue = find_equeue(handle);
@@ -584,6 +663,7 @@ Error PS4Threads::user_event_delete(uint64_t handle, int32_t id) {
     return noent;
 }
 Error PS4Threads::user_event_trigger(uint64_t handle, int32_t id, uint64_t data) {
+    const Equeue* triggered = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto* queue = find_equeue(handle);
@@ -592,8 +672,9 @@ Error PS4Threads::user_event_trigger(uint64_t handle, int32_t id, uint64_t data)
             [id](const Event& e) { return e.used && e.filter == -11 && e.id == uint64_t(int64_t(id)); });
         if (event == queue->events.end()) return noent;
         event->user_data = data; event->triggered = true;
+        triggered = queue;
     }
-    changed_.notify_all();
+    notify(triggered);
     return ok;
 }
 Error PS4Threads::graphics_event_add(uint64_t handle, uint64_t id, uint64_t user_data) {
@@ -632,27 +713,33 @@ Error PS4Threads::graphics_event_ticket(uint64_t handle, uint64_t id, uint64_t& 
     return noent;
 }
 Error PS4Threads::graphics_event_complete(uint64_t ticket) {
+    const Equeue* holder = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         if (!ticket) return inval;
         Event* found = nullptr;
-        for (auto& queue : equeues_) if (queue.token)
+        for (auto& queue : equeues_) if (queue.token && !found)
             for (auto& event : queue.events)
-                if (event.used && event.filter == -14 && event.ticket == ticket) { found = &event; break; }
+                if (event.used && event.filter == -14 && event.ticket == ticket) { found = &event; holder = &queue; break; }
         if (!found) return noent;
         found->data = found->id; found->triggered = true;
     }
-    changed_.notify_all();
+    notify(holder);
     return ok;
 }
 void PS4Threads::graphics_interrupt() {
+    std::array<const Equeue*, equeue_limit> woken{};
+    size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(guard_);
-        for (auto& queue : equeues_) if (queue.token)
+        for (auto& queue : equeues_) if (queue.token) {
+            bool any = false;
             for (auto& event : queue.events)
-                if (event.used && event.filter == -14 && event.id == 0x40) { event.data = event.id; event.triggered = true; }
+                if (event.used && event.filter == -14 && event.id == 0x40) { event.data = event.id; event.triggered = true; any = true; }
+            if (any) woken[count++] = &queue;
+        }
     }
-    changed_.notify_all();
+    for (size_t k = 0; k < count; ++k) notify(woken[k]);
 }
 Error PS4Threads::video_event_add(uint64_t handle, uint64_t source, uint64_t id, uint64_t user_data) {
     std::lock_guard<std::mutex> lock(guard_);
@@ -681,16 +768,23 @@ void PS4Threads::video_event_remove_source(uint64_t source) {
         if (event.used && event.filter == -13 && event.source == source) event = {};
 }
 void PS4Threads::video_event_notify(uint64_t source, uint64_t id, uint64_t argument, uint64_t timestamp) {
+    std::array<const Equeue*, equeue_limit> woken{};
+    size_t queues = 0;
     {
         std::lock_guard<std::mutex> lock(guard_);
-        for (auto& queue : equeues_) if (queue.token) for (auto& event : queue.events)
-            if (event.used && event.filter == -13 && event.source == source && event.id == id) {
-                const uint64_t count = event.triggered ? std::min<uint64_t>(15, ((event.data >> 12) & 15) + 1) : 1;
-                event.data = (timestamp & 0xfff) | (count << 12) | ((argument & 0x0000ffffffffffffULL) << 16);
-                event.triggered = true;
-            }
+        for (auto& queue : equeues_) if (queue.token) {
+            bool any = false;
+            for (auto& event : queue.events)
+                if (event.used && event.filter == -13 && event.source == source && event.id == id) {
+                    const uint64_t count = event.triggered ? std::min<uint64_t>(15, ((event.data >> 12) & 15) + 1) : 1;
+                    event.data = (timestamp & 0xfff) | (count << 12) | ((argument & 0x0000ffffffffffffULL) << 16);
+                    event.triggered = true;
+                    any = true;
+                }
+            if (any) woken[queues++] = &queue;
+        }
     }
-    changed_.notify_all();
+    for (size_t k = 0; k < queues; ++k) notify(woken[k]);
 }
 Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
                             uint64_t output, uint64_t timeout) {
@@ -708,23 +802,43 @@ Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
     uint8_t wire_timeout[4]{};
     if (timeout && !memory_.read(timeout, wire_timeout, 4)) return fault;
     const uint64_t micros = get_le(wire_timeout, 4);
-    auto ready = [&] {
-        return interrupted_ || queue->token != handle ||
-            std::any_of(queue->events.begin(), queue->events.end(),
-                [](const Event& e) { return e.used && e.triggered; });
-    };
-    if (!ready()) {
-        if (!timeout) changed_.wait(lock, ready);
-        else changed_.wait_for(lock, std::chrono::microseconds(micros), ready);
-    }
+    // Timers are triggered when due: the wait sleeps until the earliest, or
+    // the caller's timeout, whichever comes first.
+    const auto deadline = timeout ? std::chrono::steady_clock::now() + std::chrono::microseconds(micros)
+                                  : std::chrono::steady_clock::time_point::max();
+    wait_events(lock, *queue, handle, deadline);
     if (!write_output(output, 0, 4)) return fault;
     if (interrupted_) return intr;
     if (queue->token != handle) return badf;
+    size_t returned = 0;
+    const Error collected = collect_events(*queue, events, count, returned);
+    if (collected != ok) return collected;
+    if (!returned) return timedout;
+    if (!write_output(output, returned, 4)) return fault;
+    consume_events(*queue, returned);
+    return ok;
+}
+void PS4Threads::wait_events(std::unique_lock<std::mutex>& lock, Equeue& queue, uint64_t handle,
+                             std::chrono::steady_clock::time_point deadline) {
+    auto ready = [&] {
+        return interrupted_ || queue.token != handle ||
+            std::any_of(queue.events.begin(), queue.events.end(),
+                [](const Event& e) { return e.used && e.triggered; });
+    };
+    for (auto due = fire_timers(queue); !ready() && std::chrono::steady_clock::now() < deadline; due = fire_timers(queue)) {
+        const auto wake = std::min(deadline, due);
+        if (wake == std::chrono::steady_clock::time_point::max()) channel(&queue).wait(lock);
+        else channel(&queue).wait_until(lock, wake);
+        if (queue.token != handle) break;
+    }
+}
+Error PS4Threads::collect_events(Equeue& queue, uint64_t events, int32_t count, size_t& returned) {
+    const size_t capacity = size_t(count) * event_size;
     // Validate again after the wait: another guest may have unmapped outputs.
     if (!memory_.permitted(events, capacity, 2) || memory_.permitted(events, capacity, 1)) return fault;
     std::array<uint8_t, event_limit * event_size> wire{};
-    size_t returned = 0;
-    for (const auto& event : queue->events) if (event.used && event.triggered && returned < size_t(count)) {
+    returned = 0;
+    for (const auto& event : queue.events) if (event.used && event.triggered && returned < size_t(count)) {
         const size_t offset = returned++ * event_size;
         put_le(wire.data(), offset, event.id, 8);
         put_le(wire.data(), offset + 8, uint16_t(event.filter), 2);
@@ -732,18 +846,48 @@ Error PS4Threads::equeue_wait(uint64_t handle, uint64_t events, int32_t count,
         put_le(wire.data(), offset + 16, event.data, 8);
         put_le(wire.data(), offset + 24, event.user_data, 8); // Opaque udata, never dereferenced.
     }
-    if (!returned) return timedout;
-    if (!memory_.write(events, wire.data(), returned * event_size) || !write_output(output, returned, 4)) return fault;
+    if (returned && !memory_.write(events, wire.data(), returned * event_size)) return fault;
+    return ok;
+}
+void PS4Threads::consume_events(Equeue& queue, size_t returned) {
     size_t consumed = 0;
-    for (auto& event : queue->events) if (event.used && event.triggered && consumed < returned) {
+    for (auto& event : queue.events) if (event.used && event.triggered && consumed < returned) {
         ++consumed;
         if (event.edge) event.triggered = false;
     }
+}
+Error PS4Threads::equeue_open(uint64_t& handle) {
+    std::lock_guard<std::mutex> lock(guard_);
+    if (next_mutex_ == UINT64_MAX) return again;
+    for (auto& queue : equeues_) if (!queue.token) {
+        queue = {}; queue.token = handle = next_mutex_++;
+        return ok;
+    }
+    return nomem;
+}
+Error PS4Threads::kevent_wait(uint64_t handle, uint64_t events, int32_t count, int64_t micros, int32_t& returned) {
+    std::unique_lock<std::mutex> lock(guard_);
+    returned = 0;
+    auto* queue = find_equeue(handle);
+    if (!queue) return badf;
+    if (count < 1) return ok;
+    count = std::min<int32_t>(count, int32_t(event_limit));
+    if (!events) return fault;
+    const auto deadline = micros < 0 ? std::chrono::steady_clock::time_point::max()
+                                     : std::chrono::steady_clock::now() + std::chrono::microseconds(micros);
+    wait_events(lock, *queue, handle, deadline);
+    if (interrupted_) return intr;
+    if (queue->token != handle) return badf;
+    size_t taken = 0;
+    const Error collected = collect_events(*queue, events, count, taken);
+    if (collected != ok) return collected;
+    consume_events(*queue, taken);
+    returned = int32_t(taken);
     return ok;
 }
 void PS4Threads::interrupt() {
     { std::lock_guard<std::mutex> lock(guard_); interrupted_ = true; }
-    changed_.notify_all();
+    notify_everyone();
 }
 void PS4Threads::resume() {
     std::lock_guard<std::mutex> lock(guard_);
@@ -760,7 +904,7 @@ void PS4Threads::reset() {
         interrupted_ = false;
         arena_next_ = arena_end_ = 0; // Its pages went with the dynamic memory.
     }
-    changed_.notify_all();
+    notify_everyone();
 }
 
 Error PS4Threads::check_name(uint64_t name) const {
@@ -773,10 +917,10 @@ Error PS4Threads::check_name(uint64_t name) const {
     return ok;
 }
 template <typename Ready>
-bool PS4Threads::wait_timeout(std::unique_lock<std::mutex>& lock, uint64_t timeout, uint64_t micros, Ready ready) {
-    if (!timeout) { changed_.wait(lock, ready); return false; }
+bool PS4Threads::wait_timeout(std::unique_lock<std::mutex>& lock, const void* object, uint64_t timeout, uint64_t micros, Ready ready) {
+    if (!timeout) { channel(object).wait(lock, ready); return false; }
     const auto start = std::chrono::steady_clock::now();
-    const bool done = changed_.wait_for(lock, std::chrono::microseconds(micros), ready);
+    const bool done = channel(object).wait_for(lock, std::chrono::microseconds(micros), ready);
     const auto spent = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
     write_output(timeout, done && spent < micros ? micros - spent : 0, 4);
     return !done;
@@ -795,13 +939,15 @@ Error PS4Threads::sema_create(uint64_t output, uint64_t name, int32_t initial, i
     return again;
 }
 Error PS4Threads::sema_delete(uint64_t handle) {
+    const Sema* deleted = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(semas_.begin(), semas_.end(), [&](const Sema& s) { return s.token && s.token == handle; });
         if (found == semas_.end()) return srch;
         *found = {};
+        deleted = &*found;
     }
-    changed_.notify_all();
+    notify(deleted);
     return ok;
 }
 Error PS4Threads::sema_wait(uint64_t handle, int32_t count, uint64_t timeout, bool poll) {
@@ -817,7 +963,7 @@ Error PS4Threads::sema_wait(uint64_t handle, int32_t count, uint64_t timeout, bo
     const uint64_t generation = sema.generation;
     ++sema.waiters;
     auto ready = [&] { return interrupted_ || sema.token != handle || sema.generation != generation || sema.count >= count; };
-    const bool timed_out = wait_timeout(lock, timeout, get_le(wire, 4), ready);
+    const bool timed_out = wait_timeout(lock, &sema, timeout, get_le(wire, 4), ready);
     if (sema.token == handle) --sema.waiters;
     if (interrupted_) return intr;
     if (sema.token != handle || sema.generation != generation) return canceled;
@@ -825,18 +971,45 @@ Error PS4Threads::sema_wait(uint64_t handle, int32_t count, uint64_t timeout, bo
     sema.count -= count;
     return ok;
 }
+Error PS4Threads::sema_wait_until(uint64_t handle, std::chrono::system_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(guard_);
+    auto found = std::find_if(semas_.begin(), semas_.end(), [&](const Sema& s) { return s.token && s.token == handle; });
+    if (found == semas_.end()) return srch;
+    Sema& sema = *found;
+    if (sema.count >= 1) { --sema.count; return ok; }
+    const uint64_t generation = sema.generation;
+    ++sema.waiters;
+    auto ready = [&] { return interrupted_ || sema.token != handle || sema.generation != generation || sema.count >= 1; };
+    const bool done = channel(&sema).wait_until(lock, deadline, ready);
+    if (sema.token == handle) --sema.waiters;
+    if (interrupted_) return intr;
+    if (sema.token != handle || sema.generation != generation) return canceled;
+    if (!done || sema.count < 1) return timedout;
+    --sema.count;
+    return ok;
+}
+Error PS4Threads::sema_value(uint64_t handle, int32_t& value) {
+    std::lock_guard<std::mutex> lock(guard_);
+    auto found = std::find_if(semas_.begin(), semas_.end(), [&](const Sema& s) { return s.token && s.token == handle; });
+    if (found == semas_.end()) return srch;
+    value = found->count;
+    return ok;
+}
 Error PS4Threads::sema_signal(uint64_t handle, int32_t count) {
+    const Sema* signalled = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(semas_.begin(), semas_.end(), [&](const Sema& s) { return s.token && s.token == handle; });
         if (found == semas_.end()) return srch;
         if (count <= 0 || count > found->max - found->count) return inval;
         found->count += count;
+        if (found->waiters) signalled = &*found; // nobody to wake otherwise
     }
-    changed_.notify_all();
+    if (signalled) notify(signalled);
     return ok;
 }
 Error PS4Threads::sema_cancel(uint64_t handle, int32_t count, uint64_t waiters) {
+    const Sema* cancelled = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(semas_.begin(), semas_.end(), [&](const Sema& s) { return s.token && s.token == handle; });
@@ -845,8 +1018,9 @@ Error PS4Threads::sema_cancel(uint64_t handle, int32_t count, uint64_t waiters) 
         if (waiters && !write_output(waiters, found->waiters, 4)) return fault;
         ++found->generation;
         if (count >= 0) found->count = count;
+        cancelled = &*found;
     }
-    changed_.notify_all();
+    notify(cancelled);
     return ok;
 }
 Error PS4Threads::flag_create(uint64_t output, uint64_t name, uint32_t attributes, uint64_t pattern) {
@@ -863,23 +1037,28 @@ Error PS4Threads::flag_create(uint64_t output, uint64_t name, uint32_t attribute
     return again;
 }
 Error PS4Threads::flag_delete(uint64_t handle) {
+    const Flag* deleted = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(flags_.begin(), flags_.end(), [&](const Flag& f) { return f.token && f.token == handle; });
         if (found == flags_.end()) return srch;
         *found = {};
+        deleted = &*found;
     }
-    changed_.notify_all();
+    notify(deleted);
     return ok;
 }
 Error PS4Threads::flag_set(uint64_t handle, uint64_t bits, bool clear) {
+    const Flag* set = nullptr;
+    bool waiting = false;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(flags_.begin(), flags_.end(), [&](const Flag& f) { return f.token && f.token == handle; });
         if (found == flags_.end()) return srch;
         if (clear) found->pattern &= bits; else found->pattern |= bits;
+        set = &*found; waiting = found->waiters != 0;
     }
-    if (!clear) changed_.notify_all();
+    if (!clear && waiting) notify(set);
     return ok;
 }
 Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint64_t result, uint64_t timeout, bool poll) {
@@ -905,7 +1084,7 @@ Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint6
     const uint64_t generation = flag.generation;
     ++flag.waiters;
     auto ready = [&] { return interrupted_ || flag.token != handle || flag.generation != generation || met(); };
-    const bool timed_out = wait_timeout(lock, timeout, get_le(wire, 4), ready);
+    const bool timed_out = wait_timeout(lock, &flag, timeout, get_le(wire, 4), ready);
     if (flag.token == handle) --flag.waiters;
     if (interrupted_) return intr;
     if (flag.token != handle || flag.generation != generation) {
@@ -916,14 +1095,46 @@ Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint6
     return take();
 }
 Error PS4Threads::flag_cancel(uint64_t handle, uint64_t pattern, uint64_t waiters) {
+    const Flag* cancelled = nullptr;
     {
         std::lock_guard<std::mutex> lock(guard_);
         auto found = std::find_if(flags_.begin(), flags_.end(), [&](const Flag& f) { return f.token && f.token == handle; });
         if (found == flags_.end()) return srch;
         if (waiters && !write_output(waiters, found->waiters, 4)) return fault;
         ++found->generation; found->pattern = pattern;
+        cancelled = &*found;
     }
-    changed_.notify_all();
+    notify(cancelled);
     return ok;
 }
 } // namespace maxps4
+
+std::string maxps4::PS4Threads::describe_mutex(uint64_t slot) {
+    std::lock_guard<std::mutex> lock(guard_);
+    const Mutex* mutex = lookup(slot);
+    if (!mutex) return {};
+    return "détenu par le thread " + std::to_string(mutex->owner) + ", type " + std::to_string(mutex->type) +
+           ", " + std::to_string(mutex->count) + " fois";
+}
+std::string maxps4::PS4Threads::describe_sema(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(guard_);
+    for (const auto& sema : semas_)
+        if (sema.token && sema.token == handle)
+            return "compte " + std::to_string(sema.count) + "/" + std::to_string(sema.max) +
+                   ", " + std::to_string(sema.waiters) + " en attente";
+    return {};
+}
+std::string maxps4::PS4Threads::describe_equeue(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(guard_);
+    const Equeue* queue = find_equeue(handle);
+    if (!queue) return {};
+    std::string out;
+    for (const auto& event : queue->events) {
+        if (!event.used) continue;
+        char item[64];
+        std::snprintf(item, sizeof item, "%s%d/0x%llx%s", out.empty() ? "" : " ", int(event.filter),
+                      (unsigned long long)event.id, event.triggered ? "!" : "");
+        out += item;
+    }
+    return out.empty() ? "aucun événement" : "événements " + out;
+}

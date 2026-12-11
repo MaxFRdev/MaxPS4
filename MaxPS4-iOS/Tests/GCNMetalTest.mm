@@ -15,7 +15,7 @@ using namespace gcn_test;
 namespace {
 constexpr std::uint64_t pixelProgram = 0x11000, texture = 0x14000, target = 0x18000;
 constexpr unsigned width = 16, height = 8;
-struct DrawState { std::uint64_t base, size; std::uint32_t vsUser[16], psUser[17]; std::uint32_t flags, rangeCount; std::uint64_t ranges[48]; };
+struct DrawState { std::uint64_t base, size; std::uint32_t vsUser[16], psUser[17]; std::uint32_t flags, rangeCount; std::uint64_t ranges[48]; std::uint32_t stepRate[2]; };
 struct Stream {
     std::vector<std::uint32_t> words;
     void set(std::uint8_t opcode, std::uint32_t offset, std::initializer_list<std::uint32_t> values) {
@@ -153,6 +153,63 @@ int main() {
         // Known values: red = texel x * 16, green = 8 * ddx(u) = 0.5, alpha 1.
         assert(pixels[4 * 5 + 2] == 80 && std::abs(int(pixels[1]) - 128) <= 1 && pixels[3] == 255);
         {
+            // Each stage in a library of its own, as the game's renderer builds
+            // them (a vertex program compiled once for all its pixel programs):
+            // the pipeline links and draws the same pixels. Flat parameters
+            // too, declared alike in both libraries.
+            auto compile = [&](const std::string& text) -> id<MTLLibrary> {
+                NSError* failed = nil;
+                id<MTLLibrary> made = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:options error:&failed];
+                if (!made) std::printf("split MSL compile failed: %s\n", failed.localizedDescription.UTF8String);
+                return made;
+            };
+            auto split = [&](const GCNTranslation& pixel) -> id<MTLRenderPipelineState> {
+                const std::uint32_t flats = gcnFlatParams(pixel, inputCntl);
+                const std::string vertexText = gcnPruneMetal(gcnMetalPrelude(false, gcnHighestUsed(vs.params), 1, 1) + vs.source +
+                                                             gcnMetalVertexEntry(vs, "vs_program", flats));
+                const std::string fragmentText = gcnPruneMetal(gcnMetalPrelude(false, 1, gcnHighestUsed(pixel.attributes), gcnHighestUsed(pixel.colors)) +
+                                                               pixel.source + gcnMetalFragmentEntry(vs.params, pixel, "ps_program", psInputAddr, inputCntl));
+                assert(vertexText.find("gcn_fragment") == std::string::npos && vertexText.find("ps_program") == std::string::npos);
+                assert(fragmentText.find("gcn_vertex") == std::string::npos && fragmentText.find("vs_program") == std::string::npos);
+                id<MTLLibrary> vertexLibrary = compile(vertexText), fragmentLibrary = compile(fragmentText);
+                if (!vertexLibrary || !fragmentLibrary) return nil;
+                MTLRenderPipelineDescriptor* two = [MTLRenderPipelineDescriptor new];
+                two.vertexFunction = [vertexLibrary newFunctionWithName:@"gcn_vertex"];
+                two.fragmentFunction = [fragmentLibrary newFunctionWithName:@"gcn_fragment"];
+                two.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+                NSError* failed = nil;
+                id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithDescriptor:two error:&failed];
+                if (!state) std::printf("split pipeline: %s\n", failed.localizedDescription.UTF8String);
+                return state;
+            };
+            id<MTLRenderPipelineState> splitPipeline = split(ps);
+            assert(splitPipeline);
+            GCNTranslation flatPS = ps;
+            flatPS.flat = ps.attributes;
+            assert(gcnFlatParams(flatPS, inputCntl) != 0 && split(flatPS));
+            id<MTLTexture> splitImage = [device newTextureWithDescriptor:descriptor];
+            MTLRenderPassDescriptor* splitPass = [MTLRenderPassDescriptor renderPassDescriptor];
+            splitPass.colorAttachments[0].texture = splitImage; splitPass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            splitPass.colorAttachments[0].storeAction = MTLStoreActionStore; splitPass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            id<MTLCommandBuffer> splitBuffer = [queue commandBuffer];
+            id<MTLRenderCommandEncoder> splitEncoder = [splitBuffer renderCommandEncoderWithDescriptor:splitPass];
+            [splitEncoder setRenderPipelineState:splitPipeline];
+            [splitEncoder setVertexBuffer:memory offset:0 atIndex:0];
+            [splitEncoder setFragmentBuffer:memory offset:0 atIndex:0];
+            [splitEncoder setVertexBytes:&state length:sizeof state atIndex:1];
+            [splitEncoder setFragmentBytes:&state length:sizeof state atIndex:1];
+            [splitEncoder setVertexBytes:indices length:sizeof indices atIndex:2];
+            [splitEncoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            [splitEncoder endEncoding]; [splitBuffer commit]; [splitBuffer waitUntilCompleted];
+            assert(splitBuffer.status == MTLCommandBufferStatusCompleted && !splitBuffer.error);
+            std::uint8_t splitPixels[width * height * 4] = {};
+            [splitImage getBytes:splitPixels bytesPerRow:width * 4 fromRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0];
+            int apart = 0;
+            for (unsigned n = 0; n < width * height * 4; ++n) apart = std::max(apart, std::abs(int(splitPixels[n]) - int(pixels[n])));
+            if (apart > 1) std::printf("split libraries: %d apart from one library\n", apart);
+            assert(apart <= 1);
+        }
+        {
             // MRT: a program exporting mrt0 and mrt1, drawn into three targets
             // (the third, not exported, gets zero and is masked by the renderer).
             Arena mrtArena;
@@ -180,6 +237,16 @@ int main() {
             if (!mrtPipeline) { std::printf("MRT pipeline: %s\n", error.localizedDescription.UTF8String); return 1; }
             std::puts("PASS GCN MRT exports compile to a three-target Metal pipeline");
         }
+        loadGatherPS(arena);
+        const auto gather = translateGCN(arena.memory, gatherPS, psOptions);
+        assert(gather && gather.colors == 15);
+        const auto gatherSource = gcnPruneMetal(gcnMetalPrelude(true, 32, 32, gcnHighestUsed(gather.colors)) +
+            vs.source + gather.source +
+            gcnMetalEntryPoints(vs, gather, "vs_program", "ps_program", psInputAddr, inputCntl, true, 15));
+        id<MTLLibrary> gatherLibrary = [device newLibraryWithSource:[NSString stringWithUTF8String:gatherSource.c_str()]
+                                                          options:options error:&error];
+        if (!gatherLibrary) { std::printf("Gather MSL compile failed: %s\n", error.localizedDescription.UTF8String); return 1; }
+        std::puts("PASS GCN gather, offset and depth compare variants compile as pruned native Metal source");
         std::printf("PASS GCN programs translated to Metal match the software renderer (worst channel difference %d)\n", worst);
     }
 }
