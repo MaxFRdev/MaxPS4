@@ -20,6 +20,10 @@ struct PM4DecodeResult {
     explicit operator bool() const { return error == PM4Error::none; }
 };
 
+// INDIRECT_BUFFER's IB_SIZE: 20 bits of dwords. A frame of Sleeping Dogs' city
+// is one 74065-word buffer of about 13500 packets.
+constexpr std::size_t kPM4MaxWords = std::size_t(1) << 20, kPM4MaxPackets = std::size_t(1) << 18;
+
 namespace pm4_detail {
 // PM4 type 3 header: [31:30]=3, [29:16]=payload dword count minus one,
 // [15:8]=opcode. Type 2 is a one-word filler (0x80000000 pads command
@@ -47,7 +51,7 @@ PM4Error frameType3(const std::uint32_t* words, std::size_t wordCount,
 } // namespace pm4_detail
 
 inline PM4Error validatePM4Type3(const std::uint32_t* words, std::size_t wordCount,
-                                std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+                                std::size_t maxPackets = kPM4MaxPackets, std::size_t maxWords = kPM4MaxWords) {
     return pm4_detail::frameType3(words, wordCount, maxPackets, maxWords, [](PM4Packet) {});
 }
 
@@ -56,7 +60,7 @@ inline PM4Error validatePM4Type3(const std::uint32_t* words, std::size_t wordCou
 template <class Keep>
 PM4Error decodePM4Type3IntoIf(const std::uint32_t* words, std::size_t wordCount,
                               std::vector<PM4Packet>& packets, Keep keep,
-                              std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+                              std::size_t maxPackets = kPM4MaxPackets, std::size_t maxWords = kPM4MaxWords) {
     packets.clear();
     const auto error = pm4_detail::frameType3(words, wordCount, maxPackets, maxWords,
                                              [&](PM4Packet packet) { if (keep(packet)) packets.push_back(packet); });
@@ -67,12 +71,12 @@ PM4Error decodePM4Type3IntoIf(const std::uint32_t* words, std::size_t wordCount,
 // Decode into caller-owned storage, keeping its capacity across submissions.
 inline PM4Error decodePM4Type3Into(const std::uint32_t* words, std::size_t wordCount,
                                   std::vector<PM4Packet>& packets,
-                                  std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+                                  std::size_t maxPackets = kPM4MaxPackets, std::size_t maxWords = kPM4MaxWords) {
     return decodePM4Type3IntoIf(words, wordCount, packets, [](PM4Packet) { return true; }, maxPackets, maxWords);
 }
 
 inline PM4DecodeResult decodePM4Type3(const std::uint32_t* words, std::size_t wordCount,
-                                      std::size_t maxPackets = 4096, std::size_t maxWords = 65536) {
+                                      std::size_t maxPackets = kPM4MaxPackets, std::size_t maxWords = kPM4MaxWords) {
     PM4DecodeResult result;
     result.error = decodePM4Type3Into(words, wordCount, result.packets, maxPackets, maxWords);
     return result;

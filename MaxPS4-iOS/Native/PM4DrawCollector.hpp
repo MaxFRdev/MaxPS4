@@ -224,7 +224,7 @@ public:
     // in submission order among the draws.
     template <class Draw, class Dispatch>
     void execute(const std::uint32_t* words, std::size_t count, Draw&& draw, Dispatch&& dispatch) {
-        const auto parsed = decodePM4Type3(words, count, std::size_t(1) << 18, std::size_t(1) << 20);
+        const auto parsed = decodePM4Type3(words, count);
         if (!parsed) { stats_.fail("unframed PM4 stream"); return; }
         executeFramed(words, parsed.packets, draw, dispatch);
     }
@@ -364,11 +364,11 @@ private:
                 std::vector<std::uint32_t> nested(size);
                 if (!memory_.read(ib, nested.data(), std::size_t(size) * 4)) { refuse("mémoire illisible"); break; }
                 // A whole frame's command buffer: up to IB_SIZE's 2^20 words.
-                const auto framed = decodePM4Type3(nested.data(), size, std::size_t(1) << 18, std::size_t(1) << 20);
+                const auto framed = decodePM4Type3(nested.data(), size);
                 if (!framed) {
-                    const char* why = framed.error == PM4Error::too_many_words ? "plus de 65536 mots" :
+                    const char* why = framed.error == PM4Error::too_many_words ? "plus de 2^20 mots" :
                                       framed.error == PM4Error::truncated_packet ? "paquet tronqué" :
-                                      framed.error == PM4Error::too_many_packets ? "plus de 4096 paquets" : "type de paquet inconnu";
+                                      framed.error == PM4Error::too_many_packets ? "plus de 2^18 paquets" : "type de paquet inconnu";
                     refuse(why);
                     char first[32];
                     std::snprintf(first, sizeof first, ", premier mot 0x%08x", nested[0]);
