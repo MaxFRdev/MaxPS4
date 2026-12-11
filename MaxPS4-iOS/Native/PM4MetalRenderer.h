@@ -176,6 +176,7 @@ public:
         probeFrame_ = displayProbes && (flips_++ % 60) == 0;
     }
     bool displayProbes = true;
+    unsigned fillProbeRequests = 0; // diagnostic readbacks requested by fill dispatches
     std::string gpuProbes() const;
     // Full-screen quads whose first vertex changed colour (or every 10 s), with the time.
     std::deque<std::string> fades;

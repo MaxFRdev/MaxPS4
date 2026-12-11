@@ -40,6 +40,61 @@ struct Fixture {
 }
 int main(int argc, char** argv) {
     {
+        Fixture f;
+        const std::uint32_t inner[] = {0xc0012d00, 4, 2};
+        std::memcpy(f.bytes.data(), inner, sizeof inner);
+        // Alternate valid and invalid submissions. A nested decode must
+        // never reuse storage currently being iterated by its parent.
+        for (unsigned i = 0; i < 32; ++i) {
+            f.run({0xc0012d00, 3, 2, 0xc0023f00, 0x10000, 0, 3, 0xc0012d00, 5, 2});
+            f.run({0xc0012d00, 6}); // truncated; no draw
+            assert(f.draws.size() == 3 * (i + 1));
+            for (unsigned j = 0; j < 3; ++j) assert(f.draws[3 * i + j].size() == 3 + j);
+        }
+        assert(f.stats.failed == 32 && f.stats.indirectBuffers == 32);
+        std::puts("PASS reused packet storage keeps parent and nested lists independent");
+    }
+    {
+        // Compare the entire persistent state after each write against the old
+        // per-word bounds check, including partial and out-of-bank packets.
+        Fixture f;
+        auto expected = f.collector.persistentState();
+        for (unsigned bank = 0; bank < 3; ++bank) {
+            const unsigned opcode = bank == 0 ? 0x69 : bank == 1 ? 0x76 : 0x79;
+            for (std::uint32_t offset : {0u, 32u, 1020u, 1022u, 1023u, 1024u, 0xffffffffu}) {
+                for (unsigned count : {0u, 1u, 2u, 3u, 4u, 8u, 32u}) {
+                    std::vector<std::uint32_t> words{0xc0000000u | (count << 16) | (opcode << 8), offset};
+                    for (unsigned k = 0; k < count; ++k) {
+                        const std::uint32_t value = 0x12340000u + bank * 256 + k;
+                        words.push_back(value);
+                        if (std::uint64_t(offset) + k < 0x400) expected[bank * 0x400 + offset + k] = value;
+                    }
+                    f.run(words);
+                    assert(f.collector.persistentState() == expected);
+                }
+            }
+        }
+        assert(f.stats.failed == 0 && f.draws.empty());
+        std::puts("PASS bounded register copies preserve every bank and partial writes");
+    }
+    {
+        // Ordinary NOPs are omitted from the execution list, not validation.
+        // A malformed NOP after a draw must still reject the entire submission.
+        Fixture f;
+        f.run({0xc0001000, 0x1234, 0xc0012d00, 3, 2, 0xc0011000, 0, 42,
+               0xc0012d00, 4, 2});
+        assert(f.draws.size() == 2 && f.draws[0].size() == 3 && f.draws[1].size() == 4);
+        const auto state = f.collector.persistentState();
+        f.run({0xc0016900, 0x8e, 0, 0xc0012d00, 7, 2, 0xc0021000, 0});
+        assert(f.stats.failed == 1 && f.stats.error == "unframed PM4 stream");
+        assert(f.draws.size() == 2 && f.collector.persistentState() == state);
+        const std::uint32_t nested[] = {0xc0001000, 0, 0xc0012d00, 5, 2};
+        std::memcpy(f.bytes.data(), nested, sizeof nested);
+        f.run({0xc0023f00, 0x10000, 0, std::size(nested)});
+        assert(f.stats.indirectBuffers == 1 && f.draws.size() == 3 && f.draws.back().size() == 5);
+        std::puts("PASS ordinary NOP filtering preserves draw order, state and full validation");
+    }
+    {
         // INDIRECT_BUFFER runs the buffer it points to, in order, with the
         // current state; an unreadable one is counted as lost.
         Fixture f;

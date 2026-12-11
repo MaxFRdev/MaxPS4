@@ -224,12 +224,35 @@ public:
     // in submission order among the draws.
     template <class Draw, class Dispatch>
     void execute(const std::uint32_t* words, std::size_t count, Draw&& draw, Dispatch&& dispatch) {
-        const auto parsed = decodePM4Type3(words, count, std::size_t(1) << 18, std::size_t(1) << 20);
-        if (!parsed) { stats_.fail("unframed PM4 stream"); return; }
-        executeFramed(words, parsed.packets, draw, dispatch);
+        auto parsed = frameForExecution(words, count);
+        if (!parsed) stats_.fail("unframed PM4 stream");
+        else executeFramed(words, parsed.packets, draw, dispatch);
+        recyclePackets(parsed.packets);
     }
 
 private:
+    // Ordinary NOPs have no collector effect. Retain CE-marked NOPs, and
+    // validate/count every packet before applying any register or draw state.
+    // Lease storage into a local result so a nested IB cannot invalidate
+    // its parent's packet iteration. Keep only a bounded idle allocation.
+    std::vector<PM4Packet> packetScratch_;
+    PM4DecodeResult frameForExecution(const std::uint32_t* words, std::size_t count) {
+        PM4DecodeResult result;
+        result.packets.swap(packetScratch_);
+        result.error = decodePM4Type3IntoIf(words, count, result.packets,
+            [words](const PM4Packet& packet) {
+                return packet.opcode != 0x10 || words[packet.payloadWord] == ceMarker;
+            }, std::size_t(1) << 18, std::size_t(1) << 20);
+        return result;
+    }
+    void recyclePackets(std::vector<PM4Packet>& packets) {
+        constexpr std::size_t maxRetainedPackets = 32768;
+        if (packets.capacity() <= maxRetainedPackets && packets.capacity() > packetScratch_.capacity()) {
+            packets.clear();
+            packets.swap(packetScratch_);
+        }
+    }
+
     // Both submissions and indirect buffers are fully framed before they
     // apply any packets. Use that result for execution at either level.
     template <class Draw, class Dispatch>
@@ -364,7 +387,7 @@ private:
                 std::vector<std::uint32_t> nested(size);
                 if (!memory_.read(ib, nested.data(), std::size_t(size) * 4)) { refuse("mémoire illisible"); break; }
                 // A whole frame's command buffer: up to IB_SIZE's 2^20 words.
-                const auto framed = decodePM4Type3(nested.data(), size, std::size_t(1) << 18, std::size_t(1) << 20);
+                auto framed = frameForExecution(nested.data(), size);
                 if (!framed) {
                     const char* why = framed.error == PM4Error::too_many_words ? "plus de 65536 mots" :
                                       framed.error == PM4Error::truncated_packet ? "paquet tronqué" :
@@ -373,11 +396,13 @@ private:
                     char first[32];
                     std::snprintf(first, sizeof first, ", premier mot 0x%08x", nested[0]);
                     stats_.indirectFailure += first;
+                    recyclePackets(framed.packets);
                     break;
                 }
                 ++depth_; ++stats_.indirectBuffers;
                 executeFramed(nested.data(), framed.packets, draw, dispatch);
                 --depth_;
+                recyclePackets(framed.packets);
                 break;
             }
             default:
@@ -611,7 +636,17 @@ private:
     std::uint32_t instances_ = 1; // NUM_INSTANCES, persists like the hardware's
 
     static void setRegisters(std::array<std::uint32_t, 0x400>& bank, const std::uint32_t* data, std::size_t n) {
-        for (std::size_t k = 1; k < n; ++k) if (data[0] + k - 1 < bank.size()) bank[data[0] + k - 1] = data[k];
+        if (n < 2 || data[0] >= bank.size()) return;
+        const std::size_t count = std::min(n - 1, bank.size() - data[0]);
+        auto* dst = bank.data() + data[0];
+        // CoD's captured register writes overwhelmingly contain 1, 2 or 4
+        // values. Keep those copies fixed-size, bound the remaining writes once.
+        switch (count) {
+        case 1: dst[0] = data[1]; break;
+        case 2: std::memcpy(dst, data + 1, 2 * sizeof(*dst)); break;
+        case 4: std::memcpy(dst, data + 1, 4 * sizeof(*dst)); break;
+        default: std::memcpy(dst, data + 1, count * sizeof(*dst)); break;
+        }
     }
     static float f(std::uint32_t x) { return gcn_detail::f32(x); }
     // DB_DEPTH_CONTROL, DB_Z_INFO, DB_Z_READ/WRITE_BASE, DB_DEPTH_SIZE (8-pixel

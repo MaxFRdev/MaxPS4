@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #include "../Native/PM4MetalRenderer.h"
 #include "../Native/PM4GameMetalBridge.h"
+#include "../Native/PM4DiagnosticCadence.hpp"
 #include "../Native/PM4SoftwareRenderer.hpp"
 #include "GCNTestPrograms.h"
 #include "PM4BlendTestScene.h"
@@ -71,6 +72,18 @@ bool compare(const char* scene, const std::uint8_t* metal, const std::uint8_t* s
 }
 int main() {
     @autoreleasepool {
+        // Synthetic clock: a burst of 4,800 PM4 submissions per second (80
+        // submissions per frame at 60 FPS) must not multiply diagnostics.
+        PM4DiagnosticCadence cadence;
+        const auto start = PM4DiagnosticCadence::Clock::time_point{};
+        assert(cadence.take(start));
+        for (unsigned k=1; k<4800; ++k)
+            assert(!cadence.take(start + std::chrono::microseconds(k * 1000000ull / 4800)));
+        assert(cadence.take(start + std::chrono::seconds(1)));
+        assert(!cadence.take(start + std::chrono::seconds(1)));
+        assert(cadence.take(start + std::chrono::seconds(10)));
+        assert(!cadence.take(start + std::chrono::seconds(10)));
+        std::puts("PASS detailed PM4 diagnostics use a monotonic time budget");
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::puts("SKIP PM4 Metal renderer: no Metal device"); return 0; }
         Arena arena;
@@ -802,6 +815,32 @@ int main() {
         std::printf("PERF game Metal bridge fixture: normal %.3f ms, draw profiler %.3f ms, normal again %.3f ms; %llu diagnostic barriers (macOS CI, not game FPS)\n",
                     normalSubmit,profiledSubmit,resumedSubmit,(unsigned long long)timedDraws);
         std::puts("PASS draw-by-draw Metal GPU profiling is opt-in and normal submissions add no diagnostic barriers");
+        // Five successful copies above; only the first should have sampled.
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 1 ("]);
+        for (unsigned k=0; k<55; ++k) drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 1 ("]);
+        drainProfilingBridge(); // copy 61
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 2 ("]);
+        profilingBridge.displayProbes=NO;
+        drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 2 ("]);
+        profilingBridge.displayProbes=YES;
+        drainProfilingBridge();
+        [profilingBridge refreshReport];
+        assert([profilingBridge.report containsString:@"Sondes de copie : 3 ("]);
+        std::puts("PASS diagnostic display probes are sampled and respect the toggle");
+        // Empty/state-only submissions must still update persistent PM4
+        // registers without allocating an empty Metal command buffer.
+        const std::uint32_t nop[] = {0xc0001000u, 0};
+        for (unsigned k=0; k<128; ++k)
+            assert([bridge submit:nop count:2]==0);
+        [bridge refreshReport];
+        assert([bridge.report containsString:@"Soumissions sans tampon Metal : 128\n"]);
+        std::puts("PASS state-only PM4 submissions omit Metal command buffers");
         for (const auto& packet : decodePM4Type3(s.words.data(),s.words.size()).packets)
             assert([bridge submit:s.words.data()+packet.headerWord count:packet.payloadCount+1]==0);
         auto readback = [&](id<MTLTexture> source, std::uint8_t* pixels) {
@@ -820,6 +859,8 @@ int main() {
         readback(saved,before);
         const bool bridgeB=compare("app bridge B",before,arena.bytes.data()+(targetB-Arena::start));
         assert(separateOK && bridgeA && bridgeB);
+        [bridge refreshReport];
+        assert([bridge.report containsString:@"Sondes de copie : 0 ("]);
         assert([bridge submit:s.words.data() count:s.words.size()]==0);
         [bridge refreshReport]; // the report is otherwise rebuilt at most every 250 ms
         assert([bridge.report containsString:@"5 passes"]);
@@ -952,6 +993,9 @@ int main() {
         fill(targetB,width*height);
         [barrier refreshReport];
         assert([barrier.report containsString:@"remplissages 2 "]);
+        // Five previous flips: the current frame is outside the 1-in-60
+        // diagnostic window. A fill must not bypass that budget.
+        assert([barrier.report containsString:@"Sondes de remplissage : 0"]);
         std::uint8_t cleared[width*height*4]{};
         id<MTLTexture> filledTarget = [barrier copyTargetAtAddress:targetB width:width height:height];
         while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
@@ -961,6 +1005,26 @@ int main() {
         [barrier refreshReport];
         if (![barrier.report containsString:@"remplissages 3 "]) std::printf("FAIL multiplying fill not recognised:\n%s\n", barrier.report.UTF8String);
         assert([barrier.report containsString:@"remplissages 3 "]);
+        // Six target copies already happened (five in the barrier test and
+        // one readback of the filled target). Copy 61 starts a probe frame.
+        for (unsigned k=0; k<55; ++k) {
+            assert([barrier copyTargetAtAddress:targetB width:width height:height]);
+            while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
+        }
+        fill(targetB,width*height);
+        [barrier refreshReport];
+        assert([barrier.report containsString:@"Sondes de remplissage : 1"]);
+        barrier.displayProbes = NO;
+        fill(targetB,width*height);
+        [barrier refreshReport];
+        assert([barrier.report containsString:@"Sondes de remplissage : 1"]);
+        auto afterDisabled = [barrier copyTargetAtAddress:targetB width:width height:height];
+        while (barrier.displayEvent.signaledValue < barrier.displayEventValue) usleep(100);
+        readPixels(device,queue,afterDisabled,cleared);
+        for (unsigned n = 0; n < width*height; ++n) {
+            std::uint32_t pixel; std::memcpy(&pixel,cleared+4*n,4); assert(pixel == fillValue);
+        }
+        std::puts("PASS fill probe budget, explicit disable and unchanged target pixels");
         std::puts("PASS fill dispatches reach guest memory and targets without a kernel");
         {
             Arena atomicArena;
