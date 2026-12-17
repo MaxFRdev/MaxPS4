@@ -210,6 +210,30 @@ int main() {
         threaded.execute(wide.words.data(), wide.words.size());
         assert(threaded.stats.rendered == 1 && threaded.stats.failed == 1);
     }
+    { // A line list: the rectangle's diagonal (vertices 1 and 2), one pixel
+      // wide: a thin band of pixels, never culled.
+        Arena l;
+        std::memcpy(l.at(vs), arena.at(vs), 0x200);
+        const std::uint16_t ends[] = {1, 2};
+        std::memcpy(l.at(0x10800), ends, sizeof ends);
+        Stream lines;
+        lines.words = s.words;
+        lines.words.resize(lines.words.size() - 3); // without its draw
+        lines.context(0x205, {3});                  // cull front and back: lines stay
+        lines.set(0x79, 0x242, {0x2});              // line list
+        lines.words.insert(lines.words.end(), {0xc0012600, 0x10800, 0, 0xc0033500, 2, 0, 2, 0});
+        PM4SoftwareRenderer renderer(l.memory);
+        renderer.execute(lines.words.data(), lines.words.size());
+        if (!renderer.stats.error.empty()) std::printf("%s\n", renderer.stats.error.c_str());
+        assert(renderer.stats.rendered == 1 && renderer.stats.failed == 0);
+        unsigned drawn = 0, columns = 0;
+        for (unsigned x = 0; x < 16; ++x) {
+            unsigned inColumn = 0;
+            for (unsigned y = 0; y < 8; ++y) inColumn += l.at(target + (y * 16 + x) * 4)[3] == 255;
+            drawn += inColumn; columns += inColumn > 0;
+        }
+        assert(columns >= 14 && drawn >= 14 && drawn <= 32);
+    }
     { // A compute dispatch of two groups of 64x2 threads (two waves each): each
       // thread writes its index to LDS, waits at s_barrier, then stores the
       // index another wave wrote, (t + 64) % 128: only waves that take turns
@@ -270,5 +294,5 @@ int main() {
         assert(renderer.stats.dispatchesRun == 1 && renderer.stats.failed == 0);
         for (unsigned k = 0; k < 32; ++k) assert(*c.at(image + k) == 0xff);
     }
-    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips, compute groups with LDS and barriers, image stores through a T# with MTYPE bits");
+    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips, compute groups with LDS and barriers, image stores through a T# with MTYPE bits, line lists");
 }

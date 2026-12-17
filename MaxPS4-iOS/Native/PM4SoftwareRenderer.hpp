@@ -1,7 +1,8 @@
 #pragma once
 // Software execution of graphics PM4 streams through the GCN interpreter:
 // the draws PM4DrawCollector describes run their real vertex and pixel
-// programs, with viewport, scissor, culling, rasterization in 8x8 tiles of
+// programs, with viewport, scissor, culling, rasterization (triangles, rect
+// and line lists) in 8x8 tiles of
 // 2x2 quads, the depth test and writes to every colour target (the Metal
 // renderer's formats, PM4SurfaceFormat.hpp).
 // Colour and depth buffers are written linearly in guest memory (PS4 tiling
@@ -164,7 +165,6 @@ private:
     bool render(const PM4Draw& d) {
         // Points are not rasterized here (the Metal renderer draws them).
         if (d.primitive == 1) { stats.fail("primitive type 1"); return false; }
-        if (d.primitive == 2) { stats.fail("primitive type 2"); return false; }
         for (unsigned slot = 0; slot < 8; ++slot) {
             formats_[slot] = {};
             const PM4Draw::ColourTarget t = colour(d, slot);
@@ -206,6 +206,11 @@ private:
         failed_ = false;
         std::vector<Vertex> vertices;
         if (!runVertices(d, vertices, vsCache)) return false;
+        if (d.primitive == 2) { // line list
+            for (std::size_t k = 0; k + 1 < vertices.size(); k += 2)
+                if (!line(d, vertices[k], vertices[k + 1])) return false;
+            return true;
+        }
         std::vector<std::array<Vertex, 3>> triangles;
         if (d.primitive == 4) for (std::size_t k = 0; k + 2 < vertices.size(); k += 3) triangles.push_back({vertices[k], vertices[k + 1], vertices[k + 2]});
         else if (d.primitive == 6) for (std::size_t k = 0; k + 2 < vertices.size(); ++k) triangles.push_back({vertices[k], vertices[k + 1], vertices[k + 2]});
@@ -222,6 +227,28 @@ private:
         for (std::size_t k = 0; k < triangles.size(); ++k)
             if (!clipped(d, triangles[k], d.primitive == 6 && (k & 1))) return false;
         return true;
+    }
+    // A line, one pixel wide: two triangles along it, half a pixel on each
+    // side on screen (never culled). Lines with an end behind the eye are
+    // dropped (not clipped).
+    bool line(const PM4Draw& d, const Vertex& a, const Vertex& b) {
+        if (!(a.pos[3] > 0) || !(b.pos[3] > 0)) return true;
+        const std::uint32_t vte = d.vte;
+        const bool divide = !((vte >> 8) & 1);
+        const float sx = (vte & 1) && d.viewport[0] != 0 ? d.viewport[0] : 1.0f, sy = (vte & 4) && d.viewport[2] != 0 ? d.viewport[2] : 1.0f;
+        const auto ndc = [&](const Vertex& v, unsigned c) { return divide ? v.pos[c] / v.pos[3] : v.pos[c]; };
+        const float dx = (ndc(b, 0) - ndc(a, 0)) * sx, dy = (ndc(b, 1) - ndc(a, 1)) * sy; // in pixels
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (!(length > 0) || !std::isfinite(length)) return true;
+        const float nx = -dy / length * 0.5f / sx, ny = dx / length * 0.5f / sy; // half a pixel across, before the viewport
+        Vertex q[4] = {a, a, b, b};
+        const float side[4] = {-1, 1, 1, -1};
+        for (unsigned k = 0; k < 4; ++k) {
+            const float w = divide ? q[k].pos[3] : 1.0f;
+            q[k].pos[0] += side[k] * nx * w;
+            q[k].pos[1] += side[k] * ny * w;
+        }
+        return rasterize(d, {q[0], q[1], q[2]}, false) && rasterize(d, {q[0], q[2], q[3]}, false);
     }
     // Clipping to the near plane (PA_CL_CLIP_CNTL: z >= 0 in DX clip space,
     // z >= -w otherwise; none with ZCLIP_NEAR_DISABLE), then to w > 0, so that
@@ -334,7 +361,7 @@ private:
         if (area == 0 || !std::isfinite(area)) return true;
         // Positive area: clockwise on screen (y goes down).
         const bool front = ((area > 0) != turned) == d.frontClockwise;
-        if (d.primitive != 0x11 && ((d.cull >> (front ? 0 : 1)) & 1)) return true;
+        if (d.primitive != 0x11 && d.primitive != 2 && ((d.cull >> (front ? 0 : 1)) & 1)) return true;
         int minX = int(d.scissor[0]), minY = int(d.scissor[1]), maxX = int(d.scissor[2]), maxY = int(d.scissor[3]);
         minX = std::max(minX, int(std::floor(std::min({sx[0], sx[1], sx[2]}))));
         minY = std::max(minY, int(std::floor(std::min({sy[0], sy[1], sy[2]}))));
@@ -400,7 +427,7 @@ private:
                         else if (bit == 9) value[0] = py;
                         else if (bit == 10) value[0] = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
                         else if (bit == 11) value[0] = qs;
-                        else if (bit == 12) value[0] = front || d.primitive == 0x11 ? 1.0f : 0.0f;
+                        else if (bit == 12) value[0] = front || d.primitive == 0x11 || d.primitive == 2 ? 1.0f : 0.0f;
                         else if (bit == 14) { wave.v(reg, lane) = 1; ++reg; continue; }
                         for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, lane) = gcn_detail::u32(value[k]);
                         reg += sizes[bit];
