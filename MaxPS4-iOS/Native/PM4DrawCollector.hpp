@@ -22,6 +22,7 @@
 namespace maxps4::gpu {
 struct PM4DrawStats {
     unsigned draws = 0, rendered = 0, skipped = 0, failed = 0, dispatches = 0;
+    unsigned dispatchesRun = 0; // compute dispatches a software renderer ran (PM4SoftwareRenderer)
     unsigned fastClears = 0; // ELIMINATE_FAST_CLEAR passes, applied as clears (PM4Draw::fastClear)
     unsigned dmaCopies = 0;  // DMA_DATA copies and fills done in guest memory
     std::uint32_t lastDmaControl = 0, lastDmaCommand = 0; // the last DMA_DATA met

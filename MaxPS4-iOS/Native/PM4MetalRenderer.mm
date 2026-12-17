@@ -986,7 +986,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     std::vector<Output> outputs;
     std::vector<PM4Range> augmented;
     for (const auto& t : scanner_.images()) {
-        const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+        const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
         const unsigned dfmt = (t[1] >> 20) & 63, nfmt = (t[1] >> 26) & 15, tiling = (t[3] >> 20) & 31;
         const unsigned pitch = ((t[4] >> 13) & 0x3fff) + 1, height = ((t[2] >> 14) & 0x3fff) + 1;
         if (!stored(base, 1) || std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
@@ -1637,7 +1637,7 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
                                                const std::uint64_t* ranges, unsigned rangeCount, id<MTLTexture> drawing) {
     // dfmt 8_8_8_8 or 5_6_5 (gcn_texel_at reads both as unorm whatever the nfmt), linear tiling.
     const unsigned dfmt = (t[1] >> 20) & 63;
-    const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+    const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
     const std::uint64_t width = (t[2] & 0x3fff) + 1, height = ((t[2] >> 14) & 0x3fff) + 1, pitch = ((t[4] >> 13) & 0x3fff) + 1;
     auto miss = [&](unsigned reason, std::uint64_t detail) -> id<MTLTexture> {
         ++nativeMisses[reason];
@@ -1891,7 +1891,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (!pendingGuestWrites_.empty()) {
             bool wanted = false;
             for (const auto& t : scanner_.images()) {
-                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
                 const std::uint64_t rows = ((t[2] >> 14) & 0x3fff) + 1, pitch = ((t[4] >> 13) & 0x3fff) + 1, depth = (t[4] & 0x1fff) + 1;
                 wanted = wanted || pendingOverlap(image, rows * pitch * depth * 16);
             }
@@ -1982,7 +1982,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (own[k]) {
                 bool texture = false;
                 for (const auto& t : scanner_.images()) {
-                    const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+                    const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
                     texture = texture || (image >= ranges[k].base && image - ranges[k].base < ranges[k].size);
                 }
                 const Shared shared = placed[k].buffer ? placed[k] : sharedRange(ranges[k].base, ranges[k].size, texture, commands);
@@ -2010,7 +2010,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // date before its pass opens (a copy is a pass of its own).
     if (native_ && !depthTargets_.empty())
         for (const auto& t : scanner_.images()) {
-            const std::uint64_t at = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+            const std::uint64_t at = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
             const unsigned format = (t[1] >> 20) & 63;
             if (format != 4 && format != 2) continue;
             if (depthTargets_.count(at)) copyDepth(at, commands);
@@ -2305,7 +2305,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::uint64_t inputAddress = 0;
         if (native_ && count >= 3 && count <= 6 && !d.depthTarget && nativeBound_ == 1) {
             const auto& t = lastNative_.descriptors[0];
-            const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+            const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
             const auto source = targets_.find(base);
             if (source != targets_.end() && source->second.texture == lastNative_.images[0] &&
                 source->second.texture != target.texture && bytesPerPixel(source->second.texture.pixelFormat) == 4) {
@@ -2386,7 +2386,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             unsigned shown = 0;
             for (const auto& t : scanner_.images()) {
                 if (shown++ == 4) break;
-                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
                 const unsigned dfmt = (t[1] >> 20) & 63, tiling = (t[3] >> 20) & 31;
                 const unsigned w = (t[2] & 0x3fff) + 1, h = ((t[2] >> 14) & 0x3fff) + 1, pitch = ((t[4] >> 13) & 0x3fff) + 1;
                 std::snprintf(text, sizeof text, ", texture dfmt %u nfmt %u %ux%u tuilage %u 0x%llx%s", dfmt, (t[1] >> 26) & 15,
@@ -2424,7 +2424,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             batchDraws += text;
             for (const auto& t : scanner_.images()) {
                 if (shown++ == 4) break;
-                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0xff) << 32) << 8;
+                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
                 std::snprintf(text, sizeof text, ", texture dfmt %u nfmt %u %ux%u tuilage %u 0x%llx%s", (t[1] >> 20) & 63, (t[1] >> 26) & 15,
                               (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, (t[3] >> 20) & 31, (unsigned long long)base,
                               targets_.count(base) ? " (rendue GPU)" : "");

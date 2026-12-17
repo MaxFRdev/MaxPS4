@@ -504,17 +504,17 @@ GCN_FN GCNRes8 gcn_slice_at(GCNRes8 t, uint index) {
     if (dfmt >= 35u && dfmt <= 41u) slice = gcn_surface_bytes(tiling, (pitch + 3u) / 4u, (height + 3u) / 4u, (dfmt == 35u || dfmt == 38u) ? 8u : 16u);
     else slice = gcn_surface_bytes(tiling, pitch, height, gcn_texel_bytes(dfmt));
     slice = (slice + 255ul) & ~255ul;
-    ulong base = ((ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8) + slice * ulong(index);
+    ulong base = ((ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8) + slice * ulong(index);
     GCNRes8 moved = t;
     moved.d[0] = uint(base >> 8);
-    moved.d[1] = (t.d[1] & ~0xffu) | uint((base >> 40) & 0xfful);
+    moved.d[1] = (t.d[1] & ~0x3fu) | uint((base >> 40) & 0x3ful); // MTYPE_L2 (bits 6-7) kept
     return moved;
 }
 // Linear 2D images (T# tiling index 8) and 1D micro-tiled ones. Other tilings read as 0.
 GCN_FN float4 gcn_texel_at(GCNMemory M, GCNRes8 t, int x, int y, bool resolved, ulong offset) {
     float4 native;
     if (gcn_native_texel(M, t, x, y, native)) return gcn_texture_swizzle(t, native);
-    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8;
     uint dfmt = (t.d[1] >> 20) & 0x3fu; uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     uint tiling = (t.d[3] >> 20) & 0x1fu;
     if (tiling != 8u && !gcn_micro_tiled(tiling) && tiling != 10u && tiling != 14u) return float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -655,7 +655,7 @@ GCN_FN float4 gcn_sample_software(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm,
     if (tiling != 8u && !gcn_micro_tiled(tiling) && tiling != 10u && tiling != 14u) {
         if (!gcn_native_texel(M, t, 0, 0, filtered)) return float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
-        ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+        ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8;
         uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u;
         uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u, dfmt = (t.d[1] >> 20) & 0x3fu;
         uint bytes = gcn_texel_bytes(dfmt);
@@ -707,7 +707,7 @@ GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u,
 GCN_FN uint gcn_image_atomic(GCNMemory M, GCNRes8 t, uint x, uint y, uint kind, uint src, uint cmp) {
     uint w = (t.d[2] & 0x3fffu) + 1u; uint h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
     if (x >= w || y >= h || ((t.d[1] >> 20) & 0x3fu) != 4u) return 0u;
-    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8;
     uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     return gcn_atomic32(M, base + (ulong(y) * pitch + x) * 4ul, kind, src, cmp);
 }
@@ -747,7 +747,7 @@ GCN_FN float4 gcn_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u,
 GCN_FN void gcn_image_store(GCNMemory M, GCNRes8 t, uint x, uint y, uint4 value, uint dmask) {
     uint w = (t.d[2] & 0x3fffu) + 1u; uint h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
     if (x >= w || y >= h) return;
-    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8;
     uint dfmt = (t.d[1] >> 20) & 0x3fu; uint nfmt = (t.d[1] >> 26) & 15u; uint pitch = ((t.d[4] >> 13) & 0x3fffu) + 1u;
     uint channels = 0u; uint bits = 32u;
     if (dfmt == 1u) { channels = 1u; bits = 8u; } else if (dfmt == 2u) { channels = 1u; bits = 16u; }
@@ -800,7 +800,7 @@ GCN_OUTLINE uint4 gcn_image_load_words(GCNMemory M, GCNRes8 t, uint x, uint y, b
     const uint componentBytes = bits / 8u, bytes = channels * componentBytes;
     if (x >= width || y >= height || !gcn_tiling_readable(tiling, bytes))
         return uint4(0u, 0u, 0u, 0u);
-    const ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0xffu) << 32)) << 8;
+    const ulong base = (ulong(t.d[0]) | (ulong(t.d[1] & 0x3fu) << 32)) << 8;
     const ulong address = base + gcn_element_offset(tiling, x, y, pitch, bytes);
     uint4 components = uint4(0u, 0u, 0u, 1u);
     for (uint c = 0u; c < channels; ++c) {
