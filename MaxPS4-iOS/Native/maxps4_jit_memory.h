@@ -13,6 +13,12 @@ int32_t maxps4_jit_prepare(void);
 int32_t maxps4_jit_confirmation(void); // 0 pending/idle, 1 published, 2 script failure
 // Only call after UIApplication reports that the activation URL was NOT opened.
 int32_t maxps4_jit_launch_failed(uint64_t nonce);
+// Pairing-file activation (MaxPS4 is its own debugger client): after begin,
+// reserve the three RX regions (16 KiB, 16 MiB, one host page) that the
+// in-process debugserver session prepares and publishes through the mailbox.
+int32_t maxps4_jit_reserve_self(uint64_t nonce, uint64_t rx[3]);
+// That session failed and its connection is closed: release and mark failed.
+int32_t maxps4_jit_self_abort(uint64_t nonce, int32_t error);
 int32_t maxps4_jit_cancel(void);
 int32_t maxps4_jit_state(void); // 0 idle, 1 waiting, 2 ready, 3 failed
 int32_t maxps4_jit_error(void);

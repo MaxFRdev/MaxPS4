@@ -9,6 +9,7 @@ on:
     paths:
       - 'MaxPS4-iOS/**'
       - 'scripts/*fexcore*'
+      - 'scripts/build-idevice-ios.sh'
       - 'scripts/run-bounded.py'
       - 'cmake/FEXCoreIOSLinkage.cmake'
       - '.github/workflows/fexcore-app.yml'
@@ -17,7 +18,7 @@ permissions:
 jobs:
   application:
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 50
     steps:
       - uses: actions/checkout@v4
       - name: Validate PKG metadata and runtime preparation before packaging
@@ -89,6 +90,14 @@ jobs:
           swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4StikRequest.swift \
             MaxPS4-iOS/Tests/StikRequestTest.swift -o build/stik-request-test
           build/stik-request-test | tee build/diagnostics/stik-request-tests.txt
+          swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4PairingFile.swift \
+            MaxPS4-iOS/Tests/PairingFileTest.swift -o build/pairing-file-test
+          build/pairing-file-test | tee build/diagnostics/pairing-file-tests.txt
+          swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4PairingJITPlan.swift \
+            MaxPS4-iOS/Tests/PairingJITPlanTest.swift -o build/pairing-jit-plan-test
+          build/pairing-jit-plan-test | tee build/diagnostics/pairing-jit-plan-tests.txt
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsyntax-only \
+            MaxPS4-iOS/Native/MaxPS4PairingJITBridge.cpp
           echo "::endgroup::"
           echo "::group::Compile JIT memory test"
           xcrun clang++ -std=c++23 -DMAXPS4_TEST_DARWIN_JIT_POOL=1 \
@@ -191,6 +200,23 @@ jobs:
         run: |
           set -euo pipefail
           python3 scripts/run-bounded.py 60 build/fex-app-host/swift-diagnostic-leaks.txt leaks --atExit -- build/fex-app-host/swift-fex-test
+      - name: Cache idevice build
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            build/idevice/target
+          key: idevice-ios-49e95846aede47a819177fcd51fcfbf92f1087a1
+      - name: Build idevice for pairing-file JIT activation
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/build-idevice-ios.sh build/idevice
+          # The bridge must compile against the real header before the app build.
+          xcrun -sdk iphoneos clang++ -target arm64-apple-ios18.0 -std=c++17 -Wall -Wextra -Werror \
+            -DMAXPS4_WITH_IDEVICE=1 -I build/idevice -fsyntax-only MaxPS4-iOS/Native/MaxPS4PairingJITBridge.cpp
       - name: Build full Xcode application and verified re-signable IPA
         timeout-minutes: 15
         run: bash scripts/build-fexcore-app.sh build/aether-app

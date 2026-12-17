@@ -26,6 +26,11 @@ That is the user's observed #130 result, not a successful device JIT test.
 > **Update (November 2026):** the JIT has since been enabled on iPhone through
 > StikDebug, under SideStore and LiveContainer (PR #325); see the
 > [README](../README.md#enabling-the-jit-with-livecontainer).
+>
+> **Pairing file (December 2026):** MaxPS4 can also act as its own debugserver
+> client with the SideStore pairing file, without StikDebug; see
+> [pairing-file-jit.md](pairing-file-jit.md). The StikDebug path below remains
+> the fallback.
 
 ## Exact reason for ENOTSUP and the proposed experimental path
 

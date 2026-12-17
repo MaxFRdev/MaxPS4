@@ -12,6 +12,11 @@ int main() {
     assert(mailbox == 0 && nonce == 0 && page == 0);
     assert(maxps4_jit_prepare() == -ENOTSUP);
     assert(maxps4_jit_launch_failed(99) == -ENOTSUP);
+    uint64_t reserved[3] = {7, 7, 7};
+    assert(maxps4_jit_reserve_self(99, nullptr) == -EINVAL);
+    assert(maxps4_jit_reserve_self(99, reserved) == -ENOTSUP);
+    assert(reserved[0] == 0 && reserved[1] == 0 && reserved[2] == 0);
+    assert(maxps4_jit_self_abort(99, 5) == -ENOTSUP);
     assert(maxps4_jit_confirmation() == 0);
     assert(maxps4_jit_mailbox_diagnostic() == 0);
     assert(maxps4_jit_state() == 0 && maxps4_jit_error() == 0);

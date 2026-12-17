@@ -1,0 +1,124 @@
+# Enabling the JIT with a pairing file (no StikDebug)
+
+MaxPS4 can enable its own JIT with the same pairing file SideStore uses. It
+connects to its own iPhone's `debugserver`, attaches to itself, prepares the
+memory FEXCore needs and detaches. StikDebug stays available as a fallback
+(see [fexcore-stikdebug-jit.md](fexcore-stikdebug-jit.md)).
+
+> **Status:** builds in CI and passes host tests. **Not yet validated on an
+> iPhone.** See [What still needs an iPhone](#what-still-needs-an-iphone).
+
+## How StikDebug does it, and what MaxPS4 reuses
+
+StikDebug (iOS 17+) uses the [idevice](https://github.com/jkcoxson/idevice)
+library (MIT):
+
+1. Connect to `lockdownd` at `10.7.0.1:62078`. That address is the iPhone
+   itself, reached through a loopback VPN (LocalDevVPN, StosVPN).
+2. Start `CoreDeviceProxy` with the pairing file. Open a userspace TCP tunnel
+   over it, then the RemoteServiceDiscovery (RSD) handshake.
+3. Connect to `debugserver` (`com.apple.internal.dt.remote.debugproxy`). It
+   needs the developer disk image to be mounted.
+4. Attach with `vAttach;<pid>` and run a script. On TXM devices (A15 and
+   later, iOS 26+), attaching and detaching is not enough: each executable page
+   must be "prepared" by a debugger write. StikDebug's `prepare_memory_region`
+   writes one byte (`M<addr>,1:69`) per 16 KiB page.
+5. Detach with `D`.
+
+MaxPS4's StikDebug script (`Resources/JIT/maxps4-stik.js`) allocates three RX
+regions with `_M`, prepares them and publishes their addresses in a
+process-local mailbox. `maxps4_jit_prepare()` then validates them, makes RW
+aliases and runs a native canary.
+
+## The difference: MaxPS4 is the debugged process
+
+`vAttach` stops **every thread** of the target, and here the target is MaxPS4.
+So the thread that talks to debugserver stops, and so does idevice's userspace
+TCP stack. Nothing can be read or decided while the process is stopped.
+
+So MaxPS4 decides everything **before** attaching:
+
+1. `maxps4_jit_begin()` creates the mailbox and nonce (unchanged).
+2. `maxps4_jit_reserve_self()` reserves the three RX regions **in MaxPS4**
+   (`vm_allocate` + `vm_protect(RX)`, never writable). StikDebug's
+   `universal.js` already supports app-supplied regions this way (`x0 != 0`).
+3. `MaxPS4PairingJITPlan` builds the whole packet stream: `vAttach`, one
+   `M<page>,1:69` per 16 KiB page (1,026 writes for 16 KiB + 16 MiB + one
+   page), the mailbox metadata, the nonce last, then `D`. That is about 23 KB.
+4. The native bridge (`MaxPS4PairingJITBridge.cpp`) connects as above, sets
+   no-ack mode, then sends the whole stream in **one write**. idevice's TCP
+   stack (jktcp) sends up to the peer window without waiting for ACKs (1 MiB
+   cap), so the stream is on its way before debugserver even reads `vAttach`.
+   debugserver runs the packets in order, and `D` resumes MaxPS4.
+5. MaxPS4 reads the replies: a stop packet, then `OK` for every write and for
+   `D`. Any other reply releases the regions (`maxps4_jit_self_abort`), even if
+   the mailbox was written. Then the usual check runs (`maxps4_jit_prepare` +
+   FEX probe), exactly as after StikDebug.
+
+The app looks frozen for about a second during step 4.
+
+## Using it
+
+1. In SideStore, make sure the pairing file works (SideStore refreshes apps).
+   Copy it to Files: usually `ALTPairingFile.mobiledevicepairing`.
+2. Mount the developer disk image once, with StikDebug or SideStore. It stays
+   mounted until the iPhone restarts.
+3. Turn on LocalDevVPN or StosVPN.
+4. In MaxPS4: **JIT** → **Import the pairing file…** → pick the file. MaxPS4
+   checks it and keeps a private copy in Application Support. That copy is not
+   visible in Files and is excluded from backups.
+5. Tap **Enable with the pairing file**. When it succeeds, the screen shows
+   **JIT ready**.
+
+Under LiveContainer, `getpid()` is LiveContainer's process: debugserver needs
+`get-task-allow` in **LiveContainer's** signature (same as with StikDebug).
+
+## Error messages
+
+| Situation | What MaxPS4 says |
+| --- | --- |
+| VPN off | The local VPN does not answer on 10.7.0.1 |
+| File is not a plist, is incomplete, or is an RPPairing file | Which keys are missing, or that the SideStore (lockdown) file is needed |
+| lockdownd refuses | The pairing file does not match this iPhone or was invalidated (passcode change, update, reset) |
+| Tunnel fails | Check the VPN and Developer Mode |
+| debugserver missing | The developer disk image is probably not mounted |
+| `vAttach` refused | `get-task-allow` missing (LiveContainer's signature under LiveContainer) |
+| A page write refused | The JIT memory was not prepared; the regions are released |
+
+## Build
+
+`scripts/build-idevice-ios.sh` builds `libidevice_ffi.a` for `aarch64-apple-ios`
+from a pinned idevice commit, with its default features, like StikDebug and
+upstream CI. `scripts/build-fexcore-app.sh` links it when present
+(`MAXPS4_WITH_IDEVICE=1`) and ships the MIT notice in
+`MaxPS4.app/ThirdPartyLicenses/`. Without the library, the bridge returns
+`-ENOTSUP` and the app shows only the StikDebug activation.
+
+## Tests
+
+- `Tests/PairingFileTest.swift`: XML and binary lockdown pairing files,
+  RPPairing and junk refused, missing keys listed, private store.
+- `Tests/PairingJITPlanTest.swift`: GDB framing and checksums, the exact
+  stream (attach, page writes, mailbox, nonce, detach), invalid requests,
+  reply evaluation, messages.
+- `Tests/FEXJITMemoryTest.cpp` (macOS, real Mach VM): self-reserved regions
+  released after an abort, a debugger refusal or a publication followed by
+  cancel.
+- `Tests/FEXJITUnsupportedHostTest.cpp`: the new ABI returns `-ENOTSUP` off iOS.
+
+## What still needs an iPhone
+
+- That debugserver accepts `vAttach` from the process it attaches to, and that
+  the pipelined stream gets through before the stop on a real device (VPN
+  extension, tunnel, window size).
+- That TXM accepts regions reserved by MaxPS4 (rather than `_M` from the
+  debugger) after the per-page writes: `maxps4_jit_prepare` must pass
+  `vm-remap`, the RW protections and the canary.
+- That linking idevice (Rust, aws-lc) into the app works at run time: no
+  missing symbol and no crash at launch.
+- Every error message in the table above, especially VPN off and DDI not
+  mounted.
+- The same under LiveContainer.
+- What happens if the connection drops while MaxPS4 is stopped. debugserver
+  should detach when its client goes away, but if it does not, MaxPS4 stays
+  frozen and has to be killed.

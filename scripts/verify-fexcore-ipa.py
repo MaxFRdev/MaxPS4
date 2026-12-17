@@ -74,6 +74,7 @@ def verify(path):
         main = ipa.read(prefix + 'MaxPS4')
         assert b'maxps4.openGameDirectory' in main, 'Game launch entry not present in compiled app'
         assert b'maxps4.activateJIT' in main, 'JIT activation entry not present in compiled app'
+        assert b'maxps4.activateJITPairing' in main, 'Pairing-file JIT activation entry not present in compiled app'
         assert b'maxps4.game.controls' in main, 'On-screen game controls missing from compiled app'
         assert b'maxps4.game.menu' in main, 'Fullscreen game menu missing from compiled app'
         runtime = ipa.read(framework + 'MaxPS4FEXRuntime')
@@ -85,7 +86,7 @@ def verify(path):
         assert all(n.startswith(('/usr/lib/', '/System/Library/')) for n in dependencies)
         assert not any('FEXCore' in n or 'LogMan' in n or 'maxps4_' in n for n in unresolved)
         required = {'_maxps4_fex_engine_' + n for n in ('open', 'initialize', 'probe', 'close', 'load_game', 'run_orbis', 'gnm_backend', 'gnm_host_consumer', 'read_memory', 'videoout_target', 'videoout_complete', 'videoout_vblank', 'pad_update', 'request_stop')}
-        required |= {'_maxps4_jit_' + n for n in ('begin', 'cancel', 'state', 'error', 'confirmation', 'launch_failed')}
+        required |= {'_maxps4_jit_' + n for n in ('begin', 'cancel', 'state', 'error', 'confirmation', 'launch_failed', 'reserve_self', 'self_abort')}
         assert required <= exports and required <= imports, 'App must actually import the FEX/session ABI'
         assert any('CreateNewContext' in name for name in exports), 'Real FEX C++ runtime absent'
         fmeta = plistlib.loads(ipa.read(framework + 'Info.plist'))

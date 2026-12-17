@@ -50,6 +50,50 @@ int main() {
         CHECK(maxps4_jit_state() == 3 && maxps4_jit_error() == EACCES);
         CHECK(maxps4_jit_cancel() == 0);
     }
+    // Pairing-file activation: MaxPS4 reserves its own RX regions.
+    {
+        uint64_t reserved[3] = {};
+        CHECK(maxps4_jit_reserve_self(1, reserved) == -EBUSY); // No pending request.
+        CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
+        CHECK(maxps4_jit_reserve_self(nonce ^ 1, reserved) == -EBUSY);
+        CHECK(maxps4_jit_reserve_self(nonce, reserved) == 0);
+        CHECK(reserved[0] && reserved[1] && reserved[2]);
+        CHECK(maxps4_jit_reserve_self(nonce, reserved) == -EBUSY); // Once per request.
+        CHECK(reserved[0] == 0);
+        CHECK(maxps4_jit_self_abort(nonce ^ 1, 0) == -EBUSY);
+        CHECK(maxps4_jit_cancel() == -EBUSY);
+        // The session failed before publication: every reservation is released.
+        CHECK(maxps4_jit_self_abort(nonce, ETIMEDOUT) == 0);
+        CHECK(maxps4_jit_state() == 3 && maxps4_jit_error() == ETIMEDOUT);
+        CHECK(maxps4_jit_prepare() == -ETIMEDOUT);
+        CHECK(maxps4_jit_cancel() == 0);
+    }
+    {
+        // Debugger rejected the request (status 2): reservations are rolled back.
+        uint64_t reserved[3] = {};
+        CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
+        CHECK(maxps4_jit_reserve_self(nonce, reserved) == 0);
+        auto* mailbox = reinterpret_cast<volatile uint64_t*>(address);
+        mailbox[1] = 2; mailbox[0] = nonce;
+        CHECK(maxps4_jit_prepare() == -EACCES);
+        for (const auto pointer : reserved) CHECK(unmapped(pointer));
+        CHECK(maxps4_jit_cancel() == 0);
+    }
+    {
+        // Published self-reserved regions go through the same validation as
+        // StikDebug's: real RX check, RW alias, canary, then cleanup by cancel.
+        uint64_t reserved[3] = {};
+        CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
+        CHECK(maxps4_jit_reserve_self(nonce, reserved) == 0);
+        auto* mailbox = reinterpret_cast<volatile uint64_t*>(address);
+        for (size_t i = 0; i < 3; ++i) mailbox[i + 2] = reserved[i];
+        mailbox[1] = 1; mailbox[0] = nonce;
+        const int status = maxps4_jit_prepare();
+        CHECK(status == 0 || status == -EACCES || status == -EFAULT);
+        CHECK(maxps4_jit_cancel() == 0);
+        for (const auto pointer : reserved) CHECK(unmapped(pointer));
+        std::printf("PASS self-reserved RX regions: abort, rejection and publication release every mapping (prepare=%d)\n", status);
+    }
     CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
     const std::array sizes {size_t{16384}, size_t{16 * 1024 * 1024}, static_cast<size_t>(page)};
     std::array<vm_address_t, 3> rx {};
