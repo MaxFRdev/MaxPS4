@@ -216,7 +216,18 @@ jobs:
           bash scripts/build-idevice-ios.sh build/idevice
           # The bridge must compile against the real header before the app build.
           xcrun -sdk iphoneos clang++ -target arm64-apple-ios18.0 -std=c++17 -Wall -Wextra -Werror \
-            -DMAXPS4_WITH_IDEVICE=1 -I build/idevice -fsyntax-only MaxPS4-iOS/Native/MaxPS4PairingJITBridge.cpp
+            -DMAXPS4_WITH_IDEVICE=1 -I build/idevice -c MaxPS4-iOS/Native/MaxPS4PairingJITBridge.cpp \
+            -o build/idevice/pairing-bridge.o
+          # idevice.h is a C header: every FFI reference must keep C linkage.
+          xcrun nm -u build/idevice/pairing-bridge.o | tee build/diagnostics/pairing-bridge-imports.txt
+          if grep -E '__Z.*(idevice|rsd_|core_device|adapter_|debug_proxy|debugserver)' build/diagnostics/pairing-bridge-imports.txt; then
+            echo "idevice symbols referenced with C++ linkage" >&2; exit 1
+          fi
+          # Each of them must be defined by the static library.
+          xcrun nm -gU build/idevice/libidevice_ffi.a 2>/dev/null | awk '{print $NF}' | sort -u > build/idevice/exports.txt
+          for symbol in $(grep -oE '_(idevice|rsd|core_device|adapter|debug_proxy|debugserver)[A-Za-z0-9_]*' build/diagnostics/pairing-bridge-imports.txt | sort -u); do
+            grep -qx "$symbol" build/idevice/exports.txt || { echo "Missing in libidevice_ffi.a: $symbol" >&2; exit 1; }
+          done
       - name: Build full Xcode application and verified re-signable IPA
         timeout-minutes: 15
         run: bash scripts/build-fexcore-app.sh build/aether-app

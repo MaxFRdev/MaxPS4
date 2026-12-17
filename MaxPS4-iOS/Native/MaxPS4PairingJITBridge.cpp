@@ -10,7 +10,15 @@
 #include <unistd.h>
 
 #if defined(MAXPS4_WITH_IDEVICE)
+// idevice.h is a plain C header (cbindgen) without __cplusplus guards: give its
+// declarations C linkage, or the linker looks for mangled C++ names.
+// System headers it uses are included first, outside the extern "C" block.
+#include <stdbool.h>
+#include <stdint.h>
+#include <sys/types.h>
+extern "C" {
 #include "idevice.h"
+}
 #endif
 
 namespace {
