@@ -224,7 +224,10 @@ jobs:
             echo "idevice symbols referenced with C++ linkage" >&2; exit 1
           fi
           # Each of them must be defined by the static library.
-          xcrun nm -gU build/idevice/libidevice_ffi.a 2>/dev/null | awk '{print $NF}' | sort -u > build/idevice/exports.txt
+          # nm can exit non-zero on some Rust archive members: keep its output, then
+          # require a real symbol list.
+          { xcrun nm -gU build/idevice/libidevice_ffi.a 2>/dev/null || true; } | awk 'NF >= 3 {print $NF}' | sort -u > build/idevice/exports.txt
+          grep -qx '_idevice_error_free' build/idevice/exports.txt || { echo "Could not list libidevice_ffi.a exports" >&2; exit 1; }
           for symbol in $(grep -oE '_(idevice|rsd|core_device|adapter|debug_proxy|debugserver)[A-Za-z0-9_]*' build/diagnostics/pairing-bridge-imports.txt | sort -u); do
             grep -qx "$symbol" build/idevice/exports.txt || { echo "Missing in libidevice_ffi.a: $symbol" >&2; exit 1; }
           done
