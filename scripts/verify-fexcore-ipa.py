@@ -69,7 +69,10 @@ def verify(path):
         # JIT activation is the in-app pairing-file path: no StikDebug handoff.
         assert 'stikdebug' not in metadata.get('LSApplicationQueriesSchemes', []), 'StikDebug scheme still declared'
         assert not any(n.endswith('/maxps4-stik.js') for n in ipa.namelist()), 'StikDebug script still shipped'
-        assert any(n.endswith('ThirdPartyLicenses/idevice-LICENSE.txt') for n in ipa.namelist()), 'idevice notice missing'
+        # idevice is linked only when scripts/build-idevice-ios.sh ran (fexcore-app.yml).
+        idevice_built = (Path(__file__).resolve().parents[1] / 'build/idevice/libidevice_ffi.a').is_file()
+        has_notice = any(n.endswith('ThirdPartyLicenses/idevice-LICENSE.txt') for n in ipa.namelist())
+        assert has_notice == idevice_built, 'idevice notice must ship exactly when idevice is linked'
         main = ipa.read(prefix + 'MaxPS4')
         assert b'maxps4.openGameDirectory' in main, 'Game launch entry not present in compiled app'
         assert b'maxps4.activateJIT' in main, 'Pairing-file JIT activation entry not present in compiled app'
