@@ -104,6 +104,8 @@ MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, 
    - Or SideStore's lockdown file, `ALTPairingFile.mobiledevicepairing`.
 4. Tap **Enable with the pairing file**. MaxPS4 freezes for about a second, then shows **JIT ready**.
 
+The pairing file is imported **once**: MaxPS4 keeps it. Importing it starts the activation right away. After that, MaxPS4 enables the JIT **by itself at every launch** (turn the VPN on first). The **Enable automatically at launch** switch on the JIT screen turns this off.
+
 If it fails, MaxPS4 says why: VPN off, invalid or outdated pairing file, RemotePairing refused, developer disk image not mounted, or debugging refused by the app's signature. The first time, iOS may ask to allow **local network** access: accept it, so MaxPS4 can find the pairing service. How it works: [docs/pairing-file-jit.md](docs/pairing-file-jit.md).
 
 ### Enabling the JIT with LiveContainer

@@ -92,6 +92,18 @@ The app looks frozen for about a second during step 4.
 Under LiveContainer, `getpid()` is LiveContainer's process: debugserver needs
 `get-task-allow` in **LiveContainer's** signature (same as with StikDebug).
 
+## Activation at launch
+
+The JIT belongs to one process, so it must be enabled at every launch. When a
+pairing file is stored, MaxPS4 runs the same activation once at launch
+(`MaxPS4PairingAutoActivation`), in the background. It runs only if the JIT
+memory is idle (`maxps4_jit_state() == 0`) and the **Activer automatiquement au
+lancement** switch is on (default on, key `maxps4.jit.autoPairing`). The launch
+activation and the button share one runner, so two activations never overlap.
+The JIT screen shows the result, and verifies the JIT when the memory was
+published. With the VPN off, the launch attempt fails quietly after the 3-second
+connection check.
+
 ## Error messages
 
 | Situation | What MaxPS4 says |

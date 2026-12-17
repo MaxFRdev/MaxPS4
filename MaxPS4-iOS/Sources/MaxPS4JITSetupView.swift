@@ -46,7 +46,9 @@ struct MaxPS4JITSetupView: View {
     @State private var detail = ""
     @State private var pairing = MaxPS4PairingFileStore.standard.load()
     @State private var importing = false
-    @State private var activating = false
+    @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
+    @AppStorage(MaxPS4PairingAutoActivation.enabledKey) private var autoActivation = true
+    private var activating: Bool { auto.running }
 
     var body: some View {
         NavigationStack {
@@ -117,9 +119,25 @@ struct MaxPS4JITSetupView: View {
             importPairingFile(result)
         }
         .onAppear {
+            if auto.running {
+                message = String(localized: "Activation automatique en cours…", bundle: .maxps4)
+            }
 #if MAXPS4_FEX_APP
-            if maxps4_jit_state() == 2 { verify() }
+            // Ready, or prepared by the activation at launch: check it now.
+            if maxps4_jit_state() == 2 || (maxps4_jit_state() == 1 && maxps4_jit_confirmation() == 1) {
+                verify()
+            } else if !auto.running, let result = auto.lastResult, !result.succeeded {
+                message = result.message
+                detail = [result.message, result.detail].filter { !$0.isEmpty }.joined(separator: "\n")
+            }
 #endif
+        }
+        .onChange(of: auto.running) { running in
+            // Same ending for the launch activation and the button.
+            guard !running, let result = auto.lastResult else { return }
+            message = result.message
+            detail = [result.message, result.detail].filter { !$0.isEmpty }.joined(separator: "\n")
+            if result.succeeded { verify() }
         }
         .onChange(of: scenePhase) { phase in
             guard phase == .active, requested else { return }
@@ -145,6 +163,8 @@ struct MaxPS4JITSetupView: View {
                 .buttonStyle(.borderedProminent).tint(.blue)
                 .disabled(!MaxPS4PairingActivation.isAvailable || checking || ready || activating)
                 .accessibilityIdentifier("maxps4.activateJITPairing")
+                Toggle("Activer automatiquement au lancement", isOn: $autoActivation)
+                    .font(.footnote).tint(.cyan)
                 DisclosureGroup("Changer de pairing file") {
                     HStack {
                         Button("Remplacer le pairing file…") { importing = true }
@@ -197,19 +217,8 @@ struct MaxPS4JITSetupView: View {
     }
     private func activateWithPairingFile() {
         guard !activating, !checking else { return }
-        activating = true
         message = String(localized: "Connexion à debugserver… MaxPS4 se fige environ une seconde pendant l’activation.", bundle: .maxps4)
-        Task {
-            let result = await withCheckedContinuation { continuation in
-                DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(returning: MaxPS4PairingActivation.run())
-                }
-            }
-            activating = false
-            message = result.message
-            detail = [result.message, result.detail].filter { !$0.isEmpty }.joined(separator: "\n")
-            if result.succeeded { verify() }
-        }
+        auto.run()
     }
     private func verify() {
         guard !checking else { return }

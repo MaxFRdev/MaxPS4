@@ -221,3 +221,5 @@
 "Aucun pairing file valide n’est importé. Importe le fichier RPPairing de StikDebug, ou celui de SideStore, depuis Fichiers." = "Nenhum arquivo de pareamento válido importado. Importe o arquivo RPPairing do StikDebug, ou o do SideStore, pelo app Arquivos.";
 "Changer de pairing file" = "Trocar o arquivo de pareamento";
 "Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations." = "Importe seu arquivo de pareamento uma única vez: o MaxPS4 o guarda para as próximas ativações.";
+"Activer automatiquement au lancement" = "Ativar automaticamente ao abrir";
+"Activation automatique en cours…" = "Ativação automática em andamento…";
