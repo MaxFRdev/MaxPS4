@@ -219,3 +219,5 @@
 "Demande JIT invalide : activation refusée." = "Solicitud de JIT no válida: activación rechazada.";
 "Mémoire JIT préparée par debugserver. Vérification du JIT…" = "Memoria JIT preparada por debugserver. Verificando el JIT…";
 "Aucun pairing file valide n’est importé. Importe le fichier RPPairing de StikDebug, ou celui de SideStore, depuis Fichiers." = "No hay ningún archivo de emparejamiento válido importado. Importa el archivo RPPairing de StikDebug, o el de SideStore, desde Archivos.";
+"Changer de pairing file" = "Cambiar de archivo de emparejamiento";
+"Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations." = "Importa tu archivo de emparejamiento una sola vez: MaxPS4 lo guarda para las próximas activaciones.";

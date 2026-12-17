@@ -129,34 +129,46 @@ struct MaxPS4JITSetupView: View {
     }
     // Primary path: MaxPS4 enables its own JIT with the pairing file.
     // StikDebug below stays available as the fallback.
+    // The pairing file is imported once and kept (Application Support): when
+    // it is there, only the activation button is shown.
     @ViewBuilder private var pairingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Label(pairing?.summary ?? String(localized: "Aucun pairing file importé", bundle: .maxps4),
-                  systemImage: pairing == nil ? "key.slash" : "key.fill")
-                .font(.footnote).foregroundStyle(.white.opacity(0.70))
-            Button {
-                activateWithPairingFile()
-            } label: {
-                Label("Activer avec le pairing file", systemImage: "bolt.badge.checkmark")
-                    .frame(maxWidth: .infinity).padding(.vertical, 8)
-            }
-            .buttonStyle(.borderedProminent).tint(.blue)
-            .disabled(pairing == nil || !MaxPS4PairingActivation.isAvailable || checking || ready || activating)
-            .accessibilityIdentifier("maxps4.activateJITPairing")
-            HStack {
+            if let pairing {
+                Label(pairing.summary, systemImage: "key.fill")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.70))
+                Button {
+                    activateWithPairingFile()
+                } label: {
+                    Label("Activer avec le pairing file", systemImage: "bolt.badge.checkmark")
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
+                }
+                .buttonStyle(.borderedProminent).tint(.blue)
+                .disabled(!MaxPS4PairingActivation.isAvailable || checking || ready || activating)
+                .accessibilityIdentifier("maxps4.activateJITPairing")
+                DisclosureGroup("Changer de pairing file") {
+                    HStack {
+                        Button("Remplacer le pairing file…") { importing = true }
+                        Spacer()
+                        Button("Supprimer", role: .destructive) {
+                            MaxPS4PairingFileStore.standard.remove()
+                            self.pairing = nil
+                        }
+                    }
+                    .padding(.top, 8)
+                    .disabled(activating)
+                }
+                .font(.footnote).tint(.cyan)
+            } else {
+                Text("Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations.")
+                    .font(.footnote).foregroundStyle(.white.opacity(0.70))
                 Button { importing = true } label: {
-                    pairing == nil ? Text("Importer le pairing file…") : Text("Remplacer le pairing file…")
+                    Label("Importer le pairing file…", systemImage: "key.fill")
+                        .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
-                .disabled(activating)
-                if pairing != nil {
-                    Spacer()
-                    Button("Supprimer", role: .destructive) {
-                        MaxPS4PairingFileStore.standard.remove()
-                        pairing = nil
-                    }.disabled(activating)
-                }
+                .buttonStyle(.borderedProminent).tint(.blue)
+                .disabled(activating || checking)
+                .accessibilityIdentifier("maxps4.activateJITPairing")
             }
-            .font(.footnote).tint(.cyan)
             if MaxPS4PairingActivation.isAvailable {
                 Text("Active d’abord LocalDevVPN ou StosVPN. L’image disque développeur doit être montée (une fois, avec StikDebug ou SideStore, jusqu’au redémarrage).")
                     .font(.caption).foregroundStyle(.white.opacity(0.55))
@@ -172,6 +184,8 @@ struct MaxPS4JITSetupView: View {
             do {
                 pairing = try MaxPS4PairingFileStore.standard.importFile(at: url)
                 message = String(localized: "Pairing file importé. Il reste privé dans MaxPS4.", bundle: .maxps4)
+                // Imported to be used: start the activation right away.
+                if MaxPS4PairingActivation.isAvailable && !ready { activateWithPairingFile() }
             } catch let failure as MaxPS4PairingFile.Failure {
                 message = failure.message
             } catch {
