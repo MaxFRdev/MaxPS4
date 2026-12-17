@@ -37,7 +37,7 @@ struct MaxPS4PlayableView: View {
                         control("Bas", bit: 8)
                     }.disabled(!session.running)
                 }
-                Text("En scène animée, le second carré avance automatiquement et change de couleur lors d’une collision. Maintenir une direction pour déplacer le carré ; Action change sa couleur. Une manette iOS connectée utilise le pavé directionnel, le stick gauche et A. Le JIT doit être activé avec le pairing file.")
+                Text("En scène animée, le second carré avance automatiquement et change de couleur lors d’une collision. Maintenir une direction pour déplacer le carré ; Action change sa couleur. Une manette iOS connectée utilise le pavé directionnel, le stick gauche et A. Le JIT doit être activé avec StikDebug.")
                     .font(.footnote)
                 ShareLink(item: session.report) { Label("Partager la preuve de l’image courante", systemImage: "square.and.arrow.up") }
             }.padding()

@@ -1,6 +1,6 @@
 # MaxPS4 — embedded FEXCore and SideStore IPA
 
-> **Historical report (PR #130, October 2026).** It describes the first FEXCore integration, before the JIT worked on iPhone. The JIT has since been enabled through StikDebug (see [docs/fexcore-stikdebug-jit.md](fexcore-stikdebug-jit.md) and the [README](../README.md#enabling-the-jit)).
+> **Historical report (PR #130, October 2026).** It describes the first FEXCore integration, before the JIT worked on iPhone. The JIT has since been enabled through StikDebug (see [docs/fexcore-stikdebug-jit.md](fexcore-stikdebug-jit.md) and the [README](../README.md#enabling-the-jit-with-livecontainer)).
 
 Branch `codex/fexcore-app-integration`, main base
 `fecb7ef15b91ae051fe7a82058f412f6f06a4b9d` (PR #129 merged).

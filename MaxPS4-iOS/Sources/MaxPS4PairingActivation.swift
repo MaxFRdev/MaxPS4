@@ -1,9 +1,9 @@
 import Foundation
 
-/// Activates MaxPS4's JIT with the imported pairing file:
+/// Activates MaxPS4's JIT with the imported pairing file, without StikDebug:
 /// MaxPS4 connects to its own iPhone's debugserver (through the loopback VPN),
 /// attaches to itself, prepares the RX regions it reserved and detaches.
-/// On success the JIT mailbox is published by debugserver itself, and
+/// On success the mailbox is published exactly as by the StikDebug script, and
 /// the usual verification (maxps4_jit_prepare + FEX probe) decides readiness.
 enum MaxPS4PairingActivation {
     struct Result: Sendable {
@@ -20,23 +20,12 @@ enum MaxPS4PairingActivation {
 #endif
     }
 
-    /// Frees prepared JIT memory so activation can run again.
-    static func release() -> String {
-#if MAXPS4_FEX_APP
-        let status = maxps4_jit_cancel()
-        return status == 0 ? String(localized: "Mémoire JIT libérée. Tu peux relancer l’activation.", bundle: .maxps4) :
-            String(localized: "Libération refusée (\(status)) : une session ou une exécution utilise encore la mémoire.", bundle: .maxps4)
-#else
-        return String(localized: "Fournisseur absent.", bundle: .maxps4)
-#endif
-    }
-
     /// Blocking: run off the main thread. This whole process is stopped by
     /// debugserver for the duration of the page preparation (about a second).
     static func run(store: MaxPS4PairingFileStore = .standard) -> Result {
 #if MAXPS4_FEX_APP
         guard isAvailable else {
-            return Result(succeeded: false, message: String(localized: "Cette version de MaxPS4 n’inclut pas l’activation par pairing file : JIT indisponible.", bundle: .maxps4), detail: "")
+            return Result(succeeded: false, message: String(localized: "Cette version de MaxPS4 n’inclut pas l’activation par pairing file. Utilise StikDebug.", bundle: .maxps4), detail: "")
         }
         guard let pairing = store.load() else {
             return Result(succeeded: false, message: String(localized: "Aucun pairing file valide n’est importé. Importe celui de SideStore depuis Fichiers.", bundle: .maxps4), detail: "")

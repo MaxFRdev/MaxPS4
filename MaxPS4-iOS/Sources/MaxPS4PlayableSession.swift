@@ -66,7 +66,7 @@ private final class MaxPS4PlayableWorker {
                 let configured = maxps4_fex_engine_configure_frame(opened,f.pixels,f.input,f.width,f.height)
                 guard configured == 0 else { throw NativeError(status: configured, detail: "Framebuffer refusé") }
                 let initialized = maxps4_fex_engine_initialize(opened)
-                guard initialized == 0 else { throw NativeError(status: initialized, detail: "JIT indisponible : activer le JIT avec le pairing file puis relancer. Exécution non tentée") }
+                guard initialized == 0 else { throw NativeError(status: initialized, detail: "JIT indisponible : activer StikDebug puis relancer. Exécution non tentée") }
                 let timer = DispatchSource.makeTimerSource(queue: MaxPS4FEXMetalExecution.queue)
                 self.timer = timer
                 timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(3))

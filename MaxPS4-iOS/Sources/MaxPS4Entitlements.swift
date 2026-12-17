@@ -33,7 +33,7 @@ enum MaxPS4Entitlements {
         [
             Item(id: "get-task-allow",
                  title: String(localized: "Débogage (JIT)", bundle: .maxps4),
-                 detail: String(localized: "Permet à MaxPS4 d’activer son JIT avec le pairing file.", bundle: .maxps4),
+                 detail: String(localized: "Permet à StikDebug d’activer le JIT.", bundle: .maxps4),
                  state: state("get-task-allow")),
             Item(id: "com.apple.developer.kernel.extended-virtual-addressing",
                  title: String(localized: "Adressage mémoire étendu", bundle: .maxps4),

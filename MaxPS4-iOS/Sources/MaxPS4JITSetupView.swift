@@ -20,7 +20,7 @@ private struct MaxPS4JITReadiness: Sendable {
             let mach = maxps4_jit_failure_mach()
             let region = maxps4_jit_failure_region()
             let mailbox = maxps4_jit_mailbox_diagnostic()
-            let liveContainer = MaxPS4JITEnvironment.isLiveContainer(environment: ProcessInfo.processInfo.environment)
+            let liveContainer = MaxPS4StikEnvironment.isLiveContainer(environment: ProcessInfo.processInfo.environment)
             let explanation = MaxPS4JITFailureDiagnostic.explanation(initializationStatus: initialized,
                 memoryState: state, isLiveContainer: liveContainer)
             return Self(ready: false, detail: "Préparation du JIT : \(initialized)\nÉtat mémoire : \(state)\nErreur mémoire : \(error)\nÉtape : \(stage)\nCode Mach : \(mach)\nRégion : \(region)\nDiagnostic mailbox : \(mailbox)\n\(explanation)")
@@ -38,9 +38,11 @@ private struct MaxPS4JITReadiness: Sendable {
 
 struct MaxPS4JITSetupView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var checking = false
+    @State private var requested = false
     @State private var ready = false
-    @State private var message = String(localized: "Active le JIT avec ton pairing file avant de lancer un jeu.", bundle: .maxps4)
+    @State private var message = String(localized: "Active le JIT avec ton pairing file, ou avec StikDebug, avant de lancer un jeu.", bundle: .maxps4)
     @State private var detail = ""
     @State private var pairing = MaxPS4PairingFileStore.standard.load()
     @State private var importing = false
@@ -60,8 +62,8 @@ struct MaxPS4JITSetupView: View {
                         pairingSection
                         DisclosureGroup("Configurer le PairingFile") {
                             VStack(alignment: .leading, spacing: 10) {
-                                Text("Dans SideStore, le pairing file s’appelle en général ALTPairingFile.mobiledevicepairing : copie-le dans Fichiers, puis importe-le ici.")
-                                Text("Active LocalDevVPN ou StosVPN, puis touche « Activer avec le pairing file ». Le JIT doit être réactivé à chaque lancement de MaxPS4.")
+                                Text("Dans StikDebug, importe le même fichier d’appairage que pour SideStore. Active aussi le VPN si StikDebug le demande.")
+                                Text("Reviens ici, touche « Activer avec StikDebug », puis attends la fin de son script avant de vérifier le JIT.")
                                 Text("Le PairingFile est propre à ton iPhone : garde-le privé et ne le joins pas aux rapports MaxPS4.")
                             }
                             .font(.footnote)
@@ -71,6 +73,22 @@ struct MaxPS4JITSetupView: View {
                         .tint(.cyan)
                         if activating { ProgressView("Activation par pairing file…").tint(.cyan) }
                         if checking { ProgressView("Vérification de l’activation…").tint(.cyan) }
+                        Button {
+                            requested = true
+                            detail = MaxPS4StikActivation.begin { result in detail = result; message = result }
+                            message = detail
+#if MAXPS4_FEX_APP
+                            // Persist the PID only when this process actually has a pending JIT request.
+                            if maxps4_jit_state() == 1 {
+                                MaxPS4JITRequestRecord.remember(pid: getpid())
+                            }
+#endif
+                        } label: {
+                            Label("Activer avec StikDebug", systemImage: "arrow.up.right.square")
+                                .frame(maxWidth: .infinity).padding(.vertical, 8)
+                        }
+                        .buttonStyle(.bordered).tint(.blue).disabled(checking || ready || activating)
+                        .accessibilityIdentifier("maxps4.activateJIT")
                         if ready {
                             Button("Revenir au jeu") { dismiss() }.buttonStyle(.bordered).tint(.cyan)
                         } else {
@@ -82,8 +100,8 @@ struct MaxPS4JITSetupView: View {
                                     Text(detail).font(.footnote.monospaced()).textSelection(.enabled)
                                     ShareLink(item: detail) { Label("Partager le rapport", systemImage: "square.and.arrow.up") }
                                     Button("Réinitialiser le JIT") {
-                                        detail = MaxPS4PairingActivation.release()
-                                        message = detail; ready = false
+                                        detail = MaxPS4StikActivation.release()
+                                        message = detail; ready = false; requested = false
                                     }.disabled(checking || activating)
                                 }.padding(.top, 12)
                             }.tint(.cyan)
@@ -91,7 +109,7 @@ struct MaxPS4JITSetupView: View {
                     }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .navigationTitle("JIT").navigationBarTitleDisplayMode(.inline)
+            .navigationTitle("JIT et StikDebug").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("Fermer") { dismiss() } }
         }
         .preferredColorScheme(.dark)
@@ -103,8 +121,14 @@ struct MaxPS4JITSetupView: View {
             if maxps4_jit_state() == 2 { verify() }
 #endif
         }
+        .onChange(of: scenePhase) { phase in
+            guard phase == .active, requested else { return }
+            detail = MaxPS4StikActivation.confirmation()
+            verify()
+        }
     }
-    // MaxPS4 enables its own JIT with the pairing file (no StikDebug).
+    // Primary path: MaxPS4 enables its own JIT with the pairing file.
+    // StikDebug below stays available as the fallback.
     @ViewBuilder private var pairingSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             Label(pairing?.summary ?? String(localized: "Aucun pairing file importé", bundle: .maxps4),
@@ -118,7 +142,7 @@ struct MaxPS4JITSetupView: View {
             }
             .buttonStyle(.borderedProminent).tint(.blue)
             .disabled(pairing == nil || !MaxPS4PairingActivation.isAvailable || checking || ready || activating)
-            .accessibilityIdentifier("maxps4.activateJIT")
+            .accessibilityIdentifier("maxps4.activateJITPairing")
             HStack {
                 Button { importing = true } label: {
                     pairing == nil ? Text("Importer le pairing file…") : Text("Remplacer le pairing file…")
@@ -137,7 +161,7 @@ struct MaxPS4JITSetupView: View {
                 Text("Active d’abord LocalDevVPN ou StosVPN. L’image disque développeur doit être montée (une fois, avec StikDebug ou SideStore, jusqu’au redémarrage).")
                     .font(.caption).foregroundStyle(.white.opacity(0.55))
             } else {
-                Text("Cette version n’inclut pas l’activation par pairing file : JIT indisponible.")
+                Text("Cette version n’inclut pas l’activation par pairing file : utilise StikDebug.")
                     .font(.caption).foregroundStyle(.white.opacity(0.55))
             }
         }
@@ -192,7 +216,7 @@ struct MaxPS4JITSetupView: View {
                 detail += "\n" + cause
             }
 #endif
-            message = ready ? String(localized: "L’activation est vérifiée. Tu peux lancer ton jeu.", bundle: .maxps4) : String(localized: "Le JIT n’est pas encore prêt. Consulte les détails de l’activation, puis réessaie.", bundle: .maxps4)
+            message = ready ? String(localized: "L’activation est vérifiée. Tu peux lancer ton jeu.", bundle: .maxps4) : String(localized: "Le JIT n’est pas encore prêt. Termine l’activation dans StikDebug, puis réessaie.", bundle: .maxps4)
         }
     }
 }

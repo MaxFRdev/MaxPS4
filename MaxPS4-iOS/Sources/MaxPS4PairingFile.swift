@@ -1,7 +1,7 @@
 import Foundation
 
 /// A lockdown pairing record (`.mobiledevicepairing` / `.plist`), the file
-/// SideStore uses. Only checked here; idevice parses the
+/// SideStore and StikDebug import. Only checked here; idevice parses the
 /// certificates and keys when connecting. Never logged, never shared.
 struct MaxPS4PairingFile: Equatable {
     enum Failure: Error, Equatable {

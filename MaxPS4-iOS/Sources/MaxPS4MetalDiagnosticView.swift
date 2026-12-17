@@ -217,7 +217,7 @@ struct MaxPS4MetalDiagnosticView: View {
                                 .accessibilityIdentifier("maxps4.fexMetalExecute")
                             Button("Recentrer") { invalidateCPU(); cpuState.reset(); cpuStatus = "Recentré — aucun résultat CPU appliqué" }
                             Text(cpuStatus).accessibilityIdentifier("maxps4.fexMetalStatus")
-                            Text("JIT activé avec le pairing file requis sur iPhone. Aucun jeu PS4 ni GPU PS4 n’est exécuté.")
+                            Text("JIT autorisé via StikDebug requis sur iPhone. Aucun jeu PS4 ni GPU PS4 n’est exécuté.")
                         }
                         Button(running ? "Arrêter le rendu" : "Démarrer le rendu") {
                             running.toggle()

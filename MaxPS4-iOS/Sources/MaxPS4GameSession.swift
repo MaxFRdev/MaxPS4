@@ -543,7 +543,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
             guard graphics == 0 else { throw failure("Backend Metal", graphics) }
             progress(String(localized: "Initialisation du JIT…", bundle: .maxps4))
             let initialized = maxps4_fex_engine_initialize(opened)
-            guard initialized == 0 else { throw failure(String(localized: "Activer le JIT avec le pairing file puis réessayer", bundle: .maxps4), initialized) }
+            guard initialized == 0 else { throw failure(String(localized: "Activer le JIT avec StikDebug puis réessayer", bundle: .maxps4), initialized) }
             let listing = Self.listing(of: [url] + (update.map { [$0] } ?? []))
             lock.lock()
             bridge = metal; ready = !stopped
@@ -624,7 +624,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
     @Published private(set) var source: MaxPS4GameSource?
     @Published private(set) var running = false
     @Published private(set) var hasPresented = false
-    @Published private(set) var report = String(localized: "Activer le JIT avec le pairing file avant de lancer le jeu.", bundle: .maxps4)
+    @Published private(set) var report = String(localized: "Activer le JIT avec StikDebug avant de lancer le jeu.", bundle: .maxps4)
     @Published private(set) var heartbeat = ""
     @Published private(set) var outcome = MaxPS4GameSource.Outcome()
     private var worker: MaxPS4GameSource?

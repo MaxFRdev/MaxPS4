@@ -3,10 +3,11 @@ import UniformTypeIdentifiers
 
 struct MaxPS4FEXDiagnosticView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var running = false
     @State private var report: MaxPS4FEXDiagnostic?
     @State private var activationMessage: String?
-    @State private var activating = false
+    @State private var activationRequested = false
     @State private var importingELF = false
     @State private var importingOrbisDirectory = false
     @State private var importedReport: String?
@@ -37,7 +38,7 @@ struct MaxPS4FEXDiagnosticView: View {
                         Label("JIT non testé sur cet appareil", systemImage: "questionmark.shield")
                             .foregroundStyle(.secondary)
                     }
-                    Text("Activer avec le pairing file, puis tester FEXCore. Le test vérifie les permissions RX/RW et l’exécution x86-64. Une préparation de la mémoire seule ne valide pas le JIT.")
+                    Text("Activer avec StikDebug, attendre la fin de son script et son détachement, puis tester FEXCore. Le test vérifie les permissions RX/RW et l’exécution x86-64. Une confirmation de script seule ne valide pas le JIT.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                     Text("Test x86-64 : 40 + 2").font(.headline)
@@ -89,7 +90,7 @@ struct MaxPS4FEXDiagnosticView: View {
                     .buttonStyle(.borderedProminent)
                     .disabled(running)
                     .accessibilityIdentifier("maxps4-guest-threads-test")
-                    Text("Deux images x86-64 intégrées, en mode général : deux threads qui doivent tourner en même temps, puis un mutex avec une variable de condition. Activer le JIT avec le pairing file d’abord.")
+                    Text("Deux images x86-64 intégrées, en mode général : deux threads qui doivent tourner en même temps, puis un mutex avec une variable de condition. Activer le JIT avec StikDebug d’abord.")
                         .font(.footnote)
                     if let guestThreadsReport {
                         Text(guestThreadsReport).font(.system(.body, design: .monospaced))
@@ -116,25 +117,20 @@ struct MaxPS4FEXDiagnosticView: View {
                         Text(importedReport).font(.system(.body, design: .monospaced))
                             .textSelection(.enabled)
                     }
-                    Button("Activer avec le pairing file") {
+                    Button("Activer avec StikDebug") {
                         report = nil
-                        activating = true
-                        Task {
-                            let result = await withCheckedContinuation { continuation in
-                                DispatchQueue.global(qos: .userInitiated).async {
-                                    continuation.resume(returning: MaxPS4PairingActivation.run())
-                                }
-                            }
-                            activating = false
-                            activationMessage = [result.message, result.detail].filter { !$0.isEmpty }.joined(separator: "\n")
+                        activationRequested = true
+                        activationMessage = MaxPS4StikActivation.begin { message in
+                            activationMessage = message
                         }
                     }
-                    .disabled(running || activating || !MaxPS4PairingActivation.isAvailable)
+                    .disabled(running)
                     Button("Libérer la mémoire JIT") {
-                        activationMessage = MaxPS4PairingActivation.release()
+                        activationMessage = MaxPS4StikActivation.release()
                         report = nil
+                        activationRequested = false
                     }
-                    .disabled(running || activating)
+                    .disabled(running)
                     if let activationMessage { Text(activationMessage).font(.footnote) }
                     if running { ProgressView() }
                     if let report {
@@ -196,6 +192,11 @@ struct MaxPS4FEXDiagnosticView: View {
                 }
             }
             .navigationTitle("Diagnostic FEXCore")
+            .onChange(of: scenePhase) { phase in
+                if phase == .active && activationRequested {
+                    activationMessage = MaxPS4StikActivation.confirmation()
+                }
+            }
             .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Fermer") { dismiss() } } }
         }
     }

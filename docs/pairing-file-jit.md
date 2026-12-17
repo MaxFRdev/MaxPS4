@@ -1,10 +1,9 @@
 # Enabling the JIT with a pairing file (no StikDebug)
 
-MaxPS4 enables its own JIT with the same pairing file SideStore uses. It
+MaxPS4 can enable its own JIT with the same pairing file SideStore uses. It
 connects to its own iPhone's `debugserver`, attaches to itself, prepares the
-memory FEXCore needs and detaches. This is the only activation method: the
-former StikDebug handoff (URL, script, `stikdebug` scheme) has been removed
-(history in [fexcore-stikdebug-jit.md](fexcore-stikdebug-jit.md)).
+memory FEXCore needs and detaches. StikDebug stays available as a fallback
+(see [fexcore-stikdebug-jit.md](fexcore-stikdebug-jit.md)).
 
 > **Status:** builds in CI and passes host tests. **Not yet validated on an
 > iPhone.** See [What still needs an iPhone](#what-still-needs-an-iphone).
@@ -26,8 +25,9 @@ library (MIT):
    writes one byte (`M<addr>,1:69`) per 16 KiB page.
 5. Detach with `D`.
 
-MaxPS4's former StikDebug script allocated three RX regions with `_M`,
-prepared them and published their addresses in a process-local mailbox. `maxps4_jit_prepare()` then validates them, makes RW
+MaxPS4's StikDebug script (`Resources/JIT/maxps4-stik.js`) allocates three RX
+regions with `_M`, prepares them and publishes their addresses in a
+process-local mailbox. `maxps4_jit_prepare()` then validates them, makes RW
 aliases and runs a native canary.
 
 ## The difference: MaxPS4 is the debugged process
@@ -53,7 +53,7 @@ So MaxPS4 decides everything **before** attaching:
 5. MaxPS4 reads the replies: a stop packet, then `OK` for every write and for
    `D`. Any other reply releases the regions (`maxps4_jit_self_abort`), even if
    the mailbox was written. Then the usual check runs (`maxps4_jit_prepare` +
-   FEX probe), with the same mailbox checks as the former StikDebug script.
+   FEX probe), exactly as after StikDebug.
 
 The app looks frozen for about a second during step 4.
 
@@ -61,8 +61,8 @@ The app looks frozen for about a second during step 4.
 
 1. In SideStore, make sure the pairing file works (SideStore refreshes apps).
    Copy it to Files: usually `ALTPairingFile.mobiledevicepairing`.
-2. Mount the developer disk image once, with a tool such as StikDebug or
-   SideStore. It stays mounted until the iPhone restarts.
+2. Mount the developer disk image once, with StikDebug or SideStore. It stays
+   mounted until the iPhone restarts.
 3. Turn on LocalDevVPN or StosVPN.
 4. In MaxPS4: **JIT** → **Import the pairing file…** → pick the file. MaxPS4
    checks it and keeps a private copy in Application Support. That copy is not
@@ -71,7 +71,7 @@ The app looks frozen for about a second during step 4.
    **JIT ready**.
 
 Under LiveContainer, `getpid()` is LiveContainer's process: debugserver needs
-`get-task-allow` in **LiveContainer's** signature.
+`get-task-allow` in **LiveContainer's** signature (same as with StikDebug).
 
 ## Error messages
 
@@ -92,7 +92,7 @@ from a pinned idevice commit, with its default features, like StikDebug and
 upstream CI. `scripts/build-fexcore-app.sh` links it when present
 (`MAXPS4_WITH_IDEVICE=1`) and ships the MIT notice in
 `MaxPS4.app/ThirdPartyLicenses/`. Without the library, the bridge returns
-`-ENOTSUP` and the app reports that the JIT is unavailable.
+`-ENOTSUP` and the app shows only the StikDebug activation.
 
 ## Tests
 
@@ -105,7 +105,6 @@ upstream CI. `scripts/build-fexcore-app.sh` links it when present
   released after an abort, a debugger refusal or a publication followed by
   cancel.
 - `Tests/FEXJITUnsupportedHostTest.cpp`: the new ABI returns `-ENOTSUP` off iOS.
-- `Tests/JITEnvironmentTest.swift`: LiveContainer detection and EACCES explanations.
 
 ## What still needs an iPhone
 

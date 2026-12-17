@@ -66,16 +66,20 @@ def verify(path):
         assert metadata.get('MaxPS4AppIconSourceSHA256') == expected_icon_hash, (
             'IPA icon provenance does not match the tracked MaxPS4ExactIcon.png'
         )
-        # JIT activation is the in-app pairing-file path: no StikDebug handoff.
-        assert 'stikdebug' not in metadata.get('LSApplicationQueriesSchemes', []), 'StikDebug scheme still declared'
-        assert not any(n.endswith('/maxps4-stik.js') for n in ipa.namelist()), 'StikDebug script still shipped'
+        # StikDebug fallback: scheme and fixed script still ship.
+        assert 'stikdebug' in metadata.get('LSApplicationQueriesSchemes', []), 'StikDebug scheme missing'
+        scripts = [n for n in ipa.namelist() if n.startswith(prefix) and n.endswith('/maxps4-stik.js')]
+        assert len(scripts) == 1, 'Fixed StikDebug adapter missing'
+        assert b'prepare_memory_region' in ipa.read(scripts[0])
+        assert ipa.read(scripts[0]) == (Path(__file__).resolve().parents[1] / 'MaxPS4-iOS/Resources/JIT/maxps4-stik.js').read_bytes()
         # idevice is linked only when scripts/build-idevice-ios.sh ran (fexcore-app.yml).
         idevice_built = (Path(__file__).resolve().parents[1] / 'build/idevice/libidevice_ffi.a').is_file()
         has_notice = any(n.endswith('ThirdPartyLicenses/idevice-LICENSE.txt') for n in ipa.namelist())
         assert has_notice == idevice_built, 'idevice notice must ship exactly when idevice is linked'
         main = ipa.read(prefix + 'MaxPS4')
         assert b'maxps4.openGameDirectory' in main, 'Game launch entry not present in compiled app'
-        assert b'maxps4.activateJIT' in main, 'Pairing-file JIT activation entry not present in compiled app'
+        assert b'maxps4.activateJIT' in main, 'JIT activation entry not present in compiled app'
+        assert b'maxps4.activateJITPairing' in main, 'Pairing-file JIT activation entry not present in compiled app'
         assert b'maxps4.game.controls' in main, 'On-screen game controls missing from compiled app'
         assert b'maxps4.game.menu' in main, 'Fullscreen game menu missing from compiled app'
         runtime = ipa.read(framework + 'MaxPS4FEXRuntime')
@@ -87,7 +91,7 @@ def verify(path):
         assert all(n.startswith(('/usr/lib/', '/System/Library/')) for n in dependencies)
         assert not any('FEXCore' in n or 'LogMan' in n or 'maxps4_' in n for n in unresolved)
         required = {'_maxps4_fex_engine_' + n for n in ('open', 'initialize', 'probe', 'close', 'load_game', 'run_orbis', 'gnm_backend', 'gnm_host_consumer', 'read_memory', 'videoout_target', 'videoout_complete', 'videoout_vblank', 'pad_update', 'request_stop')}
-        required |= {'_maxps4_jit_' + n for n in ('begin', 'cancel', 'state', 'error', 'reserve_self', 'self_abort')}
+        required |= {'_maxps4_jit_' + n for n in ('begin', 'cancel', 'state', 'error', 'confirmation', 'launch_failed', 'reserve_self', 'self_abort')}
         assert required <= exports and required <= imports, 'App must actually import the FEX/session ABI'
         assert any('CreateNewContext' in name for name in exports), 'Real FEX C++ runtime absent'
         fmeta = plistlib.loads(ipa.read(framework + 'Info.plist'))

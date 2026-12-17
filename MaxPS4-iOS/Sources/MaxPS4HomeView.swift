@@ -244,7 +244,7 @@ struct MaxPS4HomeView: View {
                 }
                 .padding(18).frame(maxWidth: .infinity, alignment: .leading)
                 .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 22))
-                secondaryAction(icon: "bolt.fill", title: "JIT", subtitle: "Activation et état de préparation") {
+                secondaryAction(icon: "bolt.fill", title: "JIT et StikDebug", subtitle: "Activation et état de préparation") {
                     showingJIT = true
                 }
                 entitlementStatus
