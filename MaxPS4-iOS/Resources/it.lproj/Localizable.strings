@@ -214,8 +214,8 @@
 "Import annulé : %@" = "Importazione annullata: %@";
 "Connexion à debugserver… MaxPS4 se fige environ une seconde pendant l’activation." = "Connessione a debugserver… MaxPS4 si blocca per circa un secondo durante l’attivazione.";
 "Cette version de MaxPS4 n’inclut pas l’activation par pairing file. Utilise StikDebug." = "Questa versione di MaxPS4 non include l’attivazione con file di abbinamento. Usa StikDebug.";
-"Aucun pairing file valide n’est importé. Importe celui de SideStore depuis Fichiers." = "Nessun file di abbinamento valido importato. Importa quello di SideStore da File.";
 "Une activation JIT est déjà en cours ou prête (%d). Vérifie l’activation, ou réinitialise le JIT." = "Un’attivazione JIT è già in corso o pronta (%d). Verifica l’attivazione o reimposta il JIT.";
 "iOS refuse de réserver la mémoire JIT (%d)." = "iOS rifiuta di riservare la memoria JIT (%d).";
 "Demande JIT invalide : activation refusée." = "Richiesta JIT non valida: attivazione rifiutata.";
 "Mémoire JIT préparée par debugserver. Vérification du JIT…" = "Memoria JIT preparata da debugserver. Verifica del JIT…";
+"Aucun pairing file valide n’est importé. Importe le fichier RPPairing de StikDebug, ou celui de SideStore, depuis Fichiers." = "Nessun file di abbinamento valido importato. Importa il file RPPairing di StikDebug, o quello di SideStore, da File.";

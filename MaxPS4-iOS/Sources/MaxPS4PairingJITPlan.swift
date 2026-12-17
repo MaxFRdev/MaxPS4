@@ -28,6 +28,7 @@ enum MaxPS4GDBPacket {
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078
+    static let remotePairingFallbackPort: UInt16 = 49152 // When Bonjour finds nothing.
     static let preparationStride: UInt64 = 16384
     static let preparationByte = "69"
 
@@ -100,8 +101,8 @@ struct MaxPS4PairingJITPlan: Equatable {
 
 /// User-facing explanations for each failure, kept pure for tests.
 enum MaxPS4PairingJITMessage {
-    static func vpnUnreachable(status: Int32) -> String {
-        "Le VPN local ne répond pas (10.7.0.1, erreur \(-status)). Active LocalDevVPN ou StosVPN, puis réessaie. Sans ce VPN, MaxPS4 ne peut pas joindre les services de l’iPhone."
+    static func vpnUnreachable(status: Int32, port: UInt16 = MaxPS4PairingJITPlan.lockdownPort) -> String {
+        "Le VPN local ne répond pas (10.7.0.1:\(port), erreur \(-status)). Active LocalDevVPN ou StosVPN, puis réessaie. Sans ce VPN, MaxPS4 ne peut pas joindre les services de l’iPhone."
     }
 
     static func connection(stage: Int32, detail: String) -> String {
@@ -113,6 +114,8 @@ enum MaxPS4PairingJITMessage {
             reason = "lockdownd refuse la connexion. Le pairing file ne correspond pas à cet iPhone, ou il a été invalidé (code modifié, mise à jour iOS, réinitialisation). Régénère-le, puis réimporte-le."
         case 4, 5:
             reason = "Le tunnel vers l’iPhone n’a pas pu s’ouvrir. Vérifie que le VPN est actif et que le Mode développeur est activé."
+        case 10:
+            reason = "L’appairage RemotePairing est refusé. Le fichier RPPairing ne correspond pas à cet iPhone, ou l’iPhone l’a oublié (code modifié, mise à jour, réinitialisation). Refais l’appairage dans StikDebug, réexporte le fichier, puis réimporte-le."
         case 6:
             reason = "Le service debugserver est indisponible. L’image disque développeur (DDI) n’est sans doute pas montée : monte-la une fois avec StikDebug ou SideStore (elle reste montée jusqu’au redémarrage), puis réessaie."
         default:

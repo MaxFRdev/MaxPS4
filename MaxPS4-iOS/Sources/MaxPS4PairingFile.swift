@@ -1,15 +1,23 @@
 import Foundation
 
-/// A lockdown pairing record (`.mobiledevicepairing` / `.plist`), the file
-/// SideStore and StikDebug import. Only checked here; idevice parses the
-/// certificates and keys when connecting. Never logged, never shared.
+/// A pairing file MaxPS4 can connect with. Two formats:
+/// - lockdown (`.mobiledevicepairing` / `.plist`), the file SideStore uses;
+/// - RemotePairing (RPPairing, `.plist`), the file recent StikDebug uses: an
+///   Ed25519 host key pair and an identifier, for the iOS 17+ RemotePairing
+///   tunnel. This is the path that works on recent iOS.
+/// Only checked here; idevice parses the keys when connecting. Never logged.
 struct MaxPS4PairingFile: Equatable {
+    enum Kind: Int32, Equatable {
+        case lockdown = 0
+        case remotePairing = 1
+    }
+
     enum Failure: Error, Equatable {
         case empty
         case tooLarge
         case notPropertyList
-        case remotePairing
         case missing([String])
+        case invalidRemotePairing([String])
 
         var message: String {
             switch self {
@@ -18,11 +26,11 @@ struct MaxPS4PairingFile: Equatable {
             case .tooLarge:
                 return "Ce fichier est trop gros pour être un pairing file."
             case .notPropertyList:
-                return "Ce fichier n’est pas un pairing file (plist illisible). Choisis le fichier .mobiledevicepairing ou .plist utilisé par SideStore."
-            case .remotePairing:
-                return "Ce fichier est un appairage RemotePairing (RPPairing). MaxPS4 a besoin du pairing file lockdown classique, celui de SideStore (.mobiledevicepairing)."
+                return "Ce fichier n’est pas un pairing file (plist illisible). Choisis le fichier RPPairing de StikDebug, ou le .mobiledevicepairing de SideStore."
             case .missing(let keys):
                 return "Pairing file incomplet : il manque " + keys.joined(separator: ", ") + ". Régénère-le avec SideStore ou iloader."
+            case .invalidRemotePairing(let keys):
+                return "Pairing file RPPairing invalide (" + keys.joined(separator: ", ") + "). Réexporte-le depuis StikDebug, ou refais l’appairage."
             }
         }
     }
@@ -31,8 +39,10 @@ struct MaxPS4PairingFile: Equatable {
     static let dataKeys = ["DeviceCertificate", "HostCertificate", "HostPrivateKey",
                            "RootCertificate", "RootPrivateKey"]
     static let stringKeys = ["HostID", "SystemBUID", "WiFiMACAddress"]
+    static let remotePairingKeys = ["public_key", "private_key", "identifier"]
 
     let data: Data
+    let kind: Kind
     let hostID: String
     let udid: String?
 
@@ -43,9 +53,8 @@ struct MaxPS4PairingFile: Equatable {
         guard let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
               let dictionary = plist as? [String: Any] else { throw Failure.notPropertyList }
         let isLockdown = dataKeys.contains { dictionary[$0] != nil } || dictionary["HostID"] != nil
-        if !isLockdown, dictionary["public_key"] != nil || dictionary["private_key"] != nil
-            || dictionary["remote_unlock_host_key"] != nil || dictionary["identifier"] != nil {
-            throw Failure.remotePairing
+        if !isLockdown, remotePairingKeys.contains(where: { dictionary[$0] != nil }) {
+            return try parseRemotePairing(data, dictionary)
         }
         var missing: [String] = []
         for key in dataKeys {
@@ -56,12 +65,25 @@ struct MaxPS4PairingFile: Equatable {
                   !value.trimmingCharacters(in: .whitespaces).isEmpty else { missing.append(key); continue }
         }
         guard missing.isEmpty else { throw Failure.missing(missing) }
-        return MaxPS4PairingFile(data: data, hostID: dictionary["HostID"] as! String,
+        return MaxPS4PairingFile(data: data, kind: .lockdown, hostID: dictionary["HostID"] as! String,
                                  udid: dictionary["UDID"] as? String)
     }
 
-    /// Short, non-secret label for the UI: the device UDID's last characters.
+    // Same rules as idevice's RpPairingFile::from_bytes: 32-byte Ed25519 keys.
+    private static func parseRemotePairing(_ data: Data, _ dictionary: [String: Any]) throws -> MaxPS4PairingFile {
+        var invalid: [String] = []
+        for key in ["public_key", "private_key"] {
+            guard let value = dictionary[key] as? Data, value.count == 32 else { invalid.append(key); continue }
+        }
+        let identifier = (dictionary["identifier"] as? String)?.trimmingCharacters(in: .whitespaces) ?? ""
+        if identifier.isEmpty { invalid.append("identifier") }
+        guard invalid.isEmpty else { throw Failure.invalidRemotePairing(invalid) }
+        return MaxPS4PairingFile(data: data, kind: .remotePairing, hostID: identifier, udid: nil)
+    }
+
+    /// Short, non-secret label for the UI.
     var summary: String {
+        if kind == .remotePairing { return "Pairing file RPPairing importé" }
         guard let udid, udid.count >= 6 else { return "Pairing file importé" }
         return "Pairing file de l’appareil …" + udid.suffix(6)
     }

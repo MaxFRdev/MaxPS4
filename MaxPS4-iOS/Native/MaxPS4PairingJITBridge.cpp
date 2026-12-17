@@ -74,6 +74,7 @@ namespace {
 // Owns every idevice handle of one activation; frees in reverse order.
 struct Session {
     IdevicePairingFile *pairing = nullptr;      // Consumed by the provider.
+    RpPairingFileHandle *remote = nullptr;      // Borrowed by the RPPairing tunnel.
     IdeviceProviderHandle *provider = nullptr;
     CoreDeviceProxyHandle *proxy = nullptr;     // Consumed by the adapter.
     AdapterHandle *adapter = nullptr;
@@ -87,6 +88,7 @@ struct Session {
         if (proxy) core_device_proxy_free(proxy);
         if (provider) idevice_provider_free(provider);
         if (pairing) idevice_pairing_file_free(pairing);
+        if (remote) rp_pairing_file_free(remote);
     }
 };
 // Turn an idevice error into a negative status and a readable message.
@@ -108,7 +110,7 @@ int32_t fail(IdeviceFfiError *error, int32_t stage_value, int32_t *stage,
 
 extern "C" int32_t maxps4_pairing_jit_available(void) { return 1; }
 
-extern "C" int32_t maxps4_pairing_jit_run(const uint8_t *pairing, size_t pairing_length,
+extern "C" int32_t maxps4_pairing_jit_run(int32_t kind, const uint8_t *pairing, size_t pairing_length,
                                           const char *host, uint16_t port,
                                           const uint8_t *stream, size_t stream_length,
                                           uint32_t replies, char *out, size_t out_length,
@@ -116,9 +118,22 @@ extern "C" int32_t maxps4_pairing_jit_run(const uint8_t *pairing, size_t pairing
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;
     copy_out(out, out_length, "");
     sockaddr_in address;
-    if (!pairing || !pairing_length || !stream || !stream_length || !replies ||
+    if (!pairing || !pairing_length || !stream || !stream_length || !replies || port == 0 ||
+        (kind != MAXPS4_PAIRING_KIND_LOCKDOWN && kind != MAXPS4_PAIRING_KIND_REMOTE_PAIRING) ||
         !parse_ipv4(host, port, address)) return -EINVAL;
     Session session;
+    if (kind == MAXPS4_PAIRING_KIND_REMOTE_PAIRING) {
+        if (auto *error = rp_pairing_file_from_bytes(pairing, pairing_length, &session.remote))
+            return fail(error, MAXPS4_PAIRING_STAGE_PAIRING_FILE, stage, out, out_length, "RPPairing file");
+        // Pair-verify with the stored host key, then the userspace TCP tunnel
+        // and RSD handshake, in one call. No PIN: an existing pairing only.
+        if (auto *error = tunnel_create_rppairing(reinterpret_cast<const idevice_sockaddr *>(&address),
+                                                  sizeof(address), "MaxPS4", session.remote, nullptr, nullptr,
+                                                  &session.adapter, &session.handshake))
+            return fail(error, MAXPS4_PAIRING_STAGE_REMOTE_PAIRING, stage, out, out_length, "RemotePairing");
+        if (!session.adapter || !session.handshake)
+            return fail(nullptr, MAXPS4_PAIRING_STAGE_REMOTE_PAIRING, stage, out, out_length, "RemotePairing: incomplete tunnel");
+    } else {
     if (auto *error = idevice_pairing_file_from_bytes(pairing, pairing_length, &session.pairing))
         return fail(error, MAXPS4_PAIRING_STAGE_PAIRING_FILE, stage, out, out_length, "pairing file");
     if (auto *error = idevice_tcp_provider_new(reinterpret_cast<const idevice_sockaddr *>(&address),
@@ -140,6 +155,7 @@ extern "C" int32_t maxps4_pairing_jit_run(const uint8_t *pairing, size_t pairing
         session.stream = nullptr; // Consumed by the handshake, even on failure.
         if (auto *error = rsd_handshake_new(socket, &session.handshake))
             return fail(error, MAXPS4_PAIRING_STAGE_RSD, stage, out, out_length, "RSD handshake");
+    }
     }
     if (auto *error = debug_proxy_connect_rsd(session.adapter, session.handshake, &session.debug))
         return fail(error, MAXPS4_PAIRING_STAGE_DEBUGSERVER, stage, out, out_length, "debugserver");
@@ -181,7 +197,7 @@ extern "C" int32_t maxps4_pairing_jit_run(const uint8_t *pairing, size_t pairing
 }
 #else
 extern "C" int32_t maxps4_pairing_jit_available(void) { return 0; }
-extern "C" int32_t maxps4_pairing_jit_run(const uint8_t *, size_t, const char *, uint16_t,
+extern "C" int32_t maxps4_pairing_jit_run(int32_t, const uint8_t *, size_t, const char *, uint16_t,
                                           const uint8_t *, size_t, uint32_t, char *out,
                                           size_t out_length, int32_t *stage) {
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;

@@ -76,6 +76,9 @@ struct PairingJITPlanTest {
         precondition(MaxPS4PairingJITMessage.connection(stage: 6, detail: "x").contains("DDI"))
         precondition(MaxPS4PairingJITMessage.connection(stage: 6, detail: "x").hasSuffix("Détail : x"))
         precondition(MaxPS4PairingJITMessage.connection(stage: 4, detail: "").contains("VPN"))
+        precondition(MaxPS4PairingJITMessage.connection(stage: 10, detail: "").contains("RPPairing"))
+        precondition(MaxPS4PairingJITMessage.vpnUnreachable(status: -61, port: 49152).contains("10.7.0.1:49152"))
+        precondition(MaxPS4PairingJITPlan.remotePairingFallbackPort == 49152)
         print("PASS pairing JIT plan: GDB framing, attach/prepare/publish/detach stream, invalid requests refused, replies and failures explained")
     }
 }

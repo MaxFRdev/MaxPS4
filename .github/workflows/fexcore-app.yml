@@ -220,7 +220,7 @@ jobs:
             -o build/idevice/pairing-bridge.o
           # idevice.h is a C header: every FFI reference must keep C linkage.
           xcrun nm -u build/idevice/pairing-bridge.o | tee build/diagnostics/pairing-bridge-imports.txt
-          if grep -E '__Z.*(idevice|rsd_|core_device|adapter_|debug_proxy|debugserver)' build/diagnostics/pairing-bridge-imports.txt; then
+          if grep -E '__Z.*(idevice|rsd_|rp_pairing|tunnel_create|core_device|adapter_|debug_proxy|debugserver)' build/diagnostics/pairing-bridge-imports.txt; then
             echo "idevice symbols referenced with C++ linkage" >&2; exit 1
           fi
       - name: Build full Xcode application and verified re-signable IPA

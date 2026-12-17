@@ -43,10 +43,22 @@ struct PairingFileTest {
         precondition(failure(Data("not a plist".utf8)) == .notPropertyList)
         let array = try! PropertyListSerialization.data(fromPropertyList: ["a", "b"], format: .xml, options: 0)
         precondition(failure(array) == .notPropertyList)
-        // RemotePairing (RPPairing) files are recognised and explained.
-        let rp = plist(["public_key": Data([1]), "private_key": Data([2]), "identifier": "host"])
-        precondition(failure(rp) == .remotePairing)
-        precondition(MaxPS4PairingFile.Failure.remotePairing.message.contains("SideStore"))
+        // RemotePairing (RPPairing) files, as recent StikDebug writes them.
+        let rpKeys: [String: Any] = ["public_key": Data(repeating: 1, count: 32),
+                                     "private_key": Data(repeating: 2, count: 32),
+                                     "identifier": "8F2C1E7A-0000-4000-8000-000000000003",
+                                     "alt_irk": Data(repeating: 3, count: 16)]
+        for format in [PropertyListSerialization.PropertyListFormat.xml, .binary] {
+            let rp = try! MaxPS4PairingFile.parse(plist(rpKeys, format: format))
+            precondition(rp.kind == .remotePairing && rp.kind.rawValue == 1 && rp.udid == nil)
+            precondition(rp.summary.contains("RPPairing"))
+        }
+        precondition(try! MaxPS4PairingFile.parse(plist(complete())).kind == .lockdown)
+        var shortKey = rpKeys; shortKey["public_key"] = Data([1, 2, 3])
+        precondition(failure(plist(shortKey)) == .invalidRemotePairing(["public_key"]))
+        var noIdentifier = rpKeys; noIdentifier["identifier"] = nil; noIdentifier["private_key"] = "text"
+        precondition(failure(plist(noIdentifier)) == .invalidRemotePairing(["private_key", "identifier"]))
+        precondition(MaxPS4PairingFile.Failure.invalidRemotePairing(["identifier"]).message.contains("StikDebug"))
         // Missing keys are listed; empty values and wrong types count as missing.
         var broken = complete()
         broken["HostPrivateKey"] = nil
@@ -75,6 +87,6 @@ struct PairingFileTest {
         precondition(store.load()?.hostID == "OTHER-HOST")
         store.remove()
         precondition(store.load() == nil)
-        print("PASS pairing file: XML/binary lockdown records accepted, RPPairing/garbage/incomplete refused with clear messages, private store keeps the last valid file")
+        print("PASS pairing file: XML/binary lockdown and RPPairing files accepted, garbage/incomplete/invalid RPPairing refused with clear messages, private store keeps the last valid file")
     }
 }

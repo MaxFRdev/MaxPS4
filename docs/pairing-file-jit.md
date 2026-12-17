@@ -30,6 +30,25 @@ regions with `_M`, prepares them and publishes their addresses in a
 process-local mailbox. `maxps4_jit_prepare()` then validates them, makes RW
 aliases and runs a native canary.
 
+## Two pairing file formats
+
+- **RPPairing** (recent StikDebug, `pairingFile.plist`): `public_key` and
+  `private_key` (32-byte Ed25519 keys) and `identifier`. MaxPS4 finds the
+  iPhone's RemotePairing service port with Bonjour (`_remotepairing._tcp`,
+  preferring the loopback interface). If Bonjour finds nothing within 4
+  seconds, it uses 49152. MaxPS4 then calls `tunnel_create_rppairing` on
+  `10.7.0.1:<port>`: pair-verify with the stored key, userspace TCP tunnel and
+  RSD in one step. This is the path recent StikDebug uses, and the one to use on
+  recent iOS.
+- **Lockdown** (SideStore, `.mobiledevicepairing`): `lockdownd` at
+  `10.7.0.1:62078`, then `CoreDeviceProxy` and RSD, as described above.
+
+Both end at the same debugserver connection. MaxPS4 detects the format when the
+file is imported. The app's Info.plist declares `_remotepairing._tcp` in
+`NSBonjourServices`, with a local-network usage text. Under LiveContainer,
+LiveContainer's Info.plist applies, so Bonjour may fail and the fallback port is
+used.
+
 ## The difference: MaxPS4 is the debugged process
 
 `vAttach` stops **every thread** of the target, and here the target is MaxPS4.
@@ -78,7 +97,8 @@ Under LiveContainer, `getpid()` is LiveContainer's process: debugserver needs
 | Situation | What MaxPS4 says |
 | --- | --- |
 | VPN off | The local VPN does not answer on 10.7.0.1 |
-| File is not a plist, is incomplete, or is an RPPairing file | Which keys are missing, or that the SideStore (lockdown) file is needed |
+| File is not a plist, is incomplete, or is a broken RPPairing file | Which keys are missing or invalid |
+| RemotePairing refused | The RPPairing file does not match this iPhone or was forgotten (passcode change, update, reset): pair again in StikDebug |
 | lockdownd refuses | The pairing file does not match this iPhone or was invalidated (passcode change, update, reset) |
 | Tunnel fails | Check the VPN and Developer Mode |
 | debugserver missing | The developer disk image is probably not mounted |
@@ -96,8 +116,8 @@ upstream CI. `scripts/build-fexcore-app.sh` links it when present
 
 ## Tests
 
-- `Tests/PairingFileTest.swift`: XML and binary lockdown pairing files,
-  RPPairing and junk refused, missing keys listed, private store.
+- `Tests/PairingFileTest.swift`: XML and binary lockdown and RPPairing files,
+  junk and invalid RPPairing refused, missing keys listed, private store.
 - `Tests/PairingJITPlanTest.swift`: GDB framing and checksums, the exact
   stream (attach, page writes, mailbox, nonce, detach), invalid requests,
   reply evaluation, messages.

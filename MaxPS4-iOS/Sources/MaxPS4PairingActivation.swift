@@ -28,12 +28,21 @@ enum MaxPS4PairingActivation {
             return Result(succeeded: false, message: String(localized: "Cette version de MaxPS4 n’inclut pas l’activation par pairing file. Utilise StikDebug.", bundle: .maxps4), detail: "")
         }
         guard let pairing = store.load() else {
-            return Result(succeeded: false, message: String(localized: "Aucun pairing file valide n’est importé. Importe celui de SideStore depuis Fichiers.", bundle: .maxps4), detail: "")
+            return Result(succeeded: false, message: String(localized: "Aucun pairing file valide n’est importé. Importe le fichier RPPairing de StikDebug, ou celui de SideStore, depuis Fichiers.", bundle: .maxps4), detail: "")
         }
         let host = MaxPS4PairingJITPlan.host
-        let probe = maxps4_pairing_probe(host, MaxPS4PairingJITPlan.lockdownPort, 3000)
+        // RPPairing (recent StikDebug) goes through the RemotePairing service,
+        // whose port Bonjour advertises; a lockdown file goes through lockdownd.
+        var port = MaxPS4PairingJITPlan.lockdownPort
+        var route = "lockdown \(host):\(port)"
+        if pairing.kind == .remotePairing {
+            let resolution = MaxPS4RemotePairingPort.resolve()
+            port = resolution.port
+            route = "RemotePairing \(host):\(port) (\(resolution.source))"
+        }
+        let probe = maxps4_pairing_probe(host, port, 3000)
         guard probe == 0 else {
-            return Result(succeeded: false, message: MaxPS4PairingJITMessage.vpnUnreachable(status: probe), detail: "")
+            return Result(succeeded: false, message: MaxPS4PairingJITMessage.vpnUnreachable(status: probe, port: port), detail: route)
         }
         var mailbox: UInt64 = 0, nonce: UInt64 = 0, page: UInt64 = 0
         let begun = maxps4_jit_begin(&mailbox, &nonce, &page)
@@ -59,8 +68,8 @@ enum MaxPS4PairingActivation {
             stream.withUnsafeBytes { streamBytes in
                 output.withUnsafeMutableBufferPointer { out in
                     maxps4_pairing_jit_run(
-                        pairingBytes.bindMemory(to: UInt8.self).baseAddress, pairingBytes.count,
-                        host, MaxPS4PairingJITPlan.lockdownPort,
+                        pairing.kind.rawValue, pairingBytes.bindMemory(to: UInt8.self).baseAddress, pairingBytes.count,
+                        host, port,
                         streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
                         UInt32(plan.expectedReplies), out.baseAddress, out.count, &stage)
                 }
@@ -70,18 +79,18 @@ enum MaxPS4PairingActivation {
         guard status == 0 else {
             _ = maxps4_jit_self_abort(nonce, status < 0 ? -status : EIO)
             return Result(succeeded: false, message: MaxPS4PairingJITMessage.connection(stage: stage, detail: text),
-                          detail: "Étape \(stage), statut \(status)")
+                          detail: "\(route)\nÉtape \(stage), statut \(status)")
         }
         var replies = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if replies.last == "" { replies.removeLast() }
         let outcome = plan.evaluate(replies)
         if let failure = MaxPS4PairingJITMessage.outcome(outcome) {
             if case .detachFailed = outcome {} else { _ = maxps4_jit_self_abort(nonce, EACCES) }
-            return Result(succeeded: false, message: failure, detail: "Réponse d’attachement : \(replies.first ?? "")")
+            return Result(succeeded: false, message: failure, detail: "\(route)\nRéponse d’attachement : \(replies.first ?? "")")
         }
         return Result(succeeded: true,
                       message: String(localized: "Mémoire JIT préparée par debugserver. Vérification du JIT…", bundle: .maxps4),
-                      detail: "\(plan.expectedReplies) commandes debugserver acceptées (processus \(getpid())).")
+                      detail: "\(route)\n\(plan.expectedReplies) commandes debugserver acceptées (processus \(getpid())).")
 #else
         return Result(succeeded: false, message: String(localized: "Cette configuration ne contient pas le fournisseur FEXCore.", bundle: .maxps4), detail: "")
 #endif
