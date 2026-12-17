@@ -31,7 +31,7 @@ struct MaxPS4GameDirectoryView: View {
                         .buttonStyle(.bordered).tint(.cyan)
                     if let importError { Text(importError).font(.footnote).foregroundStyle(.orange) }
                     Spacer(minLength: 20)
-                    Button { showingJIT = true } label: { Label("Activer le JIT avec StikDebug", systemImage: "bolt.fill") }
+                    Button { showingJIT = true } label: { Label("Activer le JIT avec le pairing file", systemImage: "bolt.fill") }
                         .font(.footnote).tint(.cyan)
                 }.padding(24).frame(maxWidth: .infinity, alignment: .leading)
             }

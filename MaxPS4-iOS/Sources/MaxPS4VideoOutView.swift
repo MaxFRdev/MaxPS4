@@ -120,7 +120,7 @@ struct MaxPS4VideoOutView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text("Images écrites par un programme x86-64 intégré, agrandies avec Metal. En mode commandes, les boutons lus par libScePad changent la couleur du pixel gauche pendant 120 images. Ce test ne lance pas de jeu PS4.")
-                Text("Activer le JIT avec StikDebug avant de démarrer.").font(.footnote)
+                Text("Activer le JIT avec le pairing file avant de démarrer.").font(.footnote)
 #if MAXPS4_FEX_APP
                 if let device {
                     Toggle("Tester les commandes PS4 (120 images)", isOn: $interactive).disabled(session.running)

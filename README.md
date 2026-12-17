@@ -13,7 +13,7 @@
 
 <p align="center"><b>💬 Follow progress, ask questions and share your tests on the <a href="https://discord.gg/99KcfSVxT8">MaxPS4 Discord</a>.</b></p>
 
-**MaxPS4** is an independent PS4 emulation project for iPhone. Games' x86-64 code runs on **FEXCore** and its ARM64 JIT, whose activation on iPhone through StikDebug is still experimental; the PS4 system functions are rewritten in MaxPS4, and the PS4 GPU is translated to **Metal**. The project builds on work from **AetherPS4**, **FEXCore** and **shadPS4**.
+**MaxPS4** is an independent PS4 emulation project for iPhone. Games' x86-64 code runs on **FEXCore** and its ARM64 JIT, whose activation on iPhone (with the SideStore pairing file) is still experimental; the PS4 system functions are rewritten in MaxPS4, and the PS4 GPU is translated to **Metal**. The project builds on work from **AetherPS4**, **FEXCore** and **shadPS4**.
 
 ## 🚧 Development progress — November 2026
 
@@ -28,8 +28,8 @@
 
 ### LiveContainer and SideStore
 
-- **SideStore**: installation method described below; enabling the JIT still requires the proper StikDebug permissions and setup.
-- **LiveContainer**: in a test on iPhone 15 Pro Max (iOS 27.2), StikDebug opened and MaxPS4 reported the JIT as active with the build from [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325), now merged into `main`. This is a **one-off validation**, not a compatibility guarantee for every device. See [Enabling the JIT with LiveContainer](#enabling-the-jit-with-livecontainer).
+- **SideStore**: installation method described below; the JIT is enabled by MaxPS4 itself with SideStore's pairing file (see [Enabling the JIT](#enabling-the-jit)).
+- **LiveContainer**: in a test on iPhone 15 Pro Max (iOS 27.2), with the former StikDebug method (since replaced by the pairing file), StikDebug opened and MaxPS4 reported the JIT as active with the build from [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325), now merged into `main`. This is a **one-off validation**, not a compatibility guarantee for every device. See [Enabling the JIT](#enabling-the-jit).
 - **Mortal Kombat Trilogy (CUSA53178)**: the startup memory crashes are fixed by [PR #329](https://github.com/MaxFRdev/MaxPS4/pull/329); the game's built-in PS1 emulator runs with fights and sound. The `HW render: callback setup error` message the game prints is expected: its launcher always refuses libretro hardware rendering, on a PS4 too.
 
 [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325) is merged into `main` and supersedes PRs #319, #320, #322, #323 and #324; the SideStore IPA built from `main` includes it. [PR #329](https://github.com/MaxFRdev/MaxPS4/pull/329) is merged and supersedes PR #326. An active JIT does not mean a game is playable.
@@ -48,7 +48,7 @@ Other games are not supported or not tested yet (see [Compatibility](#compatibil
 
 | Part | What is done |
 | --- | --- |
-| CPU | Game x86-64 code run by the FEXCore JIT on iPhone (StikDebug), several game threads in parallel, runtime built in optimized mode |
+| CPU | Game x86-64 code run by the FEXCore JIT on iPhone (enabled with the pairing file), several game threads in parallel, runtime built in optimized mode |
 | Loading | Complete game folder: `eboot.bin` (plaintext SELF) and `sce_module/*.prx` modules, linked together |
 | PS4 system | Files, memory, threads, mutexes, condition variables, event queues, **semaphores**, **event flags**, precise clocks and time counters |
 | GPU | GNM/PM4 commands decoded and GCN shaders translated to Metal; native textures filtered by the iPhone GPU; depth test and face culling (tested on Mac, 3D rendering still to be validated on iPhone); 8-, 16- and 32-bit color targets (including 16-bit float). No stencil yet: most 3D games do not display correctly yet |
@@ -88,45 +88,31 @@ A game that gets stuck leaves a report in **MaxPS4 › Rapports**: share it on [
 ## Install and play
 
 1. Download the IPA built by the [MaxPS4 FEXCore SideStore IPA](https://github.com/MaxFRdev/MaxPS4/actions/workflows/fexcore-app.yml) workflow (artifact **MaxPS4-FEXCore-SideStore.ipa**; GitHub may provide a ZIP archive: extract it to get the `.ipa` file before importing it into LiveContainer or SideStore) and install it with **SideStore**.
-2. In StikDebug, import the **same PairingFile** SideStore uses, then set up the connection and VPN following the StikDebug guide. The PairingFile allows pairing; it does not enable the JIT by itself.
-3. Go back to MaxPS4 and tap **JIT** to start the StikDebug activation. See [the SideStore + StikDebug protocol](docs/fexcore-stikdebug-jit.md), or [the LiveContainer steps](#enabling-the-jit-with-livecontainer).
+2. Copy SideStore's pairing file (`ALTPairingFile.mobiledevicepairing`) to Files.
+3. Open MaxPS4, tap **JIT** and follow [Enabling the JIT](#enabling-the-jit).
 4. Optional but recommended for 3D games: [get more memory](#getting-more-memory).
 5. Copy your complete game folder (`eboot.bin`, `sce_module`, `sce_sys` and its data) into **On My iPhone › MaxPS4 › Jeux**, then tap **Play**.
 
-### Enabling the JIT with the pairing file (no StikDebug, experimental)
+### Enabling the JIT
 
-MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, without opening StikDebug. Not yet validated on iPhone: if it fails, use StikDebug (next section).
-
-1. Turn on **LocalDevVPN** or **StosVPN**.
-2. Mount the developer disk image once with StikDebug or SideStore (it stays mounted until the iPhone restarts).
-3. In MaxPS4, tap **JIT** → **Import the pairing file…** and pick SideStore's file (`ALTPairingFile.mobiledevicepairing`). MaxPS4 keeps a private copy, not visible in Files.
-4. Tap **Enable with the pairing file**. MaxPS4 freezes for about a second, then shows **JIT ready**.
-
-If it fails, MaxPS4 says why: VPN off, invalid or outdated pairing file, developer disk image not mounted, or debugging refused by the app's signature. How it works: [docs/pairing-file-jit.md](docs/pairing-file-jit.md).
-
-### Enabling the JIT with LiveContainer
-
-MaxPS4 needs the JIT to run games. Under LiveContainer, MaxPS4 itself asks StikDebug to enable it: it sends StikDebug its own process and a built-in activation script, so there is nothing to copy by hand.
+MaxPS4 enables its own JIT with the **same pairing file as SideStore**: it connects to the iPhone's `debugserver`, prepares its JIT memory, then detaches. StikDebug is no longer needed to enable the JIT. This method is **not yet validated on iPhone**.
 
 **Requirements**
-- **SideStore** installed and working, with **LiveContainer** installed through SideStore.
-- **StikDebug** installed, with the **same PairingFile** as SideStore, and its connection/VPN set up following the StikDebug guide.
-- The **MaxPS4-FEXCore-SideStore.ipa** IPA (extract the `.ipa` if GitHub provides a ZIP).
+- **SideStore** working, and its pairing file copied to Files.
+- **LocalDevVPN** or **StosVPN** installed.
+- The developer disk image mounted. Mount it once with a tool such as StikDebug or SideStore; it stays mounted until the iPhone restarts.
 
 **Steps**
-1. In LiveContainer, import the MaxPS4 IPA.
-2. Open MaxPS4's settings in LiveContainer (long-press the app) and enable **Use LiveContainer's Bundle ID**. Without it, MaxPS4 refuses the activation: StikDebug would not find the right process.
-3. If LiveContainer offers a **JIT enabler**, choose **StikDebug**.
-4. Launch MaxPS4 from LiveContainer, tap **JIT**, then **Enable with StikDebug**.
-5. StikDebug opens and runs MaxPS4's script. Wait for the script to finish, then go back to MaxPS4: the screen should show **JIT ready**.
-6. Launch a game. The JIT must be enabled again each time MaxPS4 is relaunched.
+1. Turn on **LocalDevVPN** or **StosVPN**.
+2. In MaxPS4, tap **JIT** → **Import the pairing file…** and pick SideStore's file. MaxPS4 keeps a private copy, not visible in Files.
+3. Tap **Enable with the pairing file**. MaxPS4 freezes for about a second, then shows **JIT ready**.
+4. Launch a game. The JIT must be enabled again each time MaxPS4 is relaunched.
 
-**If it fails**, MaxPS4 shows the cause:
-- *Process identifier missing… turn on Use LiveContainer's Bundle ID*: redo step 2, then relaunch MaxPS4.
-- *iOS did not open StikDebug*: check that StikDebug is installed and, in LiveContainer, the JIT enabler and Use LiveContainer's Bundle ID.
-- StikDebug opens but the JIT stays inactive: check StikDebug's PairingFile and VPN, then try again.
+**Under LiveContainer**: import the MaxPS4 IPA into LiveContainer and keep **Use LiveContainer's Bundle ID** enabled (long-press the app → settings). `debugserver` attaches to LiveContainer's process, so **LiveContainer's** signature must contain `get-task-allow`.
 
-The PairingFile is specific to your iPhone: keep it private and never attach it to MaxPS4 reports. This method was validated on iPhone 15 Pro Max (iOS 27.2); it is not a guarantee for every device.
+**If it fails**, MaxPS4 says why: VPN off, invalid or outdated pairing file, developer disk image not mounted, or debugging refused by the app's signature. Details in **Activation details**. How it works: [docs/pairing-file-jit.md](docs/pairing-file-jit.md).
+
+The pairing file is specific to your iPhone: keep it private and never attach it to MaxPS4 reports.
 
 ### Getting more memory
 

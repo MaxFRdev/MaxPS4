@@ -92,7 +92,7 @@ final class MaxPS4VideoOutSource: @unchecked Sendable {
             }
             guard prepared == 0 else { throw failure(String(cString: diagnostic), prepared) }
             let initialized = maxps4_fex_engine_initialize(opened)
-            guard initialized == 0 else { throw failure("Activer le JIT avec StikDebug puis réessayer", initialized) }
+            guard initialized == 0 else { throw failure("Activer le JIT avec le pairing file puis réessayer", initialized) }
             let limited = maxps4_fex_engine_set_time_limit(opened, 5000)
             guard limited == 0 else { throw failure("Limite d’exécution indisponible", limited) }
             lock.lock(); ready = !stopped; let cancelled = stopped

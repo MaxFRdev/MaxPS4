@@ -1,6 +1,6 @@
 import Foundation
 
-/// Which process last sent "Activer avec StikDebug". JIT memory belongs to
+/// Which process last started "Activer avec le pairing file". JIT memory belongs to
 /// one process: after a failed check with no request pending here (memory
 /// state 0, the -13 of maxps4_jit_prepare with every field at 0), this tells
 /// a request never sent from a relaunched process or a reset. Diagnostic
@@ -21,11 +21,11 @@ enum MaxPS4JITRequestRecord {
     static func explain(state: Int32, requestPID: Int32?, currentPID: Int32) -> String? {
         guard state == 0 else { return nil }
         guard let requestPID else {
-            return "Cause : aucune demande « Activer avec StikDebug » n’a été envoyée par MaxPS4 (processus \(currentPID)). Activer le JIT directement depuis StikDebug ne prépare pas la mémoire de MaxPS4 : utiliser le bouton de MaxPS4."
+            return "Cause : aucune demande « Activer avec le pairing file » n’a été envoyée par MaxPS4 (processus \(currentPID)). Utiliser ce bouton dans MaxPS4."
         }
         if requestPID != currentPID {
-            return "Cause : MaxPS4 a redémarré depuis la demande (processus \(requestPID) → \(currentPID)). La mémoire préparée par StikDebug appartenait à l’ancien processus. Relancer « Activer avec StikDebug » sans fermer MaxPS4 ni LiveContainer."
+            return "Cause : MaxPS4 a redémarré depuis la demande (processus \(requestPID) → \(currentPID)). La mémoire préparée appartenait à l’ancien processus. Relancer « Activer avec le pairing file » sans fermer MaxPS4 ni LiveContainer."
         }
-        return "Cause : la demande de ce processus (\(currentPID)) a été réinitialisée. Relancer « Activer avec StikDebug »."
+        return "Cause : la demande de ce processus (\(currentPID)) a été réinitialisée. Relancer « Activer avec le pairing file »."
     }
 }

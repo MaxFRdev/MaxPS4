@@ -23,8 +23,8 @@ enum MaxPS4GDBPacket {
 /// Everything MaxPS4 sends to debugserver to activate its own JIT, built in
 /// advance: once `vAttach` stops this process, the client can no longer react,
 /// so attach, page preparation, mailbox publication and detach go out together.
-/// The steps mirror Resources/JIT/maxps4-stik.js and StikDebug's
-/// prepare_memory_region (one-byte debugger write per 16 KiB page).
+/// Pages are prepared like StikDebug's prepare_memory_region: a one-byte
+/// debugger write per 16 KiB page.
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078

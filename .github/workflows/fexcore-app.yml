@@ -71,7 +71,7 @@ jobs:
           git -C build/aether-app sparse-checkout set runtime/sources/fexcore-darwin src/core/guest_cpu src/core/ios
           git -C build/aether-app checkout 3347fc13f19860855ce91b66356940989ea6b6a6
           brew install ninja xcodegen
-      - name: Test fixed Stik script and real Mach memory ownership
+      - name: Test pairing-file JIT plan and real Mach memory ownership
         shell: bash
         timeout-minutes: 8
         run: |
@@ -85,11 +85,10 @@ jobs:
           echo "::group::Run guest ELF memory test"
           build/guest-elf-memory-test | tee build/diagnostics/guest-elf-memory-tests.txt
           echo "::endgroup::"
-          echo "::group::Run Stik script test"
-          node MaxPS4-iOS/Tests/StikScriptTest.js | tee build/diagnostics/stik-script-tests.txt
-          swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4StikRequest.swift \
-            MaxPS4-iOS/Tests/StikRequestTest.swift -o build/stik-request-test
-          build/stik-request-test | tee build/diagnostics/stik-request-tests.txt
+          echo "::group::Run pairing-file JIT tests"
+          swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4JITEnvironment.swift \
+            MaxPS4-iOS/Tests/JITEnvironmentTest.swift -o build/jit-environment-test
+          build/jit-environment-test | tee build/diagnostics/jit-environment-tests.txt
           swiftc -parse-as-library MaxPS4-iOS/Sources/MaxPS4PairingFile.swift \
             MaxPS4-iOS/Tests/PairingFileTest.swift -o build/pairing-file-test
           build/pairing-file-test | tee build/diagnostics/pairing-file-tests.txt

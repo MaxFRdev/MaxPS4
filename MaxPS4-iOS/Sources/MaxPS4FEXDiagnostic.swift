@@ -204,7 +204,7 @@ struct MaxPS4FEXDiagnostic: Sendable {
             "Régions RX/RW utilisées après nettoyage : \(report.jit_regions_after) (avant : \(report.jit_regions_before))",
             "Validation globale : " + (status == 0 ? "réussie" : "échouée (\(status))"),
             "RIP final et instructions terminées FEX : non exposés par cette API.",
-            "Les régions StikDebug préparées restent réservées jusqu’à leur libération explicite.",
+            "Les régions JIT préparées restent réservées jusqu’à leur libération explicite.",
             "Démo bornée avec tables DT_* standard ; adressage PS4 général, tables SCE, PRX et TLS restent indisponibles."
         ].joined(separator: "\n")
 #else
@@ -278,7 +278,7 @@ struct MaxPS4FEXDiagnostic: Sendable {
         }
         let initialized = maxps4_fex_engine_initialize(engine)
         guard initialized == 0 else {
-            return (false, "JIT FEX indisponible (\(initialized)) : activer StikDebug puis réessayer")
+            return (false, "JIT FEX indisponible (\(initialized)) : activer le JIT avec le pairing file puis réessayer")
         }
         _ = maxps4_fex_engine_set_time_limit(engine, 5000)
         var value: UInt64 = 0, entry: UInt64 = 0
@@ -383,7 +383,7 @@ struct MaxPS4FEXDiagnostic: Sendable {
             guard prepared == 0 else { return "Fichiers disponibles : \(modules.count). Préparation Orbis refusée (\(prepared)) : \(reason)" }
             let initialized = maxps4_fex_engine_initialize(engine)
             guard initialized == 0 else {
-                return "Fichiers vérifiés, modules liés, mémoire préparée. Exécution non tentée : JIT FEX indisponible (\(initialized)). Activer StikDebug puis réessayer."
+                return "Fichiers vérifiés, modules liés, mémoire préparée. Exécution non tentée : JIT FEX indisponible (\(initialized)). Activer le JIT avec le pairing file puis réessayer."
             }
             var value: UInt64 = 0; var entry: UInt64 = 0; var backend: UInt32 = 0
             let status = maxps4_fex_engine_run_orbis(engine, &value, &backend, &entry)
@@ -433,9 +433,9 @@ struct MaxPS4FEXDiagnostic: Sendable {
         let mailboxDescription = mailboxDescriptions.indices.contains(mailboxDiagnostic) ? mailboxDescriptions[mailboxDiagnostic] : "inconnu"
         let jitGuidance: String
         if initialized == -Int32(EAGAIN) && providerAfter == 1 {
-            jitGuidance = "Activation StikDebug en attente : MaxPS4 n’a pas reçu la confirmation des régions RX. Terminer l’activation dans StikDebug, revenir dans MaxPS4, puis relancer le test. Ne pas libérer la mémoire avant ce test."
+            jitGuidance = "Activation JIT en attente : debugserver n’a pas publié les régions RX. Relancer « Activer avec le pairing file », puis le test. Ne pas libérer la mémoire avant ce test."
         } else if initialized == -Int32(EACCES) && providerAfter == 0 {
-            jitGuidance = "JIT non préparé : utiliser « Activer avec StikDebug » avant le test FEXCore."
+            jitGuidance = "JIT non préparé : utiliser « Activer avec le pairing file » avant le test FEXCore."
         } else if providerAfter == 3 {
             jitGuidance = "Préparation mémoire JIT refusée (erreur \(providerError)). Consulter l’étape et le code Mach ci-dessous."
         } else if initialized == 0 {
@@ -490,7 +490,7 @@ struct MaxPS4FEXDiagnostic: Sendable {
         Initialisation FEX JIT : statut \(initialized)
         État fournisseur avant/après : \(providerBefore) → \(providerAfter)
         Diagnostic JIT : \(jitGuidance)
-        Confirmation StikDebug : \(mailboxDescription) (code \(mailboxDiagnostic))
+        Publication debugserver : \(mailboxDescription) (code \(mailboxDiagnostic))
         Exécution FEX JIT : statut \(jitStatus) (0 requis pour un succès JIT)
         Point d’entrée ELF64 invité : 0x\(String(elfEntry, radix: 16))
         \(selected == UInt32(MAXPS4_CPU_RESTRICTED_INTERPRETER) ? "RIP invité après repli : 0x" + String(guestRIP, radix: 16) + ", instructions terminées : \(instructions)" : fallbackAttempted ? "Repli interpréteur : échec avant mesure. RIP et compteur indisponibles." : "Repli interpréteur : non utilisé. RIP final et instructions terminées FEX : non exposés par cette API.")
