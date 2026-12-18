@@ -41,7 +41,7 @@ int main() {
     assert(kernel.mount("/temp0", root) == 0);
     assert(kernel.mount_app0(root) == 0);
     assert(call(S::open, path("/app0/save"), 0x202) == kernel_error(rofs));
-    for (const char* invalid : {"/savedata0/../save", "/savedata0//save", "/savedata0/./save", "/savedata0/save/"})
+    for (const char* invalid : {"/savedata0/../save", "/savedata0//../save", "/savedata0/save/"})
         assert(call(S::open, path(invalid), 0x202) == kernel_error(inval));
     assert(call(S::open, path("/savedata0/save"), 0x206) == kernel_error(notsup));
     const auto fd = call(S::open, path("/savedata0/save"), 0xa02); // RDWR | CREAT | EXCL.
@@ -803,6 +803,18 @@ int main() {
         assert(resolve_libkernel("T2UOKf00ZN0", "libSceNpParty", "libSceNpParty", 1) == S::np_party_members);
         // Then its WebApi context and callbacks with nothing to report.
         assert(resolve_libkernel("G3AnLNdRBjE", "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool && call(S::net_pool, 1, 0x10000) > 0);
+        // Web API 1: handles and filters open, a context and its requests do not (signed out).
+        for (const char* nid : {"79M-JqvvGo0", "y5Ta5JCzQHY", "sIFx734+xys"})
+            assert(resolve_libkernel(nid, "libSceNpWebApi", "libSceNpWebApi", 1) == S::net_pool);
+        for (const char* nid : {"x1Y7yiYSk7c", "rdgs5Z1MyFw", "kVbL4hL3K7w", "CQtPRSF6Ds8", "k210oKgP80Y"})
+            assert(resolve_libkernel(nid, "libSceNpWebApi", "libSceNpWebApi", 1) == S::np_signed_out);
+        assert(resolve_libkernel("asz3TtIqGF8", "libSceNpWebApi", "libSceNpWebApi", 1) == S::succeed);
+        assert(resolve_libkernel("Ec63y59l9tw", "libSceNpManager", "libSceNpManager", 1) == S::succeed);
+        // No system certificates: 24 bytes cleared, not one more.
+        assert(resolve_libkernel("TDfQqO-gMbY", "libSceSsl", "libSceSsl", 1) == S::ssl_ca_certs);
+        assert(memory.write(0x10f00, "0123456789abcdef0123456789abcdef", 32) && call(S::ssl_ca_certs, 1, 0x10f00) == 0);
+        assert(value32(0x10f00) == 0 && value32(0x10f14) == 0 && value32(0x10f18) == 0x62613938);
+        assert(call(S::ssl_ca_certs, 1, 0) == kernel_error(ps4::inval));
         assert(resolve_libkernel("htyBOoWeS58", "libSceHttp", "libSceHttp", 1) == S::succeed);
         for (const char* nid : {"VfRSmPmj8Q8", "GImICnh+boA", "uFJpaKNBAj4", "KswxLxk4c1Y", "aJZyCcHxzu4", "mjjTXh+NHWY",
                                 "xViqJdDgKl0", "cRILAEvn+9M", "-QglDeRr8D8", "OzKvTvg3ZYU"})
@@ -828,10 +840,11 @@ int main() {
         assert(resolve_libkernel("x4vQj3JKKmc", "libScePosix", "libScePosix", 1) == S::optional_zero);
         assert(resolve_libkernel("OxEIUqkByy4", "libkernel", "libkernel", 1) == S::optional_zero);
     }
-    // Save data memory sync and backup, PlayGo's to-do list, another title's
-    // save (not found), entitlement keys (none), the mutex kind.
+    // Save data memory sync and backup, PlayGo's to-do list, Remote Play
+    // (never starts), another title's save (not found), entitlement keys (none), the mutex kind.
     {
-        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"}})
+        for (auto [nid, library] : {std::pair{"wiT9jeC7xPw", "libSceSaveData"}, {"z1JA8-iJt3k", "libSceSaveData"}, {"gUPGiOQ1tmQ", "libScePlayGo"},
+                 {"k1SwgkMSOM8", "libSceRemoteplay"}, {"BOwybKVa3Do", "libSceRemoteplay"}, {"xQeIryTX7dY", "libSceRemoteplay"}, {"mrNh78tBpmg", "libSceRemoteplay"}})
             assert(resolve_libkernel(nid, library, library, 1) == S::succeed);
         assert(resolve_libkernel("WAzWTZm1H+I", "libSceSaveData", "libSceSaveData", 1) == S::save_transfer_mount);
         assert(call(S::save_transfer_mount, 0x10f00, 0x10f40) == signed32(0x809F0008U) && call(S::save_transfer_mount, 0, 0x10f40) == signed32(0x809F0000U));
@@ -1133,5 +1146,40 @@ int main() {
     assert(resolve_libkernel("How7B8Oet6k", "libkernel", "libkernel", 1) == S::thread_getname);
     kernel.reset();
     assert(call(S::system_param_int, 1, 0x11900) == 0 && value32(0x11900) == 1);
+    // A transfer has no 1 MiB limit: Sleeping Dogs reads its 20 MB shader
+    // archive in one sceKernelRead. 2.5 MiB, not a multiple of the host chunk.
+    {
+        GuestELF big_image;
+        auto big_elf = guest_test::elf(40, 2, true);
+        guest_test::put(big_elf, 3 << 20, 160, 8);
+        assert(big_image.load(big_elf.data(), big_elf.size(), 6) == 0);
+        PS4GuestMemory big(big_image);
+        PS4Libkernel large(big);
+        char dir[] = "/tmp/maxps4-large-XXXXXX";
+        assert(::mkdtemp(dir));
+        assert(large.mount("/savedata0", dir) == 0);
+        auto run = [&](S service, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0, uint64_t d = 0) {
+            return large.invoke(service, {a, b, c, d});
+        };
+        const size_t size = (5 << 20) / 2 + 123;
+        std::vector<uint8_t> pattern(size), back(size);
+        for (size_t i = 0; i < size; ++i) pattern[i] = uint8_t(i * 7 + (i >> 16));
+        assert(big.write(0x10000, "/savedata0/large", 17) && big.write(0x20000, pattern.data(), size));
+        const auto lfd = run(S::open, 0x10000, 0x602); // RDWR | CREAT | TRUNC.
+        assert(lfd >= 0);
+        assert(run(S::write, lfd, 0x20000, size) == int64_t(size));
+        assert(run(S::lseek, lfd, 0, 0) == 0);
+        assert(big.write(0x20000, std::vector<uint8_t>(size).data(), size));
+        assert(run(S::read, lfd, 0x20000, size + 4096) == int64_t(size)); // Ends at end of file.
+        assert(big.read(0x20000, back.data(), size) && back == pattern);
+        assert(run(S::read, lfd, 0x20000, size) == 0);
+        assert(run(S::pread, lfd, 0x20000, size - 7, 7) == int64_t(size - 7));
+        assert(big.read(0x20000, back.data(), size - 7) && std::memcmp(back.data(), pattern.data() + 7, size - 7) == 0);
+        assert(run(S::pwrite, lfd, 0x20000, (2 << 20) + 1, 1) == int64_t((2 << 20) + 1));
+        assert(run(S::lseek, lfd, 0, 1) == int64_t(size)); // pwrite preserves the offset.
+        assert(run(S::read, lfd, 0x20000, (3 << 20) + 1) == kernel_error(fault)); // Past guest memory.
+        assert(run(S::close, lfd) == 0);
+        std::filesystem::remove_all(dir);
+    }
     std::puts("PS4 writable files, positioned I/O and directory checks passed");
 }

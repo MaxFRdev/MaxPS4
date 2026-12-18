@@ -1191,6 +1191,14 @@ constexpr Binding bindings[] = {
     {"scePadDeviceClassGetExtendedInformation", "AcslpN1jHR8", PS4KernelService::pad_class_information, "libScePad"},
     {"scePadGetExtControllerInformation", "hGbf2QTBmqc", PS4KernelService::pad_ext_information, "libScePad"},
     {"sceRemoteplayGetConnectionStatus", "g3PNjYKWqnQ", PS4KernelService::remoteplay_status, "libSceRemoteplay"},
+    // No Remote Play session ever starts: allowing or forbidding it changes nothing.
+    {"sceRemoteplayInitialize", "k1SwgkMSOM8", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplayTerminate", "BOwybKVa3Do", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplayApprove", "xQeIryTX7dY", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplayProhibit", "mrNh78tBpmg", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplayProhibitStreaming", "7QLrixwVHcU", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplaySetProhibition", "Rf0XMVR7xPw", PS4KernelService::succeed, "libSceRemoteplay"},
+    {"sceRemoteplaySetProhibitionForce", "jGDANkzYf30", PS4KernelService::succeed, "libSceRemoteplay"},
     {"scePadSetLightBar", "RR4novUEENY", PS4KernelService::succeed, "libScePad"},
     {"scePadResetLightBar", "DscD1i9HX1w", PS4KernelService::succeed, "libScePad"},
     {"scePadSetVibration", "yFVnOdGxvZY", PS4KernelService::succeed, "libScePad"},
@@ -1475,6 +1483,59 @@ constexpr Binding bindings[] = {
     // unresolved until now: the WebApi library's context (as sceHttpInit's) and
     // callbacks registered with nothing ever to report while signed out.
     {"sceNpWebApiInitialize", "G3AnLNdRBjE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    // Web API, version 1 (Sleeping Dogs): handles and push event filters are
+    // local objects and open; a user's context, its requests and its callbacks
+    // need PSN. Left unresolved, SendRequest or GetHttpStatusCode would claim
+    // success without writing their results.
+    {"sceNpWebApiCreateHandle", "79M-JqvvGo0", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreatePushEventFilter", "y5Ta5JCzQHY", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreateServicePushEventFilter", "sIFx734+xys", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiCreateExtdPushEventFilter", "M2BUB+DNEGE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    {"sceNpWebApiTerminate", "asz3TtIqGF8", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteContext", "XUjdsSTTZ3U", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteRequest", "noQgleu+KLE", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteHandle", "5Mn7TYwpl30", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeletePushEventFilter", "zE+R6Rcx3W0", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteServicePushEventFilter", "PfQ+f6ws764", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiDeleteExtdPushEventFilter", "pfaJtb7SQ80", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterPushEventCallback", "qK4o2656W4w", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterServicePushEventCallback", "2edrkr0c-wg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterExtdPushEventCallback", "PqCY25FMzPs", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiUnregisterNotificationCallback", "wjYEvo4xbcA", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiAbortRequest", "JzhYTP2fG18", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiAbortHandle", "WKcm4PeyJww", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetRequestTimeout", "qWcbJkBj1Lg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetHandleTimeout", "6g6q-g1i4XU", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiSetMaxConnection", "gRiilVCvfAI", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiCheckTimeout", "gVNNyxf-1Sg", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiClearAllUnusedConnection", "KQIkDGf80PQ", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiClearUnusedConnection", "f-pgaNSd1zc", PS4KernelService::succeed, "libSceNpWebApi"},
+    {"sceNpWebApiCreateContext", "x1Y7yiYSk7c", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateContextA", "zk6c65xoyO0", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateRequest", "rdgs5Z1MyFw", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiCreateMultipartRequest", "KBxgeNpoRIQ", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiAddMultipartPart", "19KgfJXgM+U", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSetMultipartContentType", "i0dr6grIZyc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiAddHttpRequestHeader", "joRjtRXTFoc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSendRequest", "kVbL4hL3K7w", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiSendRequest2", "KjNeZ-29ysQ", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiReadData", "CQtPRSF6Ds8", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpStatusCode", "k210oKgP80Y", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpResponseHeaderValue", "VwJ5L0Higg0", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetHttpResponseHeaderValueLength", "743ZzEBzlV8", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiGetErrorCode", "2qSZ0DgwTsc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterPushEventCallback", "PfSTDCgNMgc", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterServicePushEventCallback", "kJQJE0uKm5w", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterExtdPushEventCallback", "vrM02A5Gy1M", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterExtdPushEventCallbackA", "jhXKGQJ4egI", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpWebApiRegisterNotificationCallback", "HVgWmGIOKdk", PS4KernelService::np_signed_out, "libSceNpWebApi"},
+    {"sceNpSetNpTitleId", "Ec63y59l9tw", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpNotifyPremiumFeature", "P6piso307SE", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterStateCallbackA", "M3wFXbYQtAA", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterGamePresenceCallback", "93dzqZmF2zM", PS4KernelService::succeed, "libSceNpManager"},
+    // The system's certificates: none (offline).
+    {"sceSslGetCaCerts", "TDfQqO-gMbY", PS4KernelService::ssl_ca_certs, "libSceSsl"},
+    {"sceSslFreeCaCerts", "qIvLs0gYxi0", PS4KernelService::succeed, "libSceSsl"},
     // Callbacks with nothing to report while signed out, request settings and
     // presence: the remaining NpManager calls of the shadPS4 list.
     {"sceNpRegisterGamePresenceCallbackA", "KswxLxk4c1Y", PS4KernelService::succeed, "libSceNpManager"},
@@ -2964,8 +3025,10 @@ Error PS4Libkernel::resolve(uint64_t address, size_t& mount, char* relative) con
     if (!memory_.read_cstring(address, path, sizeof(path))) return fault;
     // A relative path is relative to the process's working directory, /app0
     // (Mortal Kombat Trilogy stats "pancake/SLUS_003.30.hle"). Then absolute
-    // virtual paths only; no "." or ".." components, no "//", no control
-    // characters or backslashes, no trailing "/" (except a mount root).
+    // virtual paths only. Repeated slashes count as one and "." components as
+    // none, as in POSIX (Sleeping Dogs opens "/app0//Data/Audio/SD2/sfx.pck");
+    // no ".." components, no control characters or backslashes, no trailing
+    // "/" (except a mount root).
     if (!path[0]) return noent;
     if (path[0] != '/') {
         constexpr char cwd[] = "/app0/";
@@ -2974,11 +3037,19 @@ Error PS4Libkernel::resolve(uint64_t address, size_t& mount, char* relative) con
         std::memmove(path + sizeof(cwd) - 1, path, given + 1);
         std::memcpy(path, cwd, sizeof(cwd) - 1);
     }
-    size_t length = std::strlen(path);
+    // Before the checks, so that what they and the mounts see is what is opened.
+    size_t length = 0;
+    for (const char* from = path; *from; ++from) {
+        if (length && path[length - 1] == '/') {
+            if (*from == '/') continue;
+            if (from[0] == '.' && from[1] == '/') { ++from; continue; }
+        }
+        path[length++] = *from;
+    }
+    path[length] = '\0';
     for (size_t i = 1; i < length; ++i) {
         const unsigned char byte = static_cast<unsigned char>(path[i]);
         if (byte < 0x20 || byte == 0x7f || byte == '\\') return inval;
-        if (path[i] == '/' && path[i - 1] == '/') return inval;
         if (path[i - 1] == '/' && path[i] == '.' &&
             (path[i + 1] == '/' || !path[i + 1] || (path[i + 1] == '.' && (path[i + 2] == '/' || !path[i + 2]))))
             return inval;
@@ -3097,20 +3168,54 @@ int64_t PS4Libkernel::close(int32_t fd) {
     // Never retry close after EINTR: the host descriptor may already be released.
     return ::close(host) == 0 ? 0 : kernel_error(host_error(errno));
 }
+// A PS4 read or write has no size limit of its own: games read whole archives
+// (Sleeping Dogs: 20 MB of shaders) in one call. The host transfer goes through
+// a bounded buffer, transfer_limit bytes at a time. A short host transfer ends
+// the call; an error after some bytes moved returns the count, as POSIX does.
+int64_t PS4Libkernel::transfer_in(int fd, uint64_t guest, size_t count, int64_t offset) {
+    std::vector<uint8_t> buffer(std::min(count, transfer_limit)); // Before advancing the offset.
+    size_t done = 0;
+    while (done < count) {
+        const size_t part = std::min(count - done, transfer_limit);
+        ssize_t got;
+        do {
+            got = offset < 0 ? ::read(fd, buffer.data(), part) :
+                ::pread(fd, buffer.data(), part, off_t(offset + int64_t(done)));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) return done ? int64_t(done) : kernel_error(host_error(errno));
+        if (got && !memory_.write(guest + done, buffer.data(), size_t(got)))
+            return done ? int64_t(done) : kernel_error(fault);
+        done += size_t(got);
+        if (size_t(got) < part) break;
+    }
+    return int64_t(done);
+}
+int64_t PS4Libkernel::transfer_out(int fd, uint64_t guest, size_t count, int64_t offset) {
+    std::vector<uint8_t> buffer(std::min(count, transfer_limit));
+    size_t done = 0;
+    while (done < count) {
+        const size_t part = std::min(count - done, transfer_limit);
+        if (!memory_.read(guest + done, buffer.data(), part)) return done ? int64_t(done) : kernel_error(fault);
+        ssize_t put;
+        do {
+            put = offset < 0 ? ::write(fd, buffer.data(), part) :
+                ::pwrite(fd, buffer.data(), part, off_t(offset + int64_t(done)));
+        } while (put < 0 && errno == EINTR);
+        if (put < 0) return done ? int64_t(done) : kernel_error(host_error(errno));
+        done += size_t(put);
+        if (size_t(put) < part) break;
+    }
+    return int64_t(done);
+}
 int64_t PS4Libkernel::read(const PS4KernelCall& c) {
     File* f = file(signed32(c.rdi));
     if (!f || !f->readable) return kernel_error(badf);
-    if (c.rdx > transfer_limit) return kernel_error(inval);
+    if (c.rdx > uint64_t(INT64_MAX)) return kernel_error(inval);
     const size_t count = size_t(c.rdx);
     if (count && !writable(c.rsi, count)) return kernel_error(fault);
     if (f->directory) return kernel_error(isdir);
     if (!count) return 0;
-    std::vector<uint8_t> buffer(count); // Allocate before advancing file offset.
-    ssize_t got;
-    do { got = ::read(f->fd, buffer.data(), count); } while (got < 0 && errno == EINTR);
-    if (got < 0) return kernel_error(host_error(errno));
-    if (got && !memory_.write(c.rsi, buffer.data(), size_t(got))) return kernel_error(fault);
-    return got;
+    return transfer_in(f->fd, c.rsi, count, -1);
 }
 int64_t PS4Libkernel::lseek(const PS4KernelCall& c) {
     File* f = file(signed32(c.rdi));
@@ -3185,13 +3290,15 @@ int64_t PS4Libkernel::file_service(PS4KernelService service, const PS4KernelCall
     // write(fd, buffer, count) and pwrite(fd, buffer, count, offset). The
     // game's stdout and stderr (1, 2) go to the engine's standard error.
     case S::write: case S::pwrite: {
-        if (c.rdx > transfer_limit) return kernel_error(inval);
+        if (c.rdx > uint64_t(INT64_MAX)) return kernel_error(inval);
         if (service == S::pwrite && signed64(c.rcx) < 0) return kernel_error(inval);
         const size_t count = size_t(c.rdx);
-        std::vector<uint8_t> buffer(count);
-        if (count && !memory_.read(c.rsi, buffer.data(), count)) return kernel_error(fault);
         const int32_t fd = signed32(c.rdi);
         if ((fd == 1 || fd == 2) && service == S::write) {
+            // Console output stays one bounded copy.
+            if (count > transfer_limit) return kernel_error(inval);
+            std::vector<uint8_t> buffer(count);
+            if (count && !memory_.read(c.rsi, buffer.data(), count)) return kernel_error(fault);
             if (count) std::fwrite(buffer.data(), 1, count, stderr);
             // The last bytes, for the session report: a game's own message
             // usually says why it stops.
@@ -3202,27 +3309,19 @@ int64_t PS4Libkernel::file_service(PS4KernelService service, const PS4KernelCall
         File* f = file(fd);
         if (!f || !f->writable) return kernel_error(badf);
         if (f->directory) return kernel_error(isdir);
-        ssize_t put;
-        do {
-            put = service == S::write ? ::write(f->fd, buffer.data(), count) :
-                ::pwrite(f->fd, buffer.data(), count, off_t(signed64(c.rcx)));
-        } while (put < 0 && errno == EINTR);
-        return put < 0 ? kernel_error(host_error(errno)) : int64_t(put);
+        if (!count) return 0;
+        return transfer_out(f->fd, c.rsi, count, service == S::write ? -1 : signed64(c.rcx));
     }
     // pread(fd, buffer, count, offset).
     case S::pread: {
         File* f = file(signed32(c.rdi));
         if (!f || !f->readable) return kernel_error(badf);
-        if (c.rdx > transfer_limit || signed64(c.rcx) < 0) return kernel_error(inval);
+        if (c.rdx > uint64_t(INT64_MAX) || signed64(c.rcx) < 0) return kernel_error(inval);
         const size_t count = size_t(c.rdx);
         if (count && !writable(c.rsi, count)) return kernel_error(fault);
         if (f->directory) return kernel_error(isdir);
-        std::vector<uint8_t> buffer(count);
-        ssize_t got;
-        do { got = ::pread(f->fd, buffer.data(), count, off_t(signed64(c.rcx))); } while (got < 0 && errno == EINTR);
-        if (got < 0) return kernel_error(host_error(errno));
-        if (got && !memory_.write(c.rsi, buffer.data(), size_t(got))) return kernel_error(fault);
-        return got;
+        if (!count) return 0;
+        return transfer_in(f->fd, c.rsi, count, signed64(c.rcx));
     }
     case S::fsync: {
         File* f = file(signed32(c.rdi));
@@ -4055,6 +4154,11 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::pool_stats:
         if (!c.rsi) return 0;
         for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    // SslGetCaCerts(context, {SslData* certificates, size_t count, void* pool}*).
+    case S::ssl_ca_certs:
+        if (!c.rsi) return kernel_error(inval);
+        for (uint64_t at = 0; at < 24; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
         return 0;
     case S::np_party_members: return int32_t(0x80552506U); // not in a party
     case S::np_party_state: return !c.rdi || write(c.rdi, 2, 2) ? 0 : int32_t(0x80552506U); // NotInParty
@@ -5217,16 +5321,19 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
     // VirtualQuery(address, flags, info*, size): flags 1 finds the next
     // mapping. OrbisVirtualQueryInfo: start, end, offset (u64), protection,
     // memory type (s32), flag bits (flexible 1, direct 2, stack 4, pooled 8,
-    // committed 16), name char[32]: 0x48 bytes.
+    // committed 16), name char[32]: 0x48 bytes. Bink warns about video memory
+    // that is not direct; direct memory types are not kept (0, write-back onion).
     case S::virtual_query: {
-        uint64_t start = 0, end = 0;
+        uint64_t start = 0, end = 0, direct = PS4VirtualMemory::not_direct;
         uint32_t protection = 0;
         if (!c.rdx || c.rcx < 0x48) return kernel_error(inval);
-        if (!dynamic_->query(c.rdi, (c.rsi & 1) != 0, start, end, protection)) return kernel_error(access);
+        if (!dynamic_->query(c.rdi, (c.rsi & 1) != 0, start, end, protection, &direct)) return kernel_error(access);
         uint8_t info[0x48]{};
         put_le(info, 0, start, 8); put_le(info, 8, end, 8);
         put_le(info, 24, protection, 4);
-        info[32] = 1 | 16; // Flexible, committed.
+        const bool is_direct = direct != PS4VirtualMemory::not_direct;
+        if (is_direct) put_le(info, 16, direct, 8);
+        info[32] = is_direct ? 2 | 16 : 1 | 16; // Direct or flexible, committed.
         return memory_.write(c.rdx, info, sizeof(info)) ? 0 : kernel_error(fault);
     }
     // ReserveVirtualRange(void** address, length, flags, alignment): pages
@@ -5365,6 +5472,7 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
                 (c.rcx & 0x10) != 0);
             return kernel_error(e);
         }
+        dynamic_->set_direct(mapped, c.r8);
         return write_pointer(c.rdi, mapped) ? 0 : (dynamic_->unmap(mapped, c.rsi), kernel_error(fault));
     }
     // sceKernelMapNamedFlexibleMemory(void** address, length, protection, flags, name).

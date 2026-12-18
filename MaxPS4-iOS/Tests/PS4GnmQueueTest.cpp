@@ -63,6 +63,37 @@ void benchmark(bool withSync) {
                     withSync ? "benchmark-sync" : "benchmark", buffers, packets, us);
     }
 }
+// A whole frame of a big scene: Sleeping Dogs' city submits one command buffer
+// of 74065 words and about 13500 packets. Refusing it left the game waiting
+// for the label at its end.
+void large_submission() {
+    GuestELF image;
+    auto file = guest_test::elf(40, 2, true);
+    guest_test::put(file, 0x80000, 160, 8);
+    assert(image.load(file.data(), file.size(), 6) == 0);
+    PS4GuestMemory memory(image);
+    constexpr uint64_t addresses = 0x10000, sizes = 0x10080, label = 0x10100, stream = 0x11000;
+    std::vector<uint32_t> words;
+    for (unsigned i = 0; i < 15000; ++i) words.insert(words.end(), {0xc0031000, i, 0, 0, 0}); // NOPs
+    words.insert(words.end(), {0xc0044700, 0x504, uint32_t(label), (1u << 29) | (2u << 24), 0x1234, 0});
+    uint8_t wire[8]{};
+    ps4::put_le(wire, 0, stream, 8); assert(memory.write(addresses, wire, 8));
+    ps4::put_le(wire, 0, words.size() * 4, 4); assert(memory.write(sizes, wire, 4));
+    assert(memory.write(stream, words.data(), words.size() * 4));
+    struct Host { size_t words = 0; } host;
+    PS4GnmQueue queue(memory);
+    assert(queue.host_consumer(&host, +[](void* context, const uint32_t*, size_t count) -> int32_t {
+        static_cast<Host*>(context)->words = count; return 0;
+    }) == 0);
+    for (const uint32_t kind : {PS4GnmQueue::null, PS4GnmQueue::host}) {
+        ps4::put_le(wire, 0, 0, 4); assert(memory.write(label, wire, 4));
+        uint32_t interrupts = 0;
+        assert(queue.backend(kind) == 0 && queue.submit(1, addresses, sizes, 0, 0, &interrupts) == 0 && interrupts == 1);
+        assert(memory.read(label, wire, 4) && ps4::get_le(wire, 4) == 0x1234);
+    }
+    assert(host.words == words.size() && words.size() > 74065);
+    std::puts("PASS GNM large submission: 75006 words, 15001 packets, label written");
+}
 }
 
 int main(int argc, char** argv) {
@@ -71,6 +102,7 @@ int main(int argc, char** argv) {
         benchmark(withSync);
         return 0;
     }
+    large_submission();
     GuestELF image; auto file=guest_test::elf(40,2,true);
     guest_test::put(file,4096,160,8); assert(image.load(file.data(),file.size(),6)==0);
     PS4GuestMemory memory(image); PS4Gnm writer(memory); PS4GnmQueue queue(memory), other(memory);
@@ -87,7 +119,7 @@ int main(int argc, char** argv) {
     assert(queue.submit(17,addresses,sizes,0,0)==PS4GnmQueue::error(0x1000));
     assert(queue.submit(1,UINT64_MAX,sizes,0,0)==PS4GnmQueue::error(0x1000));
     assert(queue.submit(1,addresses,sizes,addresses,sizes)==PS4GnmQueue::error(0x3fff));
-    for(auto size:{0U,3U,65536U*4+4}) {
+    for(auto size:{0U,3U,uint32_t(PS4GnmQueue::word_limit)*4+4}) {
         put(sizes,size,4); assert(submit()==PS4GnmQueue::error(0x1000));
     }
     put(sizes,28,4);

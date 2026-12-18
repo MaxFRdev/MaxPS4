@@ -29,7 +29,7 @@ namespace maxps4 {
 // before retiring it, so colour targets receive what the game drew.
 class PS4GnmQueue final {
 public:
-    static constexpr size_t buffer_limit=16, word_limit=65536, queue_limit=4;
+    static constexpr size_t buffer_limit=16, word_limit=gpu::kPM4MaxWords, queue_limit=4;
     static constexpr uint32_t none=0, diagnostic=1, null=2, software=3, host=4;
     using HostConsumer = int32_t (*)(void*, const uint32_t*, size_t);
     // Called synchronously before retirement. The consumer must copy resources
@@ -324,7 +324,7 @@ private:
     std::unique_ptr<gpu::PM4SoftwareRenderer> renderer_;
     std::mutex lock_;
     std::deque<Job> jobs_;
-    std::vector<gpu::PM4Packet> retire_packets_; // Up to 4096 packets, under lock_.
+    std::vector<gpu::PM4Packet> retire_packets_; // Under lock_.
     uint64_t next_=1;
     uint32_t kind_=none;
     bool sealed_=false, failed_=false;

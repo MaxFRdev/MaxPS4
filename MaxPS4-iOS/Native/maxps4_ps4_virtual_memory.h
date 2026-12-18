@@ -77,8 +77,14 @@ public:
     size_t moved(std::array<Moved, moved_limit>& out, size_t& count) const;
     // The mapping holding `address` (or, with `next`, the first at or after it):
     // its span of pages with the same permissions and their PS4 protection
-    // (READ 1, WRITE 2, EXEC 4). False when there is none.
-    bool query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection) const;
+    // (READ 1, WRITE 2, EXEC 4). False when there is none. `direct`, if asked
+    // for: the direct memory offset of `start`, or not_direct.
+    bool query(uint64_t address, bool next, uint64_t& start, uint64_t& end, uint32_t& protection,
+               uint64_t* direct = nullptr) const;
+    static constexpr uint64_t not_direct = UINT64_MAX;
+    // Records that the mapping place() just made at `address` shows direct
+    // memory from `offset` on.
+    void set_direct(uint64_t address, uint64_t offset);
 private:
     struct Region {
         uint64_t address;
@@ -93,6 +99,8 @@ private:
         // The permissions every page has, or 0xfe when they differ (or some
         // are unmapped): translate() then keeps the whole region at once.
         uint8_t uniform = 0xfe;
+        // Offset of the first page in direct memory (not_direct: flexible).
+        uint64_t direct = not_direct;
     };
     static uint8_t uniform_of(const std::vector<uint8_t>& pages) {
         if (pages.empty() || pages[0] == 0xff) return 0xfe;

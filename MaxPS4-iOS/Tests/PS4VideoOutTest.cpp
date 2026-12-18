@@ -88,10 +88,14 @@ int main() {
     assert(memory.write(pixels, original, sizeof(original)));
     assert(video.submit(port, 99, 1, 0) == PS4VideoOut::error(10));
     assert(video.submit(port, 0, 0, 0) == PS4VideoOut::error(6));
+    assert(video.submit(port, 0, 7, 0) == PS4VideoOut::error(6));
     assert(video.submit(port, 0, 1, uint64_t(int64_t(-123))) == 0);
     assert(video.pending(port) == 1 && video.flip_status(port, status) == 0);
     assert(read(status) == 0 && read(status + 52, 4) == 1 && read(status + 56, 4) == UINT32_MAX);
-    assert(video.submit(port, 1, 1, 0) == PS4VideoOut::error(0x12));
+    // Every SceVideoOutFlipMode (1-6) is accepted: here past the mode check
+    // to the pending flip.
+    for (int32_t mode = 1; mode <= 6; ++mode)
+        assert(video.submit(port, 1, mode, 0) == PS4VideoOut::error(0x12));
     assert(video.dropped() == 0); video.count_dropped(); assert(video.dropped() == 1);
     // A GNM flip replaces a pending one the host has not taken, once taken not.
     maxps4_videoout_frame replaced{}; uint64_t replaced_address = 0;

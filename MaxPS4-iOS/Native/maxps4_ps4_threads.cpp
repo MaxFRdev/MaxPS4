@@ -33,12 +33,15 @@ Error PS4Threads::detach(uint64_t thread) {
         if (threads_[i] == thread) { threads_[i] = 0; values_[i].fill(0); break; }
     return ok;
 }
+// A slot need not be 8-byte aligned: Orbis's libkernel stores a pointer
+// there, which x86 allows anywhere. Sleeping Dogs keeps mutexes at 4-byte
+// aligned addresses; refused (EFAULT), its init, lock and destroy all failed.
 bool PS4Threads::writable(uint64_t slot) const {
-    return slot && !(slot & 7U) && memory_.permitted(slot, 8, 6) && !memory_.permitted(slot, 8, 1);
+    return slot && memory_.permitted(slot, 8, 6) && !memory_.permitted(slot, 8, 1);
 }
 bool PS4Threads::read_token(uint64_t slot, uint64_t& token) const {
     uint8_t wire[8];
-    if (!slot || (slot & 7U) || !memory_.read(slot, wire, 8)) return false;
+    if (!slot || !memory_.read(slot, wire, 8)) return false;
     token = get_le(wire, 8);
     return true;
 }

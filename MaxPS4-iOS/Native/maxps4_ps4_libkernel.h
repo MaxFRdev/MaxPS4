@@ -210,7 +210,7 @@ enum class PS4KernelService : uint32_t {
     rtc_parse_3339, rtc_parse_any,
     // GetMemoryPoolStats(context, {u64 pool, max in use, in use, s32}*) of libSceHttp, libSceSsl and
     // libSceNpWebApi (zeros); sceNpPartyGetMembers (not in a party), sceNpPartyGetState(u16*).
-    pool_stats, np_party_members, np_party_state,
+    pool_stats, ssl_ca_certs, np_party_members, np_party_state,
     // libSceAudio3d (maxps4_ps4_audio3d.h).
     audio3d_initialize, audio3d_terminate, audio3d_default_parameters, audio3d_port_open, audio3d_port_create,
     audio3d_port_close, audio3d_object_reserve, audio3d_object_unreserve, audio3d_object_attribute,
@@ -556,6 +556,10 @@ private:
     int64_t file_service(PS4KernelService service, const PS4KernelCall& call);
     int64_t open(const PS4KernelCall& call);
     int64_t read(const PS4KernelCall& call);
+    // Host file <-> guest memory, transfer_limit bytes at a time; offset < 0
+    // uses the descriptor's own offset (read/write), else pread/pwrite.
+    int64_t transfer_in(int fd, uint64_t guest, size_t count, int64_t offset);
+    int64_t transfer_out(int fd, uint64_t guest, size_t count, int64_t offset);
     int64_t close(int32_t descriptor);
     int64_t lseek(const PS4KernelCall& call);
     int64_t stat(const PS4KernelCall& call, bool by_descriptor);

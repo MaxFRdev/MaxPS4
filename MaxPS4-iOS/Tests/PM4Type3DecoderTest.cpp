@@ -5,7 +5,7 @@ using namespace maxps4::gpu;
 int main() {
     std::vector<PM4Packet> reused;
     auto error = [&](const std::uint32_t* words, std::size_t count,
-                    std::size_t packets = 4096, std::size_t limit = 65536) {
+                    std::size_t packets = kPM4MaxPackets, std::size_t limit = kPM4MaxWords) {
         const auto decoded = decodePM4Type3(words, count, packets, limit);
         const auto validated = validatePM4Type3(words, count, packets, limit);
         assert(decodePM4Type3Into(words, count, reused, packets, limit) == validated);
@@ -40,7 +40,7 @@ int main() {
     assert(error(padded, 8) == PM4Error::none);
     assert(error(padded, 8, 2) == PM4Error::too_many_packets);
     assert(error(nullptr, 0) == PM4Error::none);
-    assert(error(commands, 65537) == PM4Error::too_many_words);
+    assert(error(commands, kPM4MaxWords + 1) == PM4Error::too_many_words);
 
     const auto onlyDraw = [](const PM4Packet& packet) { return packet.opcode == 0x2d; };
     assert(decodePM4Type3IntoIf(padded, 8, reused, onlyDraw) == PM4Error::none);

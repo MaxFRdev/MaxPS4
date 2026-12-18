@@ -135,7 +135,35 @@ int main() {
         assert(microImages.size() == 1 && microImages.begin()->second.size() == 64 * 2); // one padded tile
         for (unsigned lane = 0; lane < 3; ++lane) for (unsigned c = 0; c < 2; ++c)
             assert(micro.exports[1].value[c][lane] == wave.exports[1].value[c][lane]);
-        // A 2D (macro) tiled texture is refused, not read as linear.
+        // The software renderer reads a 2D (macro) tiled texture through its layout, and what it drew
+        // itself (or a depth tiling) linearly.
+        GCNMemory macro = arena.memory;
+        std::unordered_set<std::uint64_t> drawn;
+        macro.read = [&](std::uint64_t a, void* out, std::size_t n) {
+            if (a < 0x15000) return arena.memory.read(a, out, n);
+            std::vector<std::uint8_t> surface(std::size_t(gcnSurfaceBytes(14, 4, 2, 2)) + n, 0);
+            for (unsigned row = 0; row < 2; ++row) for (unsigned x = 0; x < 4; ++x)
+                std::memcpy(surface.data() + (drawn.empty() ? gcnElementOffset(14, x, row, 4, 2) : (row * 4 + x) * 2), &texels[x], 2);
+            if (a - 0x15000 + n > surface.size()) return false;
+            std::memcpy(out, surface.data() + (a - 0x15000), n);
+            return true;
+        };
+        for (const unsigned pass : {0u, 1u, 2u}) {
+            if (pass) drawn.insert(pass == 1 ? 0x15000 : 1);
+            GCNWave reader(macro, 4);
+            reader.linearImages = &drawn;
+            for (unsigned n = 0; n < 8; ++n) reader.s[n] = tsharp[n];
+            for (unsigned n = 0; n < 4; ++n) { reader.s[8 + n] = ssharp[n]; reader.s[12 + n] = vsharp[n]; }
+            reader.s[0] = 0x150; reader.s[3] = pass == 2 ? 0x9000032e : 0x90e0032e;
+            if (pass == 2) drawn.erase(0x15000);
+            reader.setExec(0x7);
+            for (unsigned lane = 0; lane < 4; ++lane) { reader.v(0, lane) = u32(i[lane]); reader.v(1, lane) = 0; }
+            reader.attribute = wave.attribute;
+            if (!reader.run(0x10000)) { std::printf("%s\n", reader.error.c_str()); assert(false); }
+            for (unsigned lane = 0; lane < 3; ++lane) for (unsigned c = 0; c < 2; ++c)
+                assert(reader.exports[1].value[c][lane] == wave.exports[1].value[c][lane]);
+        }
+        // A 2D (macro) tiled texture is refused otherwise, not read as linear.
         arena.put(0x12000 - 0x2000, 0); // unrelated write keeps the arena in use
         GCNWave tiled(arena.memory, 4);
         for (unsigned n = 0; n < 8; ++n) tiled.s[n] = tsharp[n];
@@ -235,6 +263,32 @@ int main() {
         // Unmapped code fails with a message instead of running garbage.
         GCNWave lost(arena.memory, 1);
         assert(!lost.run(0x30000) && lost.error == "unreadable code");
+    }
+    { // The legacy, packing and 64-bit shift operations (Sleeping Dogs' title screen uses v_mac_legacy_f32).
+        Arena arena;
+        struct Case { unsigned op; std::uint32_t a, b, c, old, result, high; };
+        const std::uint32_t inf = u32(INFINITY), nan = 0x7fc00000;
+        const Case cases[] = {
+            {262, u32(2.0f), u32(3.0f), 0, u32(1.0f), u32(7.0f), 0}, {262, 0, inf, 0, u32(5.0f), u32(5.0f), 0}, // 0 * anything is 0
+            {269, u32(1.0f), u32(2.0f), 0, 0, u32(1.0f), 0}, {269, nan, u32(2.0f), 0, 0, u32(2.0f), 0},
+            {270, u32(1.0f), u32(2.0f), 0, 0, u32(2.0f), 0}, {270, nan, u32(2.0f), 0, 0, u32(2.0f), 0},
+            {300, u32(300.0f), 1, 0, 0x11223344, 0x1122ff44, 0}, {350, u32(7.6f), 2, 0x11223344, 0, 0x11083344, 0},
+            {301, u32(-1.0f), u32(0.5f), 0, 0, 0x8001u | 0x4000u << 16, 0}, {302, u32(2.0f), u32(-1.0f), 0, 0, 0xffff, 0},
+            {304, 70000, 5, 0, 0, 0x5ffff, 0}, {305, 0xfffe0000, 40000, 0, 0, 0x7fff8000, 0},
+            {333, 0x01ff0203, 0x03ff0204, 0x01, 0, 0x02ff0204, 0},
+            {353, 0x80000001, 4, 0, 0, 0x10, 0x28}, {354, 0x80000001, 1, 0, 0, 0x40000000, 1}, {355, 1, 33, 0, 0, 1, 0}};
+        for (const Case& c : cases) {
+            // v4 = op(v0, v2, v3); v1 is the high half of v0 where it is 64-bit.
+            arena.code(0x10000, {0x34u << 26 | c.op << 17 | 4, 256u | 258u << 9 | 259u << 18, 0xbf810000});
+            GCNWave wave(arena.memory, 2);
+            wave.setExec(1);
+            for (unsigned lane = 0; lane < 2; ++lane) {
+                wave.v(0, lane) = c.a; wave.v(1, lane) = 2; wave.v(2, lane) = c.b; wave.v(3, lane) = c.c; wave.v(4, lane) = c.old; wave.v(5, lane) = 0;
+            }
+            if (!wave.run(0x10000)) { std::printf("%s\n", wave.error.c_str()); assert(false); }
+            if (wave.v(4, 0) != c.result || wave.v(5, 0) != c.high) std::printf("op %u: %08x %08x\n", c.op, wave.v(4, 0), wave.v(5, 0));
+            assert(wave.v(4, 0) == c.result && wave.v(5, 0) == c.high && wave.v(4, 1) == c.old);
+        }
     }
     std::puts("PASS GCN interpreter: embedded VS, quad PS (interp, sample, swizzle, WQM, branch, compressed export), fetch-shader VS, packed vertex formats");
 }
