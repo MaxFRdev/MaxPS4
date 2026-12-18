@@ -2,6 +2,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
+#include <chrono>
 #include <fcntl.h>
 #include <memory>
 #include <new>
@@ -169,11 +170,17 @@ extern "C" int32_t maxps4_pairing_session_open(int32_t kind, const uint8_t *pair
 
 extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
                                                 const uint8_t *stream, size_t stream_length, uint32_t replies,
-                                                char *out, size_t out_length, int32_t *stage) {
+                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns) {
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;
+    if (timings_ns) for (int i = 0; i < 3; ++i) timings_ns[i] = 0;
     copy_out(out, out_length, "");
     if (!session || !session->adapter || !session->handshake || !stream || !stream_length || !replies)
         return -EINVAL;
+    using Clock = std::chrono::steady_clock;
+    const auto since = [](Clock::time_point start) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+    };
+    auto step = Clock::now();
     // A new debugserver connection per round: debugserver ends its session at D.
     // The adapter and handshake are only borrowed.
     DebugConnection connection;
@@ -195,6 +202,8 @@ extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
         if (!ok) return fail(error, MAXPS4_PAIRING_STAGE_NOACK, stage, out, out_length, "QStartNoAckMode");
         debug_proxy_set_ack_mode(connection.debug, 0);
     }
+    if (timings_ns) timings_ns[0] = since(step);
+    step = Clock::now();
     // One write: vAttach stops this whole process (this thread and the
     // userspace TCP stack included), so every later packet of the round must
     // already be on its way. debugserver runs them in order and D resumes us.
@@ -212,6 +221,11 @@ extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
         collected += '\n';
         if (response) idevice_string_free(response);
     }
+    if (timings_ns) timings_ns[1] = since(step);
+    step = Clock::now();
+    debug_proxy_free(connection.debug);
+    connection.debug = nullptr;
+    if (timings_ns) timings_ns[2] = since(step);
     copy_out(out, out_length, collected);
     return 0;
 }
@@ -228,8 +242,9 @@ extern "C" int32_t maxps4_pairing_session_open(int32_t, const uint8_t *, size_t,
     return -ENOTSUP;
 }
 extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *, const uint8_t *, size_t, uint32_t,
-                                                char *out, size_t out_length, int32_t *stage) {
+                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns) {
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;
+    if (timings_ns) for (int i = 0; i < 3; ++i) timings_ns[i] = 0;
     copy_out(out, out_length, "idevice absent de cette version");
     return -ENOTSUP;
 }

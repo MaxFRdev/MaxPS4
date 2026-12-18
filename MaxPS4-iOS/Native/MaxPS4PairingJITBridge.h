@@ -56,9 +56,12 @@ int32_t maxps4_pairing_session_open(int32_t kind, const uint8_t *pairing, size_t
 // prepares and detaches from THIS process, which is stopped in between), then
 // read `replies` packets and close the connection. Replies are copied to `out`,
 // one per line, NUL-terminated; the error message of a failing stage instead.
+// `timings_ns` (may be null) gets, in nanoseconds: [0] debugserver connection
+// and no-ack mode, [1] send to last reply (attach, writes, detach: MaxPS4 is
+// stopped for most of it), [2] closing the connection.
 int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
                                      const uint8_t *stream, size_t stream_length, uint32_t replies,
-                                     char *out, size_t out_length, int32_t *stage);
+                                     char *out, size_t out_length, int32_t *stage, uint64_t timings_ns[3]);
 
 void maxps4_pairing_session_close(MaxPS4PairingSession *session);
 

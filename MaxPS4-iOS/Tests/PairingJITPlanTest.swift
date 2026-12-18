@@ -18,28 +18,40 @@ struct PairingJITPlanTest {
         let regions: [UInt64] = [0x2_0000_0000, 0x3_0000_0000, 0x4_0000_0000]
         let mailboxWrite = "M100008008,20:0100000000000000" + "0000000002000000" + "0000000003000000" + "0000000004000000"
         let nonceWrite = "M100008000,8:0df0fecaefbeadde"
-        func isPageWrite(_ payload: String) -> Bool { payload.hasPrefix("M") && payload.hasSuffix(",1:69") }
+        func isPageWrite(_ payload: String) -> Bool {
+            payload.hasPrefix("M") && (payload.hasSuffix(",1:69") || payload.hasSuffix(",2:6969"))
+        }
+        // The 16 KiB pages a write touches: one, or two across a page boundary.
+        func pagesTouched(_ payload: String) -> [UInt64] {
+            let parts = payload.dropFirst().split(separator: ",")
+            let address = UInt64(parts[0], radix: 16)!
+            let length: UInt64 = parts[1].hasPrefix("2:") ? 2 : 1
+            return Array(Set((0..<length).map { (address + $0) / 16384 * 16384 })).sorted()
+        }
 
-        // 32 MiB code cache: 1 + 2048 + 1 page writes, in two rounds of at most 2048.
+        // 64 MiB code cache: 4,096 pages in 2,048 two-page writes, plus one
+        // single-page write each for the dispatcher and the canary: 2 rounds.
         let mib16: UInt64 = 16 * 1024 * 1024
-        let mib32: UInt64 = 32 * 1024 * 1024
-        let small: [UInt64] = [16384, mib32, 16384]
+        let mib64: UInt64 = 64 * 1024 * 1024
+        let small: [UInt64] = [16384, mib64, 16384]
         guard let plan = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce,
                                              regions: regions, sizes: small, hostPageSize: 16384) else {
             preconditionFailure("valid plan refused")
         }
-        precondition(MaxPS4PairingJITPlan.pagesPerRound == 2048)
+        precondition(MaxPS4PairingJITPlan.writesPerRound == 2048)
         precondition(plan.rounds.count == 2, "\(plan.rounds.count)")
+        precondition(plan.pages == 4098, "\(plan.pages)")
         precondition(plan.pageWrites == 2050, "\(plan.pageWrites)")
         let first = plan.rounds[0].payloads
         precondition(first.count == 1 + 2048 + 1, "\(first.count)")
         precondition(first.first == "vAttach;1a2b" && first.last == "D")
         precondition(first[1] == "M200000000,1:69")
-        precondition(first[2] == "M300000000,1:69")
-        precondition(first[3] == "M300004000,1:69")
-        precondition(first[2048] == "M301ff8000,1:69")
+        precondition(first[2] == "M300003fff,2:6969") // Last byte of page 0, first byte of page 1.
+        precondition(pagesTouched(first[2]) == [0x3_0000_0000, 0x3_0000_4000])
+        precondition(first[3] == "M30000bfff,2:6969")
+        precondition(first[2048] == "M303ff3fff,2:6969")
         precondition(!first.contains(mailboxWrite) && !first.contains(nonceWrite)) // Never published early.
-        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M301ffc000,1:69", "M400000000,1:69",
+        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M303ffbfff,2:6969", "M400000000,1:69",
                                                  mailboxWrite, nonceWrite, "D"], "\(plan.rounds[1].payloads)")
         precondition(plan.expectedReplies == 2050 + 6)
         for round in plan.rounds {
@@ -51,23 +63,31 @@ struct PairingJITPlanTest {
             precondition(round.expectedReplies == round.payloads.count)
         }
 
-        // The real 512 MiB code cache: 32,770 page writes in 17 rounds, every
-        // page exactly once and in address order, the mailbox in the last one.
+        // An odd page count: the last page of the region gets a write of its own.
+        let odd = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
+                                       sizes: [16384, 3 * 16384, 16384], hostPageSize: 16384)!
+        precondition(odd.pages == 5 && odd.rounds.count == 1)
+        precondition(Array(odd.rounds[0].payloads[1...3]) == ["M200000000,1:69", "M300003fff,2:6969", "M300008000,1:69"])
+
+        // The real 512 MiB code cache: 32,770 pages in 16,386 writes and 9
+        // rounds, every page exactly once and in address order, the mailbox in
+        // the last round only.
         let full: [UInt64] = [16384, 512 * 1024 * 1024, 16384]
         let fullRegions: [UInt64] = [0x2_0000_0000, 0x3_0000_0000, 0x5_0000_0000]
         guard let large = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce,
                                               regions: fullRegions, sizes: full, hostPageSize: 16384) else {
             preconditionFailure("512 MiB plan refused")
         }
-        precondition(large.pageWrites == 32770, "\(large.pageWrites)")
-        precondition(large.rounds.count == 17, "\(large.rounds.count)")
-        var expected: [String] = ["M200000000,1:69"]
-        for pageIndex in 0..<UInt64(32768) { expected.append("M" + String(0x3_0000_0000 + pageIndex * 16384, radix: 16) + ",1:69") }
-        expected.append("M500000000,1:69")
-        precondition(large.rounds.flatMap { $0.payloads.filter(isPageWrite) } == expected)
+        precondition(large.pages == 32770, "\(large.pages)")
+        precondition(large.pageWrites == 16386, "\(large.pageWrites)")
+        precondition(large.rounds.count == 9, "\(large.rounds.count)")
+        var expected: [UInt64] = [0x2_0000_0000]
+        for pageIndex in 0..<UInt64(32768) { expected.append(0x3_0000_0000 + pageIndex * 16384) }
+        expected.append(0x5_0000_0000)
+        precondition(large.rounds.flatMap { $0.payloads.filter(isPageWrite).flatMap(pagesTouched) } == expected)
         for (index, round) in large.rounds.enumerated() {
             precondition(round.payloads.first == "vAttach;1a2b" && round.payloads.last == "D")
-            precondition(round.payloads.filter(isPageWrite).count <= MaxPS4PairingJITPlan.pagesPerRound)
+            precondition(round.payloads.filter(isPageWrite).count <= MaxPS4PairingJITPlan.writesPerRound)
             precondition(round.stream.count < 48 * 1024, "round \(index): \(round.stream.count)")
             let publishes = round.payloads.contains { $0.hasPrefix("M100008") }
             precondition(publishes == (index == large.rounds.count - 1))
@@ -78,7 +98,7 @@ struct PairingJITPlanTest {
         // 4 KiB host pages: the canary region still gets one write.
         let paged = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce,
                                          regions: [0x2_0000_0000, 0x3_0000_0000, 0x4_0000_1000],
-                                         sizes: [16384, mib32, 4096], hostPageSize: 4096)!
+                                         sizes: [16384, mib64, 4096], hostPageSize: 4096)!
         precondition(paged.rounds[1].payloads[2] == "M400001000,1:69")
 
         // Invalid requests are refused before anything is sent.
@@ -124,7 +144,7 @@ struct PairingJITPlanTest {
         precondition(publishing.evaluate(publication) == .writeRefused(index: 4, reply: "E09"))
 
         // A launch after an unfinished activation or check explains it.
-        precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/17").contains("manche 3/17"))
+        precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/9").contains("manche 3/9"))
         precondition(MaxPS4PairingJITMessage.interruptedCheck().contains("Vérifier l’activation"))
 
         // Messages for each connection stage.
@@ -136,6 +156,6 @@ struct PairingJITPlanTest {
         precondition(MaxPS4PairingJITMessage.connection(stage: 10, detail: "").contains("RPPairing"))
         precondition(MaxPS4PairingJITMessage.vpnUnreachable(status: -61, port: 49152).contains("10.7.0.1:49152"))
         precondition(MaxPS4PairingJITPlan.remotePairingFallbackPort == 49152)
-        print("PASS pairing JIT plan: GDB framing, 512 MiB prepared in rounds (attach/prepare/detach, mailbox last), invalid requests refused, replies and failures explained")
+        print("PASS pairing JIT plan: GDB framing, 512 MiB prepared two pages per write in 9 rounds (attach/prepare/detach, mailbox last), invalid requests refused, replies and failures explained")
     }
 }

@@ -95,6 +95,9 @@ enum MaxPS4PairingActivation {
         let tunnel = seconds(since: started)
         let roundsStarted = DispatchTime.now().uptimeNanoseconds
         var slowest: UInt64 = 0
+        // Per-round split from the bridge: connection + no-ack, attached, close.
+        var timings: [UInt64] = [0, 0, 0]
+        var split: [UInt64] = [0, 0, 0]
         // One debugserver session per round; only the last publishes the mailbox.
         for (index, round) in plan.rounds.enumerated() {
             progress?(index + 1, plan.rounds.count)
@@ -103,11 +106,14 @@ enum MaxPS4PairingActivation {
             let stream = round.stream
             let status: Int32 = stream.withUnsafeBytes { streamBytes in
                 output.withUnsafeMutableBufferPointer { out in
-                    maxps4_pairing_session_round(
-                        session, streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
-                        UInt32(round.expectedReplies), out.baseAddress, out.count, &stage)
+                    timings.withUnsafeMutableBufferPointer { measured in
+                        maxps4_pairing_session_round(
+                            session, streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
+                            UInt32(round.expectedReplies), out.baseAddress, out.count, &stage, measured.baseAddress)
+                    }
                 }
             }
+            for part in 0..<3 { split[part] += timings[part] }
             let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
             slowest = max(slowest, DispatchTime.now().uptimeNanoseconds - roundStarted)
             guard status == 0 else {
@@ -128,11 +134,14 @@ enum MaxPS4PairingActivation {
         }
         let roundsTotal = Double(DispatchTime.now().uptimeNanoseconds - roundsStarted) / 1e9
         let average = roundsTotal / Double(plan.rounds.count)
-        let timing = String(format: "manches %.2f s (%.2f s en moyenne, %.2f s au plus)", roundsTotal, average, Double(slowest) / 1e9)
+        let rounds = Double(plan.rounds.count)
+        let timing = String(format: "manches %.2f s (%.2f s en moyenne, %.2f s au plus ; par manche : connexion %.2f s, attaché %.2f s, fermeture %.2f s)",
+                            roundsTotal, average, Double(slowest) / 1e9,
+                            Double(split[0]) / 1e9 / rounds, Double(split[1]) / 1e9 / rounds, Double(split[2]) / 1e9 / rounds)
         let total = seconds(since: started)
         return Result(succeeded: true,
                       message: String(localized: "Mémoire JIT préparée par debugserver. Vérification du JIT…", bundle: .maxps4),
-                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver, \(plan.pageWrites) pages préparées, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).\nDurée \(total) : tunnel \(tunnel), \(timing).")
+                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver, \(plan.pages) pages préparées en \(plan.pageWrites) écritures, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).\nDurée \(total) : tunnel \(tunnel), \(timing).")
 #else
         return Result(succeeded: false, message: String(localized: "Cette configuration ne contient pas le fournisseur FEXCore.", bundle: .maxps4), detail: "")
 #endif
