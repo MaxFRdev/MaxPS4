@@ -173,6 +173,9 @@ private struct GameMetalSurface: UIViewRepresentable {
 
 struct MaxPS4GameView: View {
     let directory: URL
+    // The automatic test launch (MaxPS4HomeView.autoLaunch): play at once,
+    // as if Jouer had been tapped.
+    var autoStart = false
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingMenu = false
@@ -300,7 +303,12 @@ struct MaxPS4GameView: View {
         .statusBarHidden(true)
         // Games are played in landscape: turn the iPhone there while this
         // screen is shown, and back to portrait for the library after.
-        .onAppear { MaxPS4Orientation.landscape() }
+        .onAppear {
+            MaxPS4Orientation.landscape()
+#if MAXPS4_FEX_APP
+            if autoStart, !hasLaunched { play() }
+#endif
+        }
         .onDisappear { MaxPS4Orientation.release() }
         .persistentSystemOverlays(.hidden)
         // Controls sit near the edges: touches there reach them first, not the system.
@@ -438,6 +446,22 @@ struct MaxPS4GameView: View {
         .padding(24)
     }
 #if MAXPS4_FEX_APP
+    // Jouer, or the automatic test launch (autoStart).
+    private func play() {
+        // Shown only with a Metal device (see body).
+        guard let device else { return }
+        touch = 0; leftStick = .zero; rightStick = .zero; hasLaunched = true
+        MaxPS4GameFolders.shared.remember(directory)
+        let update = MaxPS4GameFolders.useUpdate(for: directory) ? MaxPS4GameFolders.shared.update(for: directory)?.url : nil
+        let addons = MaxPS4GameFolders.shared.addons(for: directory)
+        // Without developer mode the options take their default
+        // values whatever was stored: TSO and native textures on
+        // (Sonic Mania stutters without TSO), the profiler off.
+        session.start(url: directory, update: update, addons: addons, device: device,
+                      nativeTextures: !developer || nativeTextures, tso: !developer || tso,
+                      outputHeight: outputHeight, profiling: developer && profiling,
+                      frameTiming: developer && frameTiming)
+    }
     // Start, end-of-session outcome and per-game settings, shown while no game runs.
     private var sessionPanel: some View {
         VStack(spacing: 18) {
@@ -461,21 +485,8 @@ struct MaxPS4GameView: View {
                         .font(.caption2).foregroundStyle(.secondary)
                 }
             }
-            Button(hasLaunched ? "Rejouer" : "Jouer") {
-                // Shown only with a Metal device (see body).
-                guard let device else { return }
-                touch = 0; leftStick = .zero; rightStick = .zero; hasLaunched = true
-                MaxPS4GameFolders.shared.remember(directory)
-                let update = MaxPS4GameFolders.useUpdate(for: directory) ? MaxPS4GameFolders.shared.update(for: directory)?.url : nil
-                let addons = MaxPS4GameFolders.shared.addons(for: directory)
-                // Without developer mode the options take their default
-                // values whatever was stored: TSO and native textures on
-                // (Sonic Mania stutters without TSO), the profiler off.
-                session.start(url: directory, update: update, addons: addons, device: device,
-                              nativeTextures: !developer || nativeTextures, tso: !developer || tso,
-                              outputHeight: outputHeight, profiling: developer && profiling,
-                              frameTiming: developer && frameTiming)
-            }.maxGlassButton(prominent: true).tint(.cyan)
+            Button(hasLaunched ? "Rejouer" : "Jouer") { play() }
+                .maxGlassButton(prominent: true).tint(.cyan)
             Picker("Affichage", selection: $scaling) {
                 Text("Ajuster").tag("fit")
                 Text("Remplir").tag("fill")

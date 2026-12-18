@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import UIKit
 
 private enum MaxPS4Tab: Hashable { case home, games, settings }
-private struct MaxPS4PlayingFolder: Identifiable { let id = UUID(); let url: URL }
+private struct MaxPS4PlayingFolder: Identifiable { let id = UUID(); let url: URL; var autoStart = false }
 
 struct MaxPS4HomeView: View {
     @EnvironmentObject private var emulator: MaxPS4Emulator
@@ -89,7 +89,7 @@ struct MaxPS4HomeView: View {
         // opening and leaves the home screen stuck, Jouer included: close it,
         // then open the game once it is gone.
         message = nil
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { playingFolder = MaxPS4PlayingFolder(url: game) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { playingFolder = MaxPS4PlayingFolder(url: game, autoStart: true) }
     }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
@@ -133,7 +133,7 @@ struct MaxPS4HomeView: View {
         tabs
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingGameDirectory) { MaxPS4GameDirectoryView() }
-        .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url) }
+        .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url, autoStart: $0.autoStart) }
         .sheet(item: $detailsFolder) { folder in
             MaxPS4GameDetailsView(url: folder.url) {
                 // Once the sheet is gone: a cover cannot open over it.
