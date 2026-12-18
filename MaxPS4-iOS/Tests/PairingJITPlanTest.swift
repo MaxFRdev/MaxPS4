@@ -64,8 +64,9 @@ struct PairingJITPlanTest {
         }
 
         // An odd page count: the last page of the region gets a write of its own.
+        let threePages: UInt64 = 3 * 16384
         let odd = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
-                                       sizes: [16384, 3 * 16384, 16384], hostPageSize: 16384)!
+                                       sizes: [16384, threePages, 16384], hostPageSize: 16384)!
         precondition(odd.pages == 5 && odd.rounds.count == 1)
         precondition(Array(odd.rounds[0].payloads[1...3]) == ["M200000000,1:69", "M300003fff,2:6969", "M300008000,1:69"])
 
