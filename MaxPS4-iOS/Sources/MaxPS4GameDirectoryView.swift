@@ -22,13 +22,13 @@ struct MaxPS4GameDirectoryView: View {
                         Label(directory.lastPathComponent, systemImage: "folder.fill")
                             .font(.headline).foregroundStyle(.cyan)
                             .padding(18).frame(maxWidth: .infinity, alignment: .leading)
-                            .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 20))
+                            .maxGlass(RoundedRectangle(cornerRadius: 20), fallback: 0.06)
                         Button { playing = true } label: {
                             Label("Continuer", systemImage: "play.fill").frame(maxWidth: .infinity).padding(.vertical, 8)
-                        }.buttonStyle(.borderedProminent).tint(.blue)
+                        }.maxGlassButton(prominent: true).tint(.blue)
                     }
                     Button(directory == nil ? "Choisir le dossier du jeu" : "Changer de dossier") { importing = true }
-                        .buttonStyle(.bordered).tint(.cyan)
+                        .maxGlassButton().tint(.cyan)
                     if let importError { Text(importError).font(.footnote).foregroundStyle(.orange) }
                     Spacer(minLength: 20)
                     Button { showingJIT = true } label: { Label("Activer le JIT avec StikDebug", systemImage: "bolt.fill") }
@@ -154,7 +154,7 @@ struct MaxPS4GameDirectoryView: View {
             guard depth < 6 else { return }
             for entry in entries where walked.count < 400
                 && (try? entry.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true
-                && !["Fichiers importés", "MaxPS4Games", "Sauvegardes", "Rapports"].contains(entry.lastPathComponent) {
+                && !["Fichiers importés", "MaxPS4Games", "Sauvegardes", "Rapports", "Captures"].contains(entry.lastPathComponent) {
                 visit(entry, depth: depth + 1)
             }
         }
@@ -310,6 +310,43 @@ enum MaxPS4Reports {
     static func live(for game: URL) -> URL {
         folder.appendingPathComponent("\(MaxPS4Saves.gameID(for: game))-en-cours.txt")
     }
+    // The report of the last run if the app closed during it, made at the
+    // next launch from the live report it left (and the crash records of
+    // MaxPS4CrashLog.mm / the FEX fault guard): "<ID>-fermeture-<date>.txt".
+    static private(set) var lastClosure: URL?
+    static func recoverClosures() {
+        let manager = FileManager.default
+        let documents = manager.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let crashLog = documents.appendingPathComponent("maxps4-fermeture.txt")
+        let faultLog = documents.appendingPathComponent("maxps4-fatal-fault.txt")
+        let crash = (try? String(contentsOf: crashLog, encoding: .utf8)) ?? ""
+        let lives = ((try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
+            .filter { $0.lastPathComponent.hasSuffix("-en-cours.txt") }
+        for live in lives {
+            let text = (try? String(contentsOf: live, encoding: .utf8)) ?? ""
+            let ended = (try? live.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+            var faults = ""
+            if let date = (try? faultLog.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
+               date > ended.addingTimeInterval(-120), let all = try? String(contentsOf: faultLog, encoding: .utf8) {
+                faults = String(all.suffix(8_192))
+            }
+            let id = String(live.lastPathComponent.dropLast("-en-cours.txt".count))
+            let stamp = DateFormatter(); stamp.dateFormat = "yyyyMMdd-HHmmss"; stamp.locale = Locale(identifier: "en_US_POSIX")
+            let file = folder.appendingPathComponent("\(id)-fermeture-\(stamp.string(from: ended)).txt")
+            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
+            let revision = (Bundle.main.object(forInfoDictionaryKey: "MaxPS4SourceRevision") as? String).map { " (" + $0.prefix(7) + ")" } ?? ""
+            let cause = crash.isEmpty && faults.isEmpty
+                ? "Aucune trace de plantage enregistrée : iOS a probablement fermé l'app (mémoire, chaleur) ou le plantage n'a pas pu être intercepté."
+                : crash + (faults.isEmpty ? "" : "\nJournal FEXCore (maxps4-fatal-fault.txt) :\n" + faults)
+            let report = "MaxPS4 build \(version)\(revision) · rapport de fermeture · dernier état écrit le \(ended)\n\n"
+                + "Cause :\n" + cause + "\n\nDernier état du jeu avant la fermeture :\n\n" + text
+            if (try? report.write(to: file, atomically: true, encoding: .utf8)) != nil {
+                try? manager.removeItem(at: live)
+                lastClosure = file
+            }
+        }
+        if !lives.isEmpty || !crash.isEmpty { try? manager.removeItem(at: crashLog) }
+    }
     static func write(_ text: String, to file: URL) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try? text.write(to: file, atomically: true, encoding: .utf8)
@@ -318,7 +355,9 @@ enum MaxPS4Reports {
         let stamp = DateFormatter(); stamp.dateFormat = "yyyyMMdd-HHmmss"; stamp.locale = Locale(identifier: "en_US_POSIX")
         let file = folder.appendingPathComponent("\(MaxPS4Saves.gameID(for: game))-\(stamp.string(from: Date())).txt")
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
-        let header = "MaxPS4 build \(version) · \(game.lastPathComponent) · \(Date())\n\n"
+        // The source revision the IPA was built from: each CI build has its own.
+        let revision = (Bundle.main.object(forInfoDictionaryKey: "MaxPS4SourceRevision") as? String).map { " (" + $0.prefix(7) + ")" } ?? ""
+        let header = "MaxPS4 build \(version)\(revision) · \(game.lastPathComponent) · \(Date())\n\n"
         do {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             try (header + text).write(to: file, atomically: true, encoding: .utf8)

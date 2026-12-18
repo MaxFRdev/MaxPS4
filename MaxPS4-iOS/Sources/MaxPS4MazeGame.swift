@@ -133,7 +133,7 @@ struct MaxPS4MazeGame: View {
                 .foregroundStyle(.white.opacity(0.6))
         }
         .padding(14)
-        .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 15))
+        .maxGlass(RoundedRectangle(cornerRadius: 15), fallback: 0.07)
         .onAppear {
             if pellets.isEmpty && !finished { reset() }
         }

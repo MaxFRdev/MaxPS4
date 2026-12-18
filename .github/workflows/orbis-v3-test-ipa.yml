@@ -23,6 +23,13 @@ jobs:
           brew install ninja xcodegen
       - name: Build required host-side fixture for IPA packaging
         run: bash scripts/build-fexcore-darwin-ios.sh build/aether-app build/fex-app-host --host-runtime
+      - name: Select Xcode 26 for the app (iOS 26 SDK, Liquid Glass) when installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode/Contents/Developer"; else echo "No Xcode 26: the app keeps its pre-glass look"; fi
+          xcodebuild -version
       - name: Build and verify separate Orbis Test IPA
         run: bash scripts/build-orbis-test-ipa.sh build/aether-app
       - uses: actions/upload-artifact@v4

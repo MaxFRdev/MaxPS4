@@ -5,7 +5,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <new>
 #include <random>
+#include <thread>
 using namespace maxps4;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d step %zu: %s\n", __LINE__, step, #c); return 1; } } while (0)
 int main() {
@@ -93,6 +95,34 @@ int main() {
             }
         }
     }
-    std::printf("PASS %zu random steps, %zu pages mapped, %zu bytes allocated\n", step, model.size(), vm.allocated());
+    // translate()'s per-thread spans: valid only while nothing changed, in
+    // this instance (protect, unmap, a new mapping at the same address, another
+    // thread's unmap, a new instance where the old one was).
+    vm.reset();
+    {
+        uint64_t a = 0;
+        CHECK(vm.place(0, 4 * page, 0, 3, false, a) == ps4::ok);
+        const uint8_t* first = vm.translate(a + page, 16, 4);
+        CHECK(first && vm.translate(a + 3 * page, 16, 2) == first + 2 * page); // the whole region kept
+        CHECK(vm.protect(a + 2 * page, page, 1) == ps4::ok);
+        CHECK(!vm.translate(a + 2 * page, 16, 2) && vm.translate(a + 2 * page, 16, 4) && vm.translate(a + 3 * page, 16, 2));
+        CHECK(vm.unmap(a, 4 * page) == ps4::ok);
+        CHECK(!vm.translate(a + page, 16, 4) && !vm.translate(a + 3 * page, 16, 4));
+        uint64_t again = 0;
+        CHECK(vm.place(0, 4 * page, 0, 1, false, again) == ps4::ok && again == a); // the first free span again
+        CHECK(vm.translate(a + page, 16, 4) && !vm.translate(a + page, 16, 2));
+        CHECK(vm.translate(a, 16, 4)); // cached here, unmapped by another thread
+        std::thread([&] { (void)vm.unmap(a, 4 * page); }).join();
+        CHECK(!vm.translate(a, 16, 4));
+    }
+    for (int round = 0; round < 3; ++round) {
+        alignas(PS4VirtualMemory) unsigned char storage[sizeof(PS4VirtualMemory)];
+        auto* other = new (storage) PS4VirtualMemory(image); // the same address every round
+        uint64_t a = 0;
+        CHECK(other->place(0, page, 0, round == 1 ? 1 : 3, false, a) == ps4::ok);
+        CHECK(other->translate(a, 16, 4) && (other->translate(a, 16, 2) != nullptr) == (round != 1));
+        other->~PS4VirtualMemory();
+    }
+    std::printf("PASS %zu random steps, %zu pages mapped, %zu bytes allocated; translation spans dropped on every change\n", step, model.size(), vm.allocated());
     return 0;
 }

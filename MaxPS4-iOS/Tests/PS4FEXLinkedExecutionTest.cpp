@@ -148,6 +148,98 @@ static int animatedGuestTest() {
     std::puts("PASS guest x86-64 autonomous sprite animation and collision across 20 real FEX frames");
     return 0;
 }
+// A garbage collector's stop-the-world: the counting child is suspended (in
+// JIT code it stops in its signal handler; with `hle` it may also stop at the
+// end of its scePthreadSelf call), its context read (the registers it set,
+// RSP on its own stack, RIP in its loop or, at a call, anywhere), the count
+// does not move while suspended and moves again once resumed.
+static int suspend_test(bool hle) {
+    {
+        uint64_t child=0, child_size=0;
+        auto app = orbis_execution::make_general_suspend_app(hle,&child,&child_size);
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        const int limited = maxps4_fex_engine_set_time_limit(process,10000); // no limit under the simulator
+        CHECK(limited==0 || (hle && limited==-ENOTSUP));
+        for (int repeat=0;repeat<2;++repeat) {
+            uint64_t observed=99, logical_entry=0; uint32_t cpu=0;
+            const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+            maxps4_fex_cpu_report report{};
+            CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+            uint8_t counts[16]{}, context[0x500]{}, count[8]{};
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_counts+relocation,counts,sizeof counts)==0);
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_context+relocation,context,sizeof context)==0);
+            CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_count+relocation,count,sizeof count)==0);
+            const uint64_t before=value(counts), after=value(counts+8), final_count=value(count);
+            const uint64_t r14=value(context+0x40+112), rip=value(context+0x40+160), rsp=value(context+0x40+184);
+            std::printf("general suspend (%s): run=%d status=%d count %llu/%llu/%llu r14=0x%llx rip=0x%llx (child 0x%llx) rsp=0x%llx\n",
+                hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,(unsigned long long)final_count,
+                (unsigned long long)r14,(unsigned long long)rip,(unsigned long long)(child+relocation),(unsigned long long)rsp);
+            CHECK(ran==0 && report.exited==1 && report.exit_status==0);
+            CHECK(before==after && final_count>after && r14==0x1122334455667788ull);
+            CHECK(value(context+0x40+120)==0x0f0f0f0f15151515ull && value(context+0x40+64)==0x0b0b0b0b0b0b0b0bull); // R15, RBX
+            // A call's SYSCALL leaves RCX/R11 to the system and its RIP in the thunk.
+            if (!hle) CHECK(value(context+0x40+32)==0x0c0c0c0c0c0c0c0cull && value(context+0x40+24)==0x0d0d0d0d0d0d0d0dull); // RCX, RDX
+            if (!hle) CHECK(rip>=child+relocation && rip<child+relocation+child_size);
+            CHECK(rip!=0);
+            CHECK(rsp && rsp%8==0 && rsp!=value(context+0x40+72)); // RSP set, and not RBP's copy
+        }
+        std::puts(hle ? "PASS general guest thread suspended around HLE calls (pthread_suspend_user_context_np) -> context (callee-saved registers, RSP) -> count frozen -> resumed -> joined" :
+                        "PASS general guest thread suspended in JIT code (pthread_suspend_user_context_np) -> context (registers, RIP in its loop, RSP) -> count frozen -> resumed -> joined");
+        maxps4_fex_engine_close(process);
+    }
+    return 0;
+}
+// The main thread suspended by a child: the same checks, on the main
+// thread's context (R14 it set, RSP on its stack, RIP in its loop in JIT
+// code), its count frozen while suspended.
+static int suspend_main_test(bool hle) {
+    uint64_t loop=0, loop_size=0;
+    auto app = orbis_execution::make_general_suspend_main_app(hle,&loop,&loop_size);
+    const maxps4_orbis_module modules[] = {
+        {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+    maxps4_fex_engine* process = nullptr;
+    CHECK(maxps4_fex_engine_open(&process)==0);
+    char diagnostic[512]{};
+    uint64_t relocation=0;
+    const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+    if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+    CHECK(prepared==0);
+    CHECK(maxps4_fex_engine_initialize(process)==0);
+    // A thread left suspended ends the run (and reports) instead of hanging.
+    const int limited = maxps4_fex_engine_set_time_limit(process,10000); // no limit under the simulator
+    CHECK(limited==0 || (hle && limited==-ENOTSUP));
+    for (int repeat=0;repeat<2;++repeat) {
+        uint64_t observed=99, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        uint8_t counts[16]{}, context[0x500]{}, count[8]{};
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_counts+relocation,counts,sizeof counts)==0);
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_context+relocation,context,sizeof context)==0);
+        CHECK(maxps4_fex_engine_read_ps4(process,orbis_execution::suspend_count+relocation,count,sizeof count)==0);
+        const uint64_t before=value(counts), after=value(counts+8);
+        const uint64_t r14=value(context+0x40+112), rip=value(context+0x40+160), rsp=value(context+0x40+184);
+        std::printf("general suspend main (%s): run=%d status=%d count %llu/%llu/%llu r14=0x%llx rip=0x%llx (loop 0x%llx) rsp=0x%llx\n",
+            hle ? "hle" : "jit",ran,report.exit_status,(unsigned long long)before,(unsigned long long)after,(unsigned long long)value(count),
+            (unsigned long long)r14,(unsigned long long)rip,(unsigned long long)(loop+relocation),(unsigned long long)rsp);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==0);
+        CHECK(before==after && r14==0x1122334455667788ull && rsp && rip);
+        if (!hle) CHECK(rip>=loop+relocation && rip<loop+relocation+loop_size);
+    }
+    std::puts(hle ? "PASS general main thread suspended by a child around HLE calls -> context (R14, RSP) -> count frozen -> resumed" :
+                    "PASS general main thread suspended by a child in JIT code -> context (R14, RIP in its loop, RSP) -> count frozen -> resumed");
+    maxps4_fex_engine_close(process);
+    return 0;
+}
 int main(int argc, char** argv) {
     using namespace ps4_linked_test;
     // CI logs go to a file: keep every line written before a crash or a kill.
@@ -591,6 +683,117 @@ int main(int argc, char** argv) {
         std::puts("PASS general FEX execution -> scePthreadCreate x2 (concurrent, own stacks) -> RET / scePthreadExit -> scePthreadJoin x2 -> exit(100)");
         maxps4_fex_engine_close(process);
     }
+    CHECK(suspend_test(true)==0); // stopped around HLE calls: also under the VIXL simulator
+    CHECK(suspend_main_test(true)==0);
+    {
+        // pthread_cleanup_pop(1) through FEX: the thunk's RET goes to the
+        // handler (argument in RDI), whose RET comes back after the call.
+        auto app = orbis_execution::make_general_cleanup_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        for (int repeat=0;repeat<2;++repeat) {
+            uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+            const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+            maxps4_fex_cpu_report report{};
+            CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+            std::printf("general cleanup handlers: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+            CHECK(ran==0 && report.exited==1 && report.exit_status==42);
+        }
+        std::puts("PASS general __pthread_cleanup_push_imp + pop(1) runs the handler and returns after the call; pop(0) does not -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
+    {
+        // libSceFiber through FEX: initialize (stack arguments), run, return
+        // to the thread, run again (the fiber resumes after its return), with
+        // the entry's callee-saved RBX kept across the switches.
+        auto app = orbis_execution::make_general_fiber_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        std::printf("general fibers: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==42);
+        std::puts("PASS general libSceFiber: initialize (stack arguments) -> run -> return to thread (35) -> run again -> resumed -> return (38), RBX kept -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
+    {
+        // Float arguments reach the HLE services: XMM0/XMM1 of the call
+        // (libSceFont's scales), read from the state FEX spilled.
+        auto app = orbis_execution::make_general_float_args_app();
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        std::printf("general float arguments: run=%d exited=%u status=%d\n",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==49);
+        std::puts("PASS general float arguments in XMM0/XMM1 -> sceFontStyleFrameSetScalePixel(12.5, 24) -> GetScalePixel -> exit(49)");
+        maxps4_fex_engine_close(process);
+    }
+    for (int which=0; which<4; ++which) {
+        // sceNpCreateThread (remapped to the guest thread service) and
+        // sceNpJoinThread; pthread_timedjoin_np with an invalid, a past and a
+        // far deadline; an argument the creator clears once the thread exists;
+        // a thread that jumps to data, which ends the run as a fault.
+        auto app = which==1 ? orbis_execution::make_general_timedjoin_app() : orbis_execution::make_general_np_thread_app(which>=2,which==3);
+        const maxps4_orbis_module modules[] = {
+            {"app.elf",app.data(),app.size(),orbis_execution::app_bias,nullptr,0}};
+        maxps4_fex_engine* process = nullptr;
+        CHECK(maxps4_fex_engine_open(&process)==0);
+        char diagnostic[512]{};
+        uint64_t relocation=0;
+        const int prepared = maxps4_fex_engine_prepare_orbis_general(process,modules,1,"app.elf",&relocation,diagnostic,sizeof(diagnostic));
+        if (prepared) std::fprintf(stderr,"prepare: %s\n",diagnostic);
+        CHECK(prepared==0);
+        CHECK(maxps4_fex_engine_initialize(process)==0);
+        uint64_t observed=0, logical_entry=0; uint32_t cpu=0;
+        const int ran = maxps4_fex_engine_run_orbis(process,&observed,&cpu,&logical_entry);
+        maxps4_fex_cpu_report report{};
+        CHECK(maxps4_fex_engine_last_cpu_report(process,&report)==0 || ran);
+        if (which==3) {
+            maxps4_fex_guest_fault fault{};
+            const int known = maxps4_fex_engine_last_guest_fault(process,&fault);
+            std::printf("general thread astray: run=%d fault=%d signal=%d rip=0x%llx address=0x%llx entry=0x%llx\n",ran,known,fault.signal,
+                        (unsigned long long)fault.rip,(unsigned long long)fault.address,(unsigned long long)fault.thread_entry);
+            CHECK(ran==-EFAULT && known==0 && fault.signal==SIGSEGV && fault.rip==fault.address && fault.thread_entry!=0);
+            std::puts("PASS general thread that jumps to data -> reported as a fault, not a silent end");
+            maxps4_fex_engine_close(process);
+            continue;
+        }
+        std::printf("general %s: run=%d exited=%u status=%d\n",which==2 ? "passing argument" : which ? "timed join" : "NpCommon thread",ran,report.exited,report.exit_status);
+        CHECK(ran==0 && report.exited==1 && report.exit_status==(which==1 ? 84 : 42));
+        std::puts(which==2 ? "PASS general thread reads its argument before its creator goes on -> exit(42)" :
+                  which ? "PASS general pthread_timedjoin_np: invalid deadline EINVAL, past deadline ETIMEDOUT (still joinable), far deadline joins -> exit(84)" :
+                          "PASS general sceNpCreateThread (name on the stack) -> sceNpJoinThread -> child's value -> exit(42)");
+        maxps4_fex_engine_close(process);
+    }
     {
         // One thread: scePthreadCondTimedwait with nobody to signal times out
         // (no thread needed, so this also runs under the VIXL simulator).
@@ -952,6 +1155,8 @@ int main(int argc, char** argv) {
                           "PASS general entry exits while a guest thread spins -> thread stopped and joined");
         maxps4_fex_engine_close(process);
     }
+    CHECK(suspend_test(false)==0); // stopped in JIT code: needs signals
+    CHECK(suspend_main_test(false)==0);
     for (int spins = 0; spins < 2; ++spins) {
         // The entry hands off with scePthreadExit (the worker carries on), or
         // spins (the worker's exit function stops it): both exit with 77.
@@ -1049,7 +1254,8 @@ int main(int argc, char** argv) {
         auto last_fault_line = [&]() {
             std::ifstream in(efl_log);
             std::string line, last;
-            while (std::getline(in, line)) if (!line.empty()) last = line;
+            // The "  host:" line after each record names its host code.
+            while (std::getline(in, line)) if (!line.empty() && line.rfind("  host:", 0) != 0) last = line;
             return last;
         };
         auto hex = [](uint64_t v) { char b[32]; std::snprintf(b, sizeof b, "0x%llx", (unsigned long long)v); return std::string(b); };

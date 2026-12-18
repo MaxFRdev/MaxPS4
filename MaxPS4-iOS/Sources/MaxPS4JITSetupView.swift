@@ -89,10 +89,10 @@ struct MaxPS4JITSetupView: View {
                             Label("Activer avec StikDebug", systemImage: "arrow.up.right.square")
                                 .frame(maxWidth: .infinity).padding(.vertical, 8)
                         }
-                        .buttonStyle(.bordered).tint(.blue).disabled(checking || ready || activating)
+                        .maxGlassButton().tint(.blue).disabled(checking || ready || activating)
                         .accessibilityIdentifier("maxps4.activateJIT")
                         if ready {
-                            Button("Revenir au jeu") { dismiss() }.buttonStyle(.bordered).tint(.cyan)
+                            Button("Revenir au jeu") { dismiss() }.maxGlassButton().tint(.cyan)
                         } else {
                             Button("Vérifier l’activation") { verify() }.tint(.cyan).disabled(checking || activating)
                         }
@@ -160,7 +160,7 @@ struct MaxPS4JITSetupView: View {
                     Label("Activer avec le pairing file", systemImage: "bolt.badge.checkmark")
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
-                .buttonStyle(.borderedProminent).tint(.blue)
+                .maxGlassButton(prominent: true).tint(.blue)
                 .disabled(!MaxPS4PairingActivation.isAvailable || checking || ready || activating)
                 .accessibilityIdentifier("maxps4.activateJITPairing")
                 Toggle("Activer automatiquement au lancement", isOn: $autoActivation)
@@ -185,7 +185,7 @@ struct MaxPS4JITSetupView: View {
                     Label("Importer le pairing file…", systemImage: "key.fill")
                         .frame(maxWidth: .infinity).padding(.vertical, 8)
                 }
-                .buttonStyle(.borderedProminent).tint(.blue)
+                .maxGlassButton(prominent: true).tint(.blue)
                 .disabled(activating || checking)
                 .accessibilityIdentifier("maxps4.activateJITPairing")
             }

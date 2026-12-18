@@ -55,6 +55,17 @@ typedef const void* _Nullable (^MaxPS4GameMemoryView)(uint64_t, size_t);
 // queue-cap waits and completed-command GPU duration without adding a GPU wait.
 @property(nonatomic) BOOL frameTimingProfiling;
 @property(nonatomic, readonly, copy) NSString* frameTimingReport;
+// Diagnostic, on by default: the displayed buffers' centre pixel is read back
+// after each draw into them (each read ends the render pass). Set before submitting.
+@property(nonatomic) BOOL displayProbes;
+// Rebuilds the report now (it is otherwise rebuilt at most every 250 ms).
+- (void)refreshReport;
+// Records the GPU work of the next `frames` displayed frames into `path`
+// (PM4Capture.hpp: submissions, collector state, the guest memory read), to
+// replay it away from the device. The game's own data: analysis only.
+- (void)startCaptureAtPath:(NSString*)path frames:(uint32_t)frames NS_SWIFT_NAME(startCapture(path:frames:));
+// "", waiting, recording, or done with its size.
+@property(nonatomic, readonly, copy) NSString* captureState;
 @end
 NS_ASSUME_NONNULL_END
 #endif

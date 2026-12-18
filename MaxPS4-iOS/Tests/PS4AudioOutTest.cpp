@@ -2,6 +2,7 @@
 #include "GuestELFFixture.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
@@ -30,6 +31,15 @@ int main() {
     assert(audio.open(1,0,0,256,48000,1) == PS4AudioOut::error(0x0f));
     assert(audio.output(1,0) == PS4AudioOut::error(0x03));
     assert(audio.initialize() == 0 && audio.initialize() == PS4AudioOut::error(0x0e));
+    {
+        // Last output: none before the first buffer, then a start no older than its output.
+        const auto port = audio.open(1,0,0,256,48000,1);
+        int64_t age = -1; bool played = true;
+        assert(port > 0 && audio.last_output(int32_t(port), age, played) == 0 && !played && age == 0);
+        assert(audio.output(int32_t(port), 0) == 0 && audio.last_output(int32_t(port), age, played) == 0 && played);
+        assert(age >= 0 && age < 1000000 && audio.last_output(99, age, played) == PS4AudioOut::error(0x03));
+        assert(audio.close(int32_t(port)) == 0);
+    }
     assert(audio.open(1,5,0,256,48000,1) == PS4AudioOut::error(0x0a));
     assert(audio.open(1,0,1,256,48000,1) == PS4AudioOut::error(0x03));
     assert(audio.open(1,0,0,0,48000,1) == PS4AudioOut::error(0x06));
@@ -44,7 +54,7 @@ int main() {
     std::vector<uint8_t> wire(256 * 2 * 2);
     for (size_t i = 0; i < 512; ++i) ps4::put_le(wire.data(), 2 * i, uint16_t(int16_t(i % 2 ? -16384 : 8192)), 2);
     assert(memory.write(samples, wire.data(), wire.size()));
-    assert(audio.output(stereo, samples) == 0);
+    assert(audio.output(stereo, samples) == 512); // samples sent: frames x channels
     assert(audio.read(out.data(), 100) == 100);
     assert(near(out[0], 0.25f) && near(out[1], -0.5f) && near(out[198], 0.25f) && near(out[199], -0.5f));
     assert(audio.read(out.data(), 200) == 156);
@@ -108,37 +118,61 @@ int main() {
         ps4::put_le(floats.data(), 4 * i, bits, 4);
     }
     assert(memory.write(samples, floats.data(), floats.size()));
-    assert(audio.output(mono, samples) == 0);
+    assert(audio.output(mono, samples) == 256);
     std::vector<uint8_t> eight(256 * 8 * 2, 0);
     // FL 0.25, FR 0, C 0.5, SL 0.5, SR -1 -> L 0.25+0.25+0.25, R 0.25-0.5.
     const int16_t frame[8] = {8192, 0, 16384, 0, 16384, -32768, 0, 0};
     for (size_t f = 0; f < 256; ++f)
         for (size_t c = 0; c < 8; ++c) ps4::put_le(eight.data(), 2 * (8 * f + c), uint16_t(frame[c]), 2);
     assert(memory.write(samples, eight.data(), eight.size()));
-    assert(audio.output(surround, samples) == 0);
+    assert(audio.output(surround, samples) == 2048);
     assert(audio.read(out.data(), 256) == 256);
     assert(out[0] == 1.0f && near(out[1], 0.75f - 0.25f)); // 0.75 + 0.75 clamps to 1.
     assert(near(out[2], 0.75f) && near(out[3], -0.25f));   // NaN played as silence.
     assert(near(out[4], 0.875f) && near(out[5], -0.125f));
 
-    // Ports full, then the ring drops the oldest frames without a reader.
+    // Ports full, then the ring drops its oldest half at once without a reader.
     for (int32_t i = 4; i <= int32_t(PS4AudioOut::port_limit); ++i)
         assert(audio.open(1,0,0,2048,48000,0) == i);
     assert(audio.open(1,0,0,256,48000,1) == PS4AudioOut::error(0x05));
     threads.interrupt();
-    for (int i = 0; i < 7; ++i) assert(audio.output(4, samples) == 0); // 7 x 2048 > 12000 frames.
+    for (int i = 0; i < 7; ++i) assert(audio.output(4, samples) == 2048); // 7 x 2048 > 12000 frames.
     threads.resume();
     const auto stats = audio.stats();
     assert(stats.ports == PS4AudioOut::port_limit);
-    assert(stats.dropped == 7 * 2048 - PS4AudioOut::ring_frames);
+    assert(stats.dropped == PS4AudioOut::ring_frames / 2); // 14336 frames into 12000: one drop of 6000.
     assert(stats.outputs > 40 && stats.written == 256 * 3 + 7 * 2048 && stats.silent > 0);
     assert(stats.audible > 0 && stats.audible < stats.written); // The NaN mono frame is muted.
     assert(audio.read(out.data(), 4096) == 4096);
 
     // Concurrent host reads while a game thread outputs.
-    std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 0); });
+    std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 512); });
     for (int i = 0; i < 200; ++i) { (void)audio.read(out.data(), 128); std::this_thread::yield(); }
     game.join();
+
+    // The host's pause (its menu, the app in the background): nothing reads
+    // the rings, and Output waits instead of filling them; it goes on once
+    // the pause ends, and a stopping run ends the wait. Nothing is dropped.
+    {
+        const auto before = audio.stats();
+        audio.set_paused(true);
+        std::atomic<bool> returned{false};
+        std::thread waiting([&] { assert(audio.output(paced, samples) == 512); returned = true; });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        assert(!returned && audio.stats().written == before.written && audio.paused());
+        audio.set_paused(false);
+        waiting.join();
+        assert(returned && audio.stats().written > before.written && audio.stats().dropped == before.dropped);
+        audio.set_paused(true);
+        const auto stopping = Clock::now();
+        std::thread stopped([&] { assert(audio.output(paced, samples) == 512); }); // as any interrupted wait
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        threads.interrupt();
+        stopped.join();
+        assert(milliseconds(stopping) < 1000);
+        threads.resume();
+        audio.set_paused(false);
+    }
 
     audio.reset();
     assert(audio.output(paced, 0) == PS4AudioOut::error(0x03));

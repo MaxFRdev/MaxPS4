@@ -1,7 +1,9 @@
 #pragma once
+#include <string>
 #include "maxps4_ps4_abi.h"
 #include "maxps4_ps4_guest_memory.h"
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 
@@ -18,6 +20,12 @@ namespace maxps4 {
 // leave 2 in their slot, which stays invalid.
 class PS4Threads final {
 public:
+    // For the status report: the mutex at `slot` as "owner N, type T, count C",
+    // or empty when no mutex is registered there.
+    std::string describe_mutex(uint64_t slot);
+    // Count/max of a semaphore, the events of an equeue (diagnostics).
+    std::string describe_sema(uint64_t handle);
+    std::string describe_equeue(uint64_t handle);
     // PS4 mutex types (scePthreadMutexattrSettype). Error-checking is the default.
     enum MutexType : uint32_t { error_check = 1, recursive = 2, normal = 3, adaptive = 4 };
     static constexpr uint64_t default_stack = 1024 * 1024, minimum_stack = 16 * 1024;
@@ -42,9 +50,15 @@ public:
     ps4::Error mutexattr_destroy(uint64_t slot);
     ps4::Error mutexattr_settype(uint64_t slot, uint64_t type);
     ps4::Error mutexattr_gettype(uint64_t slot, uint64_t output);
+    // The type of the attribute object whose token (the value its slot holds) is `token`.
+    ps4::Error mutexattr_kind(uint64_t token, uint32_t& type);
     ps4::Error mutexattr_accept(uint64_t slot);
     ps4::Error init(uint64_t slot, uint64_t attributes, uint64_t name);
+    // A mutex of `type` (MutexType) without an attribute object (sceNpMutexInit).
+    ps4::Error init_typed(uint64_t slot, uint32_t type, uint64_t name);
     ps4::Error trylock(uint64_t slot, uint64_t thread);
+    // pthread_mutex_isowned_np: whether `thread` holds the mutex at `slot` (false for none).
+    bool mutex_owned(uint64_t slot, uint64_t thread);
     // Blocks until the mutex is free. When the caller owns it: a recursive
     // mutex counts once more, an error-checking or adaptive one gives EDEADLK
     // and a normal one blocks (until interrupt()), as POSIX says.
@@ -80,10 +94,20 @@ public:
     // Waits share the interruption mechanism of guest synchronization.
     static constexpr size_t equeue_limit = 32, event_limit = 64, event_size = 32;
     ps4::Error equeue_create(uint64_t output, uint64_t name);
+    // POSIX kqueue(): a queue whose handle is the caller's descriptor.
+    ps4::Error equeue_open(uint64_t& handle);
+    // kevent's wait: up to `count` events at `events`, `micros` at most (-1:
+    // no limit); `returned` 0 when none came in time (not an error there).
+    ps4::Error kevent_wait(uint64_t handle, uint64_t events, int32_t count, int64_t micros, int32_t& returned);
     ps4::Error equeue_delete(uint64_t handle);
     ps4::Error user_event_add(uint64_t handle, int32_t id, bool edge);
     ps4::Error user_event_delete(uint64_t handle, int32_t id);
     ps4::Error user_event_trigger(uint64_t handle, int32_t id, uint64_t data);
+    // sceKernelAddTimerEvent (filter -7, every period, data: expirations since
+    // the last wait returned it) and sceKernelAddHRTimerEvent (filter -15,
+    // once). An equeue_wait sleeps until the earliest one is due.
+    ps4::Error timer_event_add(uint64_t handle, int32_t id, uint64_t period_ns, uint64_t user_data, bool once);
+    ps4::Error timer_event_delete(uint64_t handle, int32_t id, bool once);
     // GNM completion events (0..6 compute release-memory, 0x40 graphics EOP).
     // A backend captures a ticket when it schedules work, then signals that
     // ticket only after completion. Delete/re-register/reset invalidate it.
@@ -101,6 +125,10 @@ public:
     // `poll`: EBUSY instead of waiting.
     ps4::Error sema_wait(uint64_t handle, int32_t count, uint64_t timeout, bool poll);
     ps4::Error sema_signal(uint64_t handle, int32_t count);
+    // POSIX sem_timedwait: one unit, until `deadline` (CLOCK_REALTIME).
+    ps4::Error sema_wait_until(uint64_t handle, std::chrono::system_clock::time_point deadline);
+    // POSIX sem_getvalue: the count now.
+    ps4::Error sema_value(uint64_t handle, int32_t& value);
     ps4::Error sema_cancel(uint64_t handle, int32_t count, uint64_t waiters);
     // Wait modes: and 1, or 2, then clear all 0x10 or the waited bits 0x20.
     // Attribute 0x10 (single): a second concurrent waiter gets EPERM.
@@ -132,6 +160,7 @@ public:
     static constexpr size_t thread_limit = 128, mutex_limit = 2048, cond_limit = 2048, attr_limit = 256,
                             key_limit = 256, rwlock_limit = 512;
 private:
+    ps4::Error init_locked(uint64_t slot, uint32_t type, uint64_t name);
     struct Mutex { uint64_t token = 0, owner = 0, slot = 0; uint32_t type = error_check, count = 0; };
     // A signal or broadcast starts a new generation with `wakeups` waiters of
     // older generations allowed to return.
@@ -140,7 +169,22 @@ private:
     struct MutexAttr { uint64_t token = 0, slot = 0; uint32_t type = error_check; };
     PS4GuestMemory& memory_;
     mutable std::mutex guard_;
-    std::condition_variable changed_;
+    // Waiters sleep on the channel of the object they wait for (the address
+    // of its record), and a change wakes that channel alone. One condition
+    // variable for all woke every waiting guest thread, sleeps included, at
+    // every event flag set, semaphore signal or unlock (CoD's main thread set
+    // a flag 31000 times a second), each to look and sleep again. Objects
+    // sharing a channel only make their waiters look again, as before.
+    static constexpr size_t channel_count = 64;
+    std::array<std::condition_variable, channel_count> channels_;
+    std::condition_variable& channel(const void* object) {
+        const auto at = uint64_t(reinterpret_cast<std::uintptr_t>(object));
+        return channels_[size_t(((at >> 4) * 0x9e3779b97f4a7c15ull) >> 58) % channel_count];
+    }
+    void notify(const void* object) { channel(object).notify_all(); }
+    void notify_everyone() { for (auto& c : channels_) c.notify_all(); }
+    // The channel of waits only an interruption ends (a sleep, a deadlock).
+    char interrupt_only_ = 0;
     std::array<uint64_t, thread_limit> threads_{};
     std::array<Mutex, mutex_limit> mutexes_{};
     std::array<Cond, cond_limit> conds_{};
@@ -156,8 +200,21 @@ private:
         uint64_t user_data = 0, data = 0, ticket = 0;
         int16_t filter = -11;
         uint64_t source = 0;
+        // Timers (timer_event_add): the period and the next time due.
+        uint64_t period_ns = 0;
+        std::chrono::steady_clock::time_point due{};
     };
     struct Equeue { uint64_t token = 0; std::array<Event, event_limit> events{}; };
+    // Triggers the timers of `queue` that are due; the earliest still to come.
+    std::chrono::steady_clock::time_point fire_timers(Equeue& queue);
+    // With guard_ held: sleeps until an event of `queue` is triggered (timers
+    // fired when due), the queue goes, an interruption, or `deadline`.
+    void wait_events(std::unique_lock<std::mutex>& lock, Equeue& queue, uint64_t handle,
+                     std::chrono::steady_clock::time_point deadline);
+    // Writes up to `count` triggered events at `events`; consume_events then
+    // clears the edge-triggered ones among the first `returned`.
+    ps4::Error collect_events(Equeue& queue, uint64_t events, int32_t count, size_t& returned);
+    void consume_events(Equeue& queue, size_t returned);
     std::array<Equeue, equeue_limit> equeues_{};
     Equeue* find_equeue(uint64_t handle);
     struct Sema { uint64_t token = 0, generation = 0; int32_t count = 0, max = 0; uint32_t waiters = 0; };
@@ -166,9 +223,9 @@ private:
     std::array<Flag, flag_limit> flags_{};
     // A readable name of at most 32 bytes (0: none).
     ps4::Error check_name(uint64_t name) const;
-    // Waits on changed_ until `ready`, for the microseconds at `timeout` when
-    // non-zero; writes back what remains. True when it timed out.
-    template <typename Ready> bool wait_timeout(std::unique_lock<std::mutex>& lock, uint64_t timeout, uint64_t micros, Ready ready);
+    // Waits on the channel of `object` until `ready`, for the microseconds at
+    // `timeout` when non-zero; writes back what remains. True when it timed out.
+    template <typename Ready> bool wait_timeout(std::unique_lock<std::mutex>& lock, const void* object, uint64_t timeout, uint64_t micros, Ready ready);
     // values_[thread index][key].
     std::array<std::array<uint64_t, key_limit>, thread_limit> values_{};
     RwLock* acquire_rwlock(uint64_t slot, ps4::Error& error);

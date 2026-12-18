@@ -108,6 +108,13 @@ int main() {
     assert(gnm.draw_indirect(out,9,0x40,2,0,0,0,true)==0); words=load(9);
     assert(words[0]==0xc0032500 && words[2]==0 && words[3]==0 && words[4]==0 && gpu::decodePM4Type3(words.data(),9));
     assert(gnm.draw_indirect(out,9,0,7,0,0,0,false)==-1 && gnm.draw_indirect(out,9,0,2,16,0,0,false)==-1);
+    // DrawIndirectMulti / DrawIndexIndirectMulti: count and record stride after the SGPRs.
+    assert(gnm.draw_indirect_multi(out,11,0x40,8,2,3,4,1,false)==0); words=load(11);
+    assert(words[0]==0xc0052c01 && words[1]==0x40 && words[2]==0x4f && words[3]==0x50 && words[4]==8 && words[5]==16 && words[6]==2);
+    assert(gpu::decodePM4Type3(words.data(),11));
+    assert(gnm.draw_indirect_multi(out,11,0x80,3,4,0,5,0,true)==0); words=load(11);
+    assert(words[0]==0xc0053800 && words[2]==0 && words[3]==0xd1 && words[4]==3 && words[5]==20 && words[6]==0);
+    assert(gnm.draw_indirect_multi(out,9,0,1,2,0,0,0,false)==-1 && gnm.draw_indirect_multi(out,11,0,1,1,0,0,0,true)==-1);
     assert(gnm.dispatch_indirect(out,7,0x80,0)==0); words=load(7);
     assert(words[0]==0xc0011602 && words[1]==0x80 && words[2]==1 && gpu::decodePM4Type3(words.data(),7));
     assert(gnm.dispatch_init_default_state(out,255)==0 && gnm.dispatch_init_default_state(out,256)==256);

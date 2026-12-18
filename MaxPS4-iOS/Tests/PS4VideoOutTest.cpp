@@ -71,15 +71,31 @@ int main() {
     assert(video.register_buffers(port, 5, addresses, 1, attribute) == PS4VideoOut::error(15));
     assert(video.unregister_buffers(port, 1) == 0);
     assert(video.register_buffers(port, 2, addresses, 1, attribute) == 1);
+    // SubmitChangeBufferAttribute: a group's attribute replaced, checked as at
+    // registration, its buffers large enough; then back to the original.
+    assert(video.change_attribute(port + 1, 0, attribute) == PS4VideoOut::error(11));
+    assert(video.change_attribute(port, 9, attribute) == PS4VideoOut::error(10));
+    write(attribute + 12, 1920, 4); write(attribute + 16, 1080, 4); write(attribute + 20, 2048, 4);
+    assert(video.change_attribute(port, 0, attribute) == PS4VideoOut::error(0x13));
+    write(attribute, 7, 4);
+    assert(video.change_attribute(port, 0, attribute) == PS4VideoOut::error(3));
+    write(attribute, PS4VideoOut::rgba, 4); write(attribute + 12, 4, 4); write(attribute + 16, 2, 4); write(attribute + 20, 4, 4);
+    assert(video.change_attribute(port, 0, attribute) == 0);
+    write(attribute + 12, 3, 4);
+    assert(video.change_attribute(port, 0, attribute) == 0);
     uint8_t original[32];
     for (size_t i = 0; i < sizeof(original); ++i) original[i] = uint8_t(i * 7);
     assert(memory.write(pixels, original, sizeof(original)));
     assert(video.submit(port, 99, 1, 0) == PS4VideoOut::error(10));
     assert(video.submit(port, 0, 0, 0) == PS4VideoOut::error(6));
+    assert(video.submit(port, 0, 7, 0) == PS4VideoOut::error(6));
     assert(video.submit(port, 0, 1, uint64_t(int64_t(-123))) == 0);
     assert(video.pending(port) == 1 && video.flip_status(port, status) == 0);
     assert(read(status) == 0 && read(status + 52, 4) == 1 && read(status + 56, 4) == UINT32_MAX);
-    assert(video.submit(port, 1, 1, 0) == PS4VideoOut::error(0x12));
+    // Every SceVideoOutFlipMode (1-6) is accepted: here past the mode check
+    // to the pending flip.
+    for (int32_t mode = 1; mode <= 6; ++mode)
+        assert(video.submit(port, 1, mode, 0) == PS4VideoOut::error(0x12));
     assert(video.dropped() == 0); video.count_dropped(); assert(video.dropped() == 1);
     // A GNM flip replaces a pending one the host has not taken, once taken not.
     maxps4_videoout_frame replaced{}; uint64_t replaced_address = 0;
