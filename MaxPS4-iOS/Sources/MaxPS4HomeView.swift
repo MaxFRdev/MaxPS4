@@ -44,8 +44,13 @@ struct MaxPS4HomeView: View {
     // Automatic test runs (scripts/maxps4-autotest.py): a game asked for by
     // Documents/MaxPS4-autolaunch.txt (its TITLE_ID, or "recent"), the
     // -MaxPS4AutoLaunch argument or MAXPS4_AUTOLAUNCH starts by itself, once
-    // the JIT is active; MaxPS4 asks StikDebug for it first when it is not.
+    // the JIT is active. With a pairing file, it waits for the activation at
+    // launch and its check, nobody touching the iPhone; without one, MaxPS4
+    // asks StikDebug first. Either way the game then starts whatever the
+    // outcome (the report says why the JIT is missing).
     @State private var autoLaunchTitle: String?
+    @State private var autoLaunchChecked = false
+    @ObservedObject private var pairingAuto = MaxPS4PairingAutoActivation.shared
     private func autoLaunch(afterActivation: Bool) {
         if autoLaunchTitle == nil, !afterActivation { autoLaunchTitle = MaxPS4AutoLaunch.consume() }
         guard let title = autoLaunchTitle, playingFolder == nil else { return }
@@ -55,10 +60,31 @@ struct MaxPS4HomeView: View {
         guard let game else { message = "Lancement automatique : jeu \(title) introuvable"; autoLaunchTitle = nil; return }
 #if MAXPS4_FEX_APP
         if maxps4_jit_state() != 2 {
-            // Asked once; after StikDebug, launched whatever its outcome (the
-            // report then says why the JIT is missing).
-            if !afterActivation { message = MaxPS4StikActivation.begin { message = $0 }; return }
-            _ = MaxPS4StikActivation.confirmation()
+            if MaxPS4PairingAutoActivation.configured {
+                let auto = MaxPS4PairingAutoActivation.shared
+                auto.startAtLaunch() // once per process: nothing if it already ran
+                if auto.running {
+                    // Goes on from .onChange(of: pairingAuto.running).
+                    message = "Lancement automatique : activation du JIT avec le pairing file…"
+                    return
+                }
+                // Prepared by the activation: the same check as the JIT screen's.
+                if maxps4_jit_state() == 1, maxps4_jit_confirmation() == 1, !autoLaunchChecked {
+                    autoLaunchChecked = true
+                    message = "Lancement automatique : vérification du JIT…"
+                    MaxPS4FEXMetalExecution.queue.async {
+                        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.checkKey, "vérification")
+                        _ = MaxPS4JITReadiness.check()
+                        MaxPS4JITInterruption.end(MaxPS4JITInterruption.checkKey)
+                        DispatchQueue.main.async { autoLaunch(afterActivation: true) }
+                    }
+                    return
+                }
+            } else {
+                // Asked once; after StikDebug, launched whatever its outcome.
+                if !afterActivation { message = MaxPS4StikActivation.begin { message = $0 }; return }
+                _ = MaxPS4StikActivation.confirmation()
+            }
         }
 #endif
         autoLaunchTitle = nil
@@ -121,6 +147,10 @@ struct MaxPS4HomeView: View {
             autoLaunch(afterActivation: true)
         }
         .task { autoLaunch(afterActivation: false) }
+        // The pairing activation at launch ended: an automatic launch waiting for it goes on.
+        .onChange(of: pairingAuto.running) { _, running in
+            if !running { autoLaunch(afterActivation: true) }
+        }
         .sheet(isPresented: $showingJIT) { MaxPS4JITSetupView() }
         .sheet(item: $selectedGameDetails, onDismiss: {
             selectedTitleInfo = nil
