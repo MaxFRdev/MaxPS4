@@ -49,14 +49,36 @@ if (width, height) != (1024, 1024):
  'info':{'author':'xcode','version':1}}))
 PYICON
 xcodegen generate --spec MaxPS4-iOS/project.yml
+# Pairing-file JIT activation links idevice when scripts/build-idevice-ios.sh
+# produced it; otherwise the app offers StikDebug activation only.
+IDEVICE="$ROOT/build/idevice"
+IDEVICE_SETTINGS=()
+IDEVICE_LINKED=0
+if [ -f "$IDEVICE/libidevice_ffi.a" ] && [ -f "$IDEVICE/idevice.h" ]; then
+  IDEVICE_SETTINGS=(
+    "GCC_PREPROCESSOR_DEFINITIONS=\$(inherited) MAXPS4_WITH_IDEVICE=1"
+    "HEADER_SEARCH_PATHS=\$(inherited) $IDEVICE"
+    "OTHER_LDFLAGS=\$(inherited) $IDEVICE/libidevice_ffi.a -framework Security -framework SystemConfiguration -framework CoreFoundation -lc++"
+  )
+  IDEVICE_LINKED=1
+  echo "pairing-file JIT: idevice linked" | tee build/diagnostics/pairing-jit.txt
+else
+  echo "pairing-file JIT: idevice absent, StikDebug only" | tee build/diagnostics/pairing-jit.txt
+fi
 xcodebuild -project MaxPS4-iOS/MaxPS4.xcodeproj -scheme MaxPS4 \
   -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
   -derivedDataPath build/xcode-fex CODE_SIGNING_ALLOWED=NO \
+  ${IDEVICE_SETTINGS[@]+"${IDEVICE_SETTINGS[@]}"} \
   build \
   2>&1 | tee build/diagnostics/fex-app-build.log
 mkdir -p build/Payload
 rm -rf build/Payload/MaxPS4.app
 cp -R build/xcode-fex/Build/Products/Release-iphoneos/MaxPS4.app build/Payload/
+# idevice is MIT licensed: ship its notice with the binary that embeds it.
+if [ -f "$IDEVICE/LICENSE-idevice.txt" ] && [ "$IDEVICE_LINKED" = 1 ]; then
+  mkdir -p build/Payload/MaxPS4.app/ThirdPartyLicenses
+  cp "$IDEVICE/LICENSE-idevice.txt" build/Payload/MaxPS4.app/ThirdPartyLicenses/idevice-LICENSE.txt
+fi
 # Generate the optional animated guest from the same native fixture verified by CI.
 ANIMATED=build/Payload/MaxPS4.app/PlayableAnimatedDemo
 mkdir -p "$ANIMATED"
@@ -99,7 +121,7 @@ xcrun nm -gU "$FRAMEWORK/MaxPS4FEXRuntime" > build/diagnostics/fex-app-runtime-e
 # Every public ABI entry must be exported by the embedded runtime. Only
 # entries actually called by the Swift app are required in its undefined imports;
 # the compiler may legitimately omit unused public functions.
-for symbol in maxps4_fex_test_ps4_libkernel maxps4_fex_engine_open maxps4_fex_engine_initialize maxps4_fex_engine_cpuid maxps4_fex_engine_interpret_elf maxps4_fex_engine_run_elf maxps4_jit_begin maxps4_jit_cancel maxps4_jit_confirmation maxps4_jit_launch_failed maxps4_fex_engine_load_game maxps4_fex_engine_gnm_host_consumer maxps4_fex_engine_read_memory maxps4_fex_engine_videoout_target maxps4_fex_engine_request_stop; do
+for symbol in maxps4_fex_test_ps4_libkernel maxps4_fex_engine_open maxps4_fex_engine_initialize maxps4_fex_engine_cpuid maxps4_fex_engine_interpret_elf maxps4_fex_engine_run_elf maxps4_jit_begin maxps4_jit_cancel maxps4_jit_confirmation maxps4_jit_launch_failed maxps4_jit_reserve_self maxps4_jit_self_abort maxps4_fex_engine_load_game maxps4_fex_engine_gnm_host_consumer maxps4_fex_engine_read_memory maxps4_fex_engine_videoout_target maxps4_fex_engine_request_stop; do
   if ! grep -q "_${symbol}$" build/diagnostics/fex-app-runtime-exports.txt; then
     echo "Missing FEXCore runtime export: ${symbol}" >&2
     exit 1

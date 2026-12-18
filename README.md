@@ -93,6 +93,21 @@ A game that gets stuck leaves a report in **MaxPS4 › Rapports**: share it on [
 4. Optional but recommended for 3D games: [get more memory](#getting-more-memory).
 5. Copy your complete game folder (`eboot.bin`, `sce_module`, `sce_sys` and its data) into **On My iPhone › MaxPS4 › Jeux**, then tap **Play**.
 
+### Enabling the JIT with the pairing file (no StikDebug, experimental)
+
+MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, without opening StikDebug. Not yet validated on iPhone: if it fails, use StikDebug (next section).
+
+1. Turn on **LocalDevVPN** or **StosVPN**.
+2. Mount the developer disk image once with StikDebug or SideStore (it stays mounted until the iPhone restarts).
+3. In MaxPS4, tap **JIT** → **Import the pairing file…** and pick one of these files. MaxPS4 keeps a private copy, not visible in Files.
+   - **Recommended on recent iOS:** StikDebug's **RPPairing** file, `pairingFile.plist` in **On My iPhone › StikDebug** (older versions: `rp_pairing_file.plist`).
+   - Or SideStore's lockdown file, `ALTPairingFile.mobiledevicepairing`.
+4. Tap **Enable with the pairing file**. MaxPS4 freezes briefly several times while it prepares the JIT memory (the screen shows the progress), then shows **JIT ready**.
+
+The pairing file is imported **once**: MaxPS4 keeps it. Importing it starts the activation right away. After that, MaxPS4 enables the JIT **by itself at every launch** (turn the VPN on first). The **Enable automatically at launch** switch on the JIT screen turns this off.
+
+If it fails, MaxPS4 says why: VPN off, invalid or outdated pairing file, RemotePairing refused, developer disk image not mounted, or debugging refused by the app's signature. The first time, iOS may ask to allow **local network** access: accept it, so MaxPS4 can find the pairing service. How it works: [docs/pairing-file-jit.md](docs/pairing-file-jit.md).
+
 ### Enabling the JIT with LiveContainer
 
 MaxPS4 needs the JIT to run games. Under LiveContainer, MaxPS4 itself asks StikDebug to enable it: it sends StikDebug its own process and a built-in activation script, so there is nothing to copy by hand.

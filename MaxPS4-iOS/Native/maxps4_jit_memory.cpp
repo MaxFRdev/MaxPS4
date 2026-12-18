@@ -48,6 +48,30 @@ int state = 0, failure = 0;
 int failure_stage = 0, failure_mach = 0, failure_region = -1;
 int active_region = -1;
 size_t page_size = 0;
+// RX regions MaxPS4 reserved itself for a pairing-file (in-process debugger)
+// activation. Owned here until maxps4_jit_prepare hands them to `regions`.
+std::array<uintptr_t, 3> self_reserved {};
+// The one definition of the region sizes: preparation, self-reservation and
+// rollback must agree, or a rollback deallocates memory past a smaller region.
+// The code cache matches FEX's INITIAL_CODE_SIZE (scripts/patch-fexcore-jit-provider.py)
+// and the StikDebug request (MaxPS4StikRequest.swift).
+constexpr size_t dispatcher_size = 16384;
+constexpr size_t code_cache_size = size_t{512} * 1024 * 1024;
+std::array<size_t, 3> region_sizes(size_t host_page) {
+    return {dispatcher_size, code_cache_size, host_page};
+}
+// Release self-reserved RX regions that `regions` does not own (yet).
+void release_self_reserved() {
+    const auto sizes = region_sizes(page_size);
+    for (size_t i = 0; i < self_reserved.size(); ++i) {
+        const auto address = self_reserved[i];
+        if (!address) continue;
+        bool claimed = false;
+        for (const auto& region : regions) claimed |= region.rx == address;
+        if (!claimed && vm_deallocate(mach_task_self(), address, sizes[i]) != KERN_SUCCESS) std::abort();
+        self_reserved[i] = 0;
+    }
+}
 
 bool protection(uintptr_t address, size_t bytes, vm_prot_t required) {
     // vm_region_64 describes one VM entry, not necessarily the entire RX pool.
@@ -137,6 +161,7 @@ int reject_stage(int error, const char* stage, kern_return_t kr = KERN_SUCCESS) 
     failure_region = active_region;
     os_log_error(OS_LOG_DEFAULT, "MaxPS4 JIT memory rejected at %{public}s: errno=%{public}d kern_return=%{public}d", stage, error, kr);
 
+    release_self_reserved();
     destroy_regions();
     state = 3;
     failure = error;
@@ -180,7 +205,7 @@ extern "C" int32_t maxps4_jit_prepare() {
     if (mailbox.nonce != expected_nonce) return -EAGAIN;
     std::atomic_thread_fence(std::memory_order_acquire);
     if (mailbox.status != 1) return reject_stage(EACCES, "mailbox-status");
-    const std::array sizes {size_t{16384}, size_t{512 * 1024 * 1024}, page_size};
+    const auto sizes = region_sizes(page_size);
     // Claim ALL addresses before attempting remaps, so rollback releases every
     // debugger-owned RX allocation even if the first remap is denied.
     for (size_t i = 0; i < regions.size(); ++i) {
@@ -225,6 +250,7 @@ extern "C" int32_t maxps4_jit_prepare() {
     if (vm_deallocate(mach_task_self(), canary.rw, canary.size) != KERN_SUCCESS ||
         vm_deallocate(mach_task_self(), canary.rx, canary.size) != KERN_SUCCESS) std::abort();
     canary = {};
+    self_reserved = {}; // Now owned by `regions`.
     state = 2; failure = 0;
     return 0;
 }
@@ -240,7 +266,55 @@ extern "C" int32_t maxps4_jit_launch_failed(uint64_t nonce) {
     if (state != 1 || !nonce || nonce != expected_nonce || mailbox.nonce || mailbox.status != expected_nonce)
         return -EBUSY;
     for (const auto address : mailbox.rx) if (address) return -EBUSY;
+    release_self_reserved();
     state = 3; failure = ENOENT;
+    return 0;
+}
+extern "C" int32_t maxps4_jit_region_sizes(uint64_t* sizes) {
+    if (!sizes) return -EINVAL;
+    for (int i = 0; i < 3; ++i) sizes[i] = 0;
+    const long host_page = sysconf(_SC_PAGESIZE);
+    if (host_page <= 0 || host_page > 16384 || 16384 % host_page != 0) return -ENOTSUP;
+    const auto values = region_sizes(static_cast<size_t>(host_page));
+    for (int i = 0; i < 3; ++i) sizes[i] = values[i];
+    return 0;
+}
+extern "C" int32_t maxps4_jit_reserve_self(uint64_t nonce, uint64_t* rx) {
+    if (!rx) return -EINVAL;
+    for (int i = 0; i < 3; ++i) rx[i] = 0;
+    Held guard;
+    if (state != 1 || !nonce || nonce != expected_nonce || mailbox.nonce || mailbox.status != expected_nonce)
+        return -EBUSY;
+    for (const auto address : self_reserved) if (address) return -EBUSY;
+    const auto sizes = region_sizes(page_size);
+    // Plain RX mappings: never writable here. The in-process debugger session
+    // prepares each page exactly as StikDebug does for app-supplied regions.
+    for (size_t i = 0; i < sizes.size(); ++i) {
+        vm_address_t address = 0;
+        auto kr = vm_allocate(mach_task_self(), &address, sizes[i], VM_FLAGS_ANYWHERE);
+        if (kr == KERN_SUCCESS) {
+            kr = vm_protect(mach_task_self(), address, sizes[i], FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+            if (kr != KERN_SUCCESS && vm_deallocate(mach_task_self(), address, sizes[i]) != KERN_SUCCESS) std::abort();
+        }
+        if (kr != KERN_SUCCESS) {
+            release_self_reserved();
+            return kr == KERN_NO_SPACE || kr == KERN_RESOURCE_SHORTAGE ? -ENOMEM : -EACCES;
+        }
+        self_reserved[i] = address;
+    }
+    for (size_t i = 0; i < sizes.size(); ++i) rx[i] = self_reserved[i];
+    return 0;
+}
+extern "C" int32_t maxps4_jit_self_abort(uint64_t nonce, int32_t error) {
+    Held guard;
+    // Only for an in-process session whose debugger connection is closed:
+    // nobody else can still write the mailbox.
+    if (state != 1 || !nonce || nonce != expected_nonce) return -EBUSY;
+    release_self_reserved();
+    mailbox.nonce = 0;
+    mailbox.status = 0;
+    for (auto& address : mailbox.rx) address = 0;
+    state = 3; failure = error > 0 ? error : ECONNABORTED;
     return 0;
 }
 extern "C" uint32_t maxps4_jit_leases() {
@@ -326,6 +400,17 @@ extern "C" int32_t maxps4_jit_begin(uint64_t* address, uint64_t* nonce, uint64_t
 extern "C" int32_t maxps4_jit_prepare() { return -ENOTSUP; }
 extern "C" int32_t maxps4_jit_confirmation() { return 0; }
 extern "C" int32_t maxps4_jit_launch_failed(uint64_t) { return -ENOTSUP; }
+extern "C" int32_t maxps4_jit_region_sizes(uint64_t* sizes) {
+    if (!sizes) return -EINVAL;
+    for (int i = 0; i < 3; ++i) sizes[i] = 0;
+    return -ENOTSUP;
+}
+extern "C" int32_t maxps4_jit_reserve_self(uint64_t, uint64_t* rx) {
+    if (!rx) return -EINVAL;
+    for (int i = 0; i < 3; ++i) rx[i] = 0;
+    return -ENOTSUP;
+}
+extern "C" int32_t maxps4_jit_self_abort(uint64_t, int32_t) { return -ENOTSUP; }
 extern "C" int32_t maxps4_jit_cancel() { return 0; }
 extern "C" int32_t maxps4_jit_state() { return 0; }
 extern "C" int32_t maxps4_jit_error() { return 0; }

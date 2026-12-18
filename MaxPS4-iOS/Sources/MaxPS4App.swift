@@ -29,6 +29,8 @@ struct MaxPS4App: App {
             MaxPS4HomeView()
                 .environmentObject(emulator)
                 .environment(\.locale, MaxPS4Language.locale(for: language))
+                // JIT with the imported pairing file, at every launch (optional).
+                .task { MaxPS4PairingAutoActivation.shared.startAtLaunch() }
         }
     }
 }

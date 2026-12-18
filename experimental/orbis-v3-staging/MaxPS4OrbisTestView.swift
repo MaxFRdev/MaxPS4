@@ -19,7 +19,7 @@ struct MaxPS4OrbisTestView: View {
                     Button("Charger la fixture légale (résultat attendu : 42)") {
                         inspect(MaxPS4OrbisTest.fixture())
                     }.disabled(busy)
-                    NavigationLink("Diagnostic FEXCore / activation StikDebug") { MaxPS4FEXDiagnosticView() }
+                    NavigationLink("Diagnostic FEXCore / activation du JIT") { MaxPS4FEXDiagnosticView() }
                         .accessibilityIdentifier("maxps4.testFEXCore")
                     Button("Préparer FEX/JIT et exécuter l’ELF validé") {
                         guard let selected = inspection, selected.ready else { return }
