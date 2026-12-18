@@ -21,7 +21,8 @@ struct PairingJITPlanTest {
         func isPageWrite(_ payload: String) -> Bool { payload.hasPrefix("M") && payload.hasSuffix(",1:69") }
 
         // 16 MiB code cache: 1 + 1024 + 1 page writes, in two rounds of at most 1024.
-        let small: [UInt64] = [16384, 16 * 1024 * 1024, 16384]
+        let mib16: UInt64 = 16 * 1024 * 1024
+        let small: [UInt64] = [16384, mib16, 16384]
         guard let plan = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce,
                                              regions: regions, sizes: small, hostPageSize: 16384) else {
             preconditionFailure("valid plan refused")
@@ -76,7 +77,7 @@ struct PairingJITPlanTest {
         // 4 KiB host pages: the canary region still gets one write.
         let paged = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce,
                                          regions: [0x2_0000_0000, 0x3_0000_0000, 0x4_0000_1000],
-                                         sizes: [16384, 16 * 1024 * 1024, 4096], hostPageSize: 4096)!
+                                         sizes: [16384, mib16, 4096], hostPageSize: 4096)!
         precondition(paged.rounds[1].payloads[2] == "M400001000,1:69")
 
         // Invalid requests are refused before anything is sent.
@@ -93,9 +94,9 @@ struct PairingJITPlanTest {
         precondition(refused(7, mailbox, nonce, [regions[0], 0, regions[2]], small, 16384))
         precondition(refused(7, mailbox, nonce, [regions[0], regions[1] + 8, regions[2]], small, 16384))
         precondition(refused(7, mailbox, nonce, [regions[0], regions[1]], small, 16384))
-        precondition(refused(7, mailbox, nonce, regions, [16384, 16 * 1024 * 1024], 16384))
+        precondition(refused(7, mailbox, nonce, regions, [16384, mib16], 16384))
         precondition(refused(7, mailbox, nonce, regions, [16384, 0, 16384], 16384))
-        precondition(refused(7, mailbox, nonce, regions, [16384, 16 * 1024 * 1024 + 8, 16384], 16384))
+        precondition(refused(7, mailbox, nonce, regions, [16384, mib16 + 8, 16384], 16384))
         // Overlap: canary inside the code cache.
         precondition(refused(7, mailbox, nonce, [regions[0], regions[1], regions[1] + 0x4000], small, 16384))
         // Overlap only visible with the real code-cache size.
