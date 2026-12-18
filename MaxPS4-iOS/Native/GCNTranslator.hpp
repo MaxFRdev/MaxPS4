@@ -17,10 +17,16 @@
 // enabled thread group ids, in L.user; thread ids in v0-v2.
 #include "GCNDecoder.hpp"
 #include "GCNInterpreter.hpp"
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstring>
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace maxps4::gpu {
@@ -44,10 +50,19 @@ struct GCNTranslation {
     std::uint8_t colors = 0;     // pixel: MRTs exported
     bool position = false, quad = false, mayKill = false;
     bool stores = false;         // compute: writes guest memory
+    unsigned ldsApproximated = 0; // pixel LDS accesses read as 0 / dropped (no LDS outside compute)
+    // compute: reads or writes LDS, or waits at s_barrier. The function then
+    // takes the group's LDS after Q (GCN_TG gcn_lds_word* T, uint ldsBytes),
+    // and every branch is decided for the whole thread group (gcn_group_any),
+    // so that each thread reaches each barrier.
+    bool lds = false;
     // pixel: the scalar loads, each with `2 + count` words at `offset` of the
     // draw's table of scalar values (address, then words: gcn_site_hit).
     std::vector<GCNScalarSite> sites;
     std::uint32_t siteWords = 0;
+    // The user SGPRs (bit N: s[N]) the translation read: s_swappc_b64 targets.
+    // The rest of userData does not change it (a cache's key leaves them out).
+    std::uint32_t userRead = 0;
     explicit operator bool() const { return error.empty(); }
 };
 
@@ -70,6 +85,9 @@ public:
                       (i.encoding==GCNEncoding::sopp && i.opcode==0))) break;
                 pc+=4*i.size;
             }
+            if (options_.stage == GCNStage::compute)
+                for (const auto& [at, in] : code_)
+                    if (in.i.encoding == GCNEncoding::ds || (in.i.encoding == GCNEncoding::sopp && in.i.opcode == 10)) out_.lds = true;
             emit(entry);
             out_.mayKill=execMayKill_ || (restoresEntryExec_ &&
                 (scalarWrites_[savedEntryExec_]!=1 || scalarWrites_[savedEntryExec_+1]!=1));
@@ -144,7 +162,8 @@ private:
                 }
                 if (i.encoding == GCNEncoding::sop1 && i.opcode == 33) { // s_swappc_b64
                     const unsigned src = i.word0 & 0xff;
-                    if (src + 1 >= options_.userCount) return fail("s_swappc_b64 target not in user SGPRs");
+                    if (src + 1 >= std::min(options_.userCount, 16u)) return fail("s_swappc_b64 target not in user SGPRs");
+                    out_.userRead |= 3u << src;
                     const std::uint64_t t = std::uint64_t(options_.userData[src]) | std::uint64_t(options_.userData[src + 1]) << 32;
                     calls_[pc] = t; leaders_.insert(t); work.push_back(t); leaders_.insert(next); work.push_back(next);
                     break;
@@ -155,16 +174,82 @@ private:
         }
         return true;
     }
-    // No branch back and no jump through a register: each block can only lead to
-    // a later one, so the blocks can run in address order without a loop.
-    bool forwardOnly(std::uint64_t entry) const {
-        if (entry != *leaders_.begin()) return false;
-        for (const auto& item : code_) {
-            const GCNInstruction& i = item.second.i;
-            if (i.encoding == GCNEncoding::sop1 && (i.opcode == 32 || i.opcode == 33)) return false;
-            if (i.encoding == GCNEncoding::sopp && (i.opcode == 2 || (i.opcode >= 4 && i.opcode <= 9)) &&
-                branchTarget(item.first, i) <= item.first) return false;
+    // The blocks a block can lead to: branch targets, the next block, a
+    // called fetch shader, or (s_setpc_b64) the block after its one call.
+    std::vector<std::uint64_t> successors(std::uint64_t leader) const {
+        std::vector<std::uint64_t> out;
+        for (std::uint64_t pc = leader;;) {
+            const auto found = code_.find(pc);
+            if (found == code_.end()) return out;
+            const GCNInstruction& i = found->second.i;
+            const std::uint64_t next = pc + 4ull * i.size;
+            if (i.encoding == GCNEncoding::sopp) {
+                if (i.opcode == 1) return out;
+                if (i.opcode == 2) { out.push_back(branchTarget(pc, i)); return out; }
+                if (i.opcode >= 4 && i.opcode <= 9) { out.push_back(branchTarget(pc, i)); out.push_back(next); return out; }
+            }
+            if (i.encoding == GCNEncoding::sop1 && i.opcode == 33) {
+                const auto call = calls_.find(pc);
+                if (call != calls_.end()) out.push_back(call->second);
+                return out;
+            }
+            if (i.encoding == GCNEncoding::sop1 && i.opcode == 32) {
+                for (const auto& [at, target] : calls_) {
+                    const auto c = code_.find(at);
+                    if (c != code_.end()) out.push_back(at + 4ull * c->second.i.size);
+                }
+                return out;
+            }
+            if (leaders_.count(next)) { out.push_back(next); return out; }
+            pc = next;
         }
+    }
+    // An order of the blocks in which each one can only lead to a later one,
+    // so that they run in that order without a loop (false if none is found):
+    // address order, a called fetch shader's blocks (one call at most) moved
+    // to just after the calling block.
+    bool forwardOrder(std::uint64_t entry, std::vector<std::uint64_t>& order) const {
+        if (calls_.size() > 1) return false;
+        std::set<std::uint64_t> callee;
+        std::uint64_t caller = 0;
+        if (!calls_.empty()) {
+            const auto [at, target] = *calls_.begin();
+            caller = *std::prev(leaders_.upper_bound(at));
+            std::vector<std::uint64_t> work{target};
+            while (!work.empty()) {
+                const std::uint64_t block = work.back(); work.pop_back();
+                if (!callee.insert(block).second) continue;
+                const auto found = code_.find(block);
+                // A callee block ending in s_setpc_b64 returns: not followed further.
+                bool returns = false;
+                for (std::uint64_t pc = block; found != code_.end();) {
+                    const auto in = code_.find(pc);
+                    if (in == code_.end()) break;
+                    const GCNInstruction& i = in->second.i;
+                    if (i.encoding == GCNEncoding::sop1 && i.opcode == 32) { returns = true; break; }
+                    const std::uint64_t next = pc + 4ull * i.size;
+                    if (leaders_.count(next) || (i.encoding == GCNEncoding::sopp && (i.opcode == 1 || i.opcode == 2 || (i.opcode >= 4 && i.opcode <= 9))) ||
+                        (i.encoding == GCNEncoding::sop1 && i.opcode == 33)) break;
+                    pc = next;
+                }
+                if (!returns) for (const auto next : successors(block)) work.push_back(next);
+            }
+            if (callee.count(caller) || callee.count(entry)) return false;
+        }
+        order.clear();
+        for (const auto leader : leaders_) {
+            if (callee.count(leader)) continue;
+            order.push_back(leader);
+            if (leader == caller && !callee.empty()) order.insert(order.end(), callee.begin(), callee.end());
+        }
+        if (order.size() != leaders_.size() || order.front() != entry) return false;
+        std::map<std::uint64_t, std::size_t> position;
+        for (std::size_t k = 0; k < order.size(); ++k) position[order[k]] = k;
+        for (std::size_t k = 0; k < order.size(); ++k)
+            for (const auto next : successors(order[k])) {
+                const auto found = position.find(next);
+                if (found == position.end() || found->second <= k) return false;
+            }
         return true;
     }
     std::size_t index(std::uint64_t address) const { return std::size_t(std::distance(leaders_.begin(), leaders_.find(address))); }
@@ -207,6 +292,9 @@ private:
     static const char* ex() { return "((s126 & 1u) != 0u)"; }
     // A wave-level decision: per quad in pixel programs, per lane otherwise
     // (Metal has no quad operations in vertex functions).
+    // A branch condition: for the whole thread group where barriers must
+    // stay converged (out_.lds), true if any thread's is.
+    std::string decide(const std::string& cond) { return out_.lds ? "gcn_group_any(T, " + cond + ")" : "(" + cond + ")"; }
     std::string any(const std::string& cond) {
         if (options_.stage != GCNStage::pixel) return "(" + cond + ")";
         out_.quad = true;
@@ -217,11 +305,12 @@ private:
     void emit(std::uint64_t entry) {
         // The loop hides from Metal that a block runs at most once: every register
         // stays live around it. `break` leaves a block in both forms.
-        const bool inOrder = inOrder_ = options_.stage == GCNStage::pixel && !options_.dispatcher && forwardOnly(entry);
+        std::vector<std::uint64_t> order;
+        const bool inOrder = inOrder_ = !options_.dispatcher && forwardOrder(entry, order);
+        if (!inOrder) order.assign(leaders_.begin(), leaders_.end());
         for (unsigned n = 0; n < 128; ++n) known_[n] = n + 1;
-        std::size_t k = 0;
-        for (const auto leader : leaders_) {
-            const std::string number = std::to_string(k++);
+        for (const auto leader : order) {
+            const std::string number = std::to_string(index(leader));
             body_ += inOrder ? "    if (pc == " + number + "u) do {\n" : "    case " + number + "u: {\n";
             std::uint64_t pc = leader;
             if (inOrder && leader != entry) known_ = incoming_[leader];
@@ -244,7 +333,8 @@ private:
             }
             body_ += inOrder ? "    } while (false);\n" : "    }\n";
         }
-        std::string head = "GCN_FN void " + options_.name + "(GCN_THREAD GCNLane& L, GCNMemory M, GCN_THREAD GCNQuad& Q) {\n"
+        std::string head = "GCN_FN void " + options_.name + "(GCN_THREAD GCNLane& L, GCNMemory M, GCN_THREAD GCNQuad& Q" +
+                           std::string(out_.lds ? ", GCN_TG gcn_lds_word* T, uint ldsBytes" : "") + ") {\n"
                            "    uint gcn_hint = 0u; (void)gcn_hint;\n";
         for (const auto n : sregs_) {
             std::string init = "0u";
@@ -258,8 +348,46 @@ private:
         // comes first, so execution starts at the entry's own block.
         head += "    bool scc = false; uint pc = " + std::to_string(index(entry)) + "u; bool running = true;\n"
                 "    (void)scc; (void)M; (void)Q; (void)running;\n";
+        body_ = groupExec(body_);
         if (inOrder) out_.source = head + body_ + "}\n";
         else out_.source = head + "    while (running) {\n    switch (pc) {\n" + body_ + "    default: running = false; break;\n    }\n    }\n}\n";
+    }
+
+    // Consecutive instructions guarded by EXEC, none of them writing it, under
+    // one test: a pixel program was hundreds of one-statement branches on the
+    // same condition (`if (((s126 & 1u) != 0u)) v4 = ...;` per line), each a
+    // block for Metal's compiler to merge back. Lines are instructions.
+    static std::string groupExec(const std::string& body) {
+        const std::string guard = "        if (" + std::string(ex()) + ") ";
+        std::string out, group;
+        unsigned grouped = 0;
+        auto flush = [&]() {
+            if (grouped == 1) out += guard + group.substr(12);
+            else if (grouped > 1) out += guard + "{\n" + group + "        }\n";
+            group.clear(); grouped = 0;
+        };
+        for (std::size_t at = 0; at < body.size();) {
+            std::size_t end = body.find('\n', at);
+            end = end == std::string::npos ? body.size() : end + 1;
+            const std::string line = body.substr(at, end - at);
+            at = end;
+            if (line.compare(0, guard.size(), guard) == 0) {
+                const std::string rest = line.substr(guard.size());
+                // A statement that writes EXEC, reads it again or has an else branch (an
+                // export's kill) stays as it was.
+                if (rest.find("s126") == std::string::npos && rest.find("s127") == std::string::npos && rest.find("else") == std::string::npos) {
+                    group += "            " + rest;
+                    ++grouped;
+                    continue;
+                }
+            }
+            // A comment line (s_waitcnt) keeps the group open.
+            if (grouped && line.find("        /*") == 0 && line.find("*/") == line.size() - 3) { group += "    " + line; continue; }
+            flush();
+            out += line;
+        }
+        flush();
+        return out;
     }
 
     bool instruction(const Inst& in, std::uint64_t pc, bool& ended) {
@@ -275,6 +403,7 @@ private:
         case GCNEncoding::vintrp: return vintrp(in);
         case GCNEncoding::ds: return ds(in);
         case GCNEncoding::mubuf: return mubuf(in);
+        case GCNEncoding::mtbuf: return mubuf(in);
         case GCNEncoding::mimg: return mimg(in);
         case GCNEncoding::exp: return exportOp(in);
         default: return false;
@@ -319,6 +448,23 @@ private:
         case 36: setScalar(d, "((1u << (x & 31u)) - 1u) << (y & 31u)"); break;
         case 38: setScalar(d, "x * y"); break;
         case 39: r32("((y >> 16) & 0x7fu) == 0u ? 0u : ((y >> 16) & 0x7fu) >= 32u ? (x >> (y & 31u)) : ((x >> (y & 31u)) & ((1u << ((y >> 16) & 0x7fu)) - 1u))"); break;
+        // 64-bit shifts and bit fields (the shift or field from the second operand's low word).
+        case 31: case 33: case 35: case 41: case 42: {
+            body_ += "ulong X = " + scalar64(a, i) + "; uint n = y & 63u; uint width = (y >> 16) & 0x7fu; (void)n; (void)width; ulong r = ";
+            if (i.opcode == 31) body_ += "X << n; ";
+            else if (i.opcode == 33) body_ += "X >> n; ";
+            else if (i.opcode == 35) body_ += "ulong(long(X) >> n); ";
+            else if (i.opcode == 41) body_ += "width == 0u ? 0ul : width >= 64u ? (X >> n) : ((X >> n) & ((1ul << width) - 1ul)); ";
+            else body_ += "width == 0u ? 0ul : width >= 64u ? ulong(long(X) >> n) : ulong(long((X >> n) << (64u - width)) >> (64u - width)); ";
+            setScalar64(d, "r");
+            body_ += "scc = r != 0ul; ";
+            break;
+        }
+        case 37: setScalar64(d, "(x & 63u) == 0u ? 0ul : (((1ul << (x & 63u)) - 1ul) << (y & 63u))"); break;
+        case 40: r32("((y >> 16) & 0x7fu) == 0u ? 0u : ((y >> 16) & 0x7fu) >= 32u ? uint(int(x) >> (y & 31u)) : "
+                     "uint(int((x >> (y & 31u)) << (32u - ((y >> 16) & 0x7fu))) >> (32u - ((y >> 16) & 0x7fu)))"); break;
+        // s_absdiff_i32: the wrapping difference's magnitude (no signed overflow in C++).
+        case 44: body_ += "uint t = x - y; uint r = int(t) < 0 ? 0u - t : t; "; setScalar(d, "r"); body_ += "scc = r != 0u; "; break;
         default: return false;
         }
         body_ += "}";
@@ -336,7 +482,9 @@ private:
             body_ += "scc = int(" + s(d) + ") " + ops[i.opcode - 3] + " int(" + hex(simm) + "); "; break;
         case 9: case 10: case 11: case 12: case 13: case 14:
             body_ += "scc = " + s(d) + " " + ops[i.opcode - 9] + " " + hex(imm) + "; "; break;
-        case 15: setScalar(d, s(d) + " + " + hex(simm)); break;
+        // s_addk_i32: SCC is the signed overflow, as s_add_i32's.
+        case 15: body_ += "{ uint x = " + s(d) + "; uint y = " + hex(simm) + "; uint r = x + y; ";
+                 setScalar(d, "r"); body_ += "scc = ((~(x ^ y) & (x ^ r)) >> 31) != 0u; }"; break;
         case 16: setScalar(d, s(d) + " * " + hex(simm)); break;
         case 18: setScalar(d, "0u"); break;
         case 19: case 21: break; // s_setreg: modes are not modelled
@@ -392,6 +540,54 @@ private:
         case 39: saveexec("X & ~E"); break;
         case 40: saveexec("X | ~E"); break;
         case 52: body_ += "{ int t = int(" + scalar(a, i) + "); uint r = uint(t < 0 ? -t : t); "; setScalar(d, "r"); body_ += "scc = r != 0u; }"; break;
+        // s_movrels (D = S[src + M0]) and s_movreld (S[D + M0] = src); 47 and
+        // 49 move a pair. Registers are variables, so M0 selects among the 32
+        // after the base (as v_movrels); outside, a read gives 0, a write is lost.
+        case 46: case 47: case 48: case 49: {
+            const bool pair = i.opcode & 1, reads = i.opcode <= 47;
+            const unsigned base = reads ? a : d, width = pair ? 2 : 1;
+            if (base > 103) return false;
+            // A read goes through r (the source may be the destination itself).
+            const std::string value = reads ? (pair ? "0ul" : "0u") : pair ? scalar64(a, i) : scalar(a, i);
+            body_ += std::string("{ ") + (pair ? "ulong r = " : "uint r = ") + value + "; switch (" + s(124) + ") { ";
+            for (unsigned k = 0; k < 32 && base + k + width - 1 <= 103; ++k) {
+                body_ += "case " + std::to_string(k) + "u: ";
+                if (reads) body_ += "r = " + (pair ? scalar64(a + k, i) : s(a + k)) + "; ";
+                else if (pair) setScalar64(d + k, "r"); else setScalar(d + k, "r");
+                body_ += "break; ";
+            }
+            body_ += "default: break; } ";
+            if (reads) { if (pair) setScalar64(d, "r"); else setScalar(d, "r"); }
+            body_ += "}";
+            break;
+        }
+        case 41: saveexec("~(X & E)"); break;
+        case 42: saveexec("~(X | E)"); break;
+        case 43: saveexec("~(X ^ E)"); break;
+        case 12: body_ += "{ ulong X = " + scalar64(a, i) + "; "; setScalar64(d, "(ulong(gcn_bfrev(uint(X))) << 32) | ulong(gcn_bfrev(uint(X >> 32)))"); body_ += "}"; break;
+        case 13: body_ += "{ uint r = 32u - gcn_popcount(" + scalar(a, i) + "); "; setScalar(d, "r"); body_ += "scc = r != 0u; }"; break;
+        case 17: setScalar(d, "gcn_ffbl(~" + scalar(a, i) + ")"); break;
+        case 23: setScalar(d, "gcn_ffbh_i32(" + scalar(a, i) + ")"); break;
+        case 28: setScalar64(d, scalar64(d, i) + " & ~(1ul << (" + scalar(a, i) + " & 63u))"); break;
+        case 30: setScalar64(d, scalar64(d, i) + " | (1ul << (" + scalar(a, i) + " & 63u))"); break;
+        case 31: setScalar64(d, hex(pc + 4ull * i.size, "ul")); break; // s_getpc_b64: the next instruction's address
+        case 14: case 16: case 18: case 20: case 22: case 24: {
+            // On a lane mask (exec, vcc) these count or find lanes of the whole
+            // wave, which one lane does not see: refused rather than wrong.
+            if (a == 106 || a == 126) return false;
+            body_ += "{ ulong X = " + scalar64(a, i) + "; uint lo = uint(X), hi = uint(X >> 32); uint r = ";
+            if (i.opcode == 14) body_ += "64u - gcn_popcount(lo) - gcn_popcount(hi); ";
+            else if (i.opcode == 16) body_ += "gcn_popcount(lo) + gcn_popcount(hi); ";
+            else if (i.opcode == 18) body_ += "~lo != 0u ? gcn_ffbl(~lo) : ~hi != 0u ? 32u + gcn_ffbl(~hi) : 0xffffffffu; ";
+            else if (i.opcode == 20) body_ += "lo != 0u ? gcn_ffbl(lo) : hi != 0u ? 32u + gcn_ffbl(hi) : 0xffffffffu; ";
+            else if (i.opcode == 22) body_ += "hi != 0u ? gcn_ffbh(hi) : lo != 0u ? 32u + gcn_ffbh(lo) : 0xffffffffu; ";
+            else body_ += "(hi == 0u && lo == 0u) || (hi == 0xffffffffu && lo == 0xffffffffu) ? 0xffffffffu : "
+                          "int(hi) < 0 ? (~hi != 0u ? gcn_ffbh(~hi) : 32u + gcn_ffbh(~lo)) : (hi != 0u ? gcn_ffbh(hi) : 32u + gcn_ffbh(lo)); ";
+            setScalar(d, "r");
+            if (i.opcode == 14 || i.opcode == 16) body_ += "scc = r != 0u; ";
+            body_ += "}";
+            break;
+        }
         default: return false;
         }
         return out_.error.empty();
@@ -404,6 +600,8 @@ private:
         else if (i.opcode < 12) body_ += "scc = " + x + " " + ops[i.opcode - 6] + " " + y + ";";
         else if (i.opcode == 12) body_ += "scc = ((" + x + " >> (" + y + " & 31u)) & 1u) == 0u;";
         else if (i.opcode == 13) body_ += "scc = ((" + x + " >> (" + y + " & 31u)) & 1u) != 0u;";
+        else if (i.opcode == 14 || i.opcode == 15)
+            body_ += "scc = ((" + scalar64(i.word0 & 0xff, i) + " >> (" + y + " & 63u)) & 1ul) " + (i.opcode == 14 ? "==" : "!=") + " 0ul;";
         else return false;
         return out_.error.empty();
     }
@@ -417,16 +615,19 @@ private:
             flowTo(branchTarget(pc, i)); flowTo(next);
         };
         switch (i.opcode) {
-        case 0: case 10: case 12: case 13: case 14: case 15: case 16: case 17: case 19: case 20: case 21: case 22:
+        case 10:
+            if (out_.lds) { body_ += "gcn_barrier();"; return true; }
+            body_ += "/* " + in.name + " */"; return true;
+        case 0: case 12: case 13: case 14: case 15: case 16: case 17: case 19: case 20: case 21: case 22:
             body_ += "/* " + in.name + " */"; return true;
         case 1: body_ += "running = false; break;"; ended = true; return true;
         case 2: flowTo(branchTarget(pc, i)); body_ += "pc = " + std::to_string(index(branchTarget(pc, i))) + "u; break;"; ended = true; return true;
-        case 4: branch("!scc"); return true;
-        case 5: branch("scc"); return true;
-        case 6: branch("!" + any(s(106) + " != 0u || " + s(107) + " != 0u")); return true;
-        case 7: branch(any(s(106) + " != 0u || " + s(107) + " != 0u")); return true;
-        case 8: branch("!" + any(s(126) + " != 0u || " + s(127) + " != 0u")); return true;
-        case 9: branch(any(s(126) + " != 0u || " + s(127) + " != 0u")); return true;
+        case 4: branch("!" + decide("scc")); return true;
+        case 5: branch(decide("scc")); return true;
+        case 6: branch("!" + decide(any(s(106) + " != 0u || " + s(107) + " != 0u"))); return true;
+        case 7: branch(decide(any(s(106) + " != 0u || " + s(107) + " != 0u"))); return true;
+        case 8: branch("!" + decide(any(s(126) + " != 0u || " + s(127) + " != 0u"))); return true;
+        case 9: branch(decide(any(s(126) + " != 0u || " + s(127) + " != 0u"))); return true;
         default: return false;
         }
     }
@@ -472,30 +673,20 @@ private:
             hitOne = "gcn_site_hit(M, " + at + ", a) ? gcn_site_word(M, " + at + ", 0u) : ";
             hitMany = "if (gcn_site_hit(M, " + at + ", a)) { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_site_word(M, " + at + ", k); } else ";
         }
-        if (i.opcode >= 8) {
+        // A miss reads guest memory through gcn_scalar_words, one copy for all loads.
+        const std::string none = "0xfffffffffffffffful";
+        if (i.opcode >= 8)
             body_ += "{ ulong o = " + offset + "; ulong a = gcn_u64(" + s(base) + ", " + s(base + 1) + " & 0xfffu) + o; "
                      "uint stride = (" + s(base + 1) + " >> 16) & 0x3fffu; "
                      "ulong lim = stride != 0u ? ulong(" + s(base + 2) + ") * stride : ulong(" + s(base + 2) + "); ";
-            if (count == 1) setScalar(d, hitOne + "((o + 4ul <= lim) ? gcn_ld32_hint(M, a, gcn_hint) : 0u)");
-            else {
-                body_ += "uint w[" + n + "]; ulong at = 0ul; " + hitMany +
-                         "if (o + " + std::to_string(4 * count) + "ul <= lim && gcn_locate_hint(M, a, " + std::to_string(4 * count) + "ul, at, gcn_hint)) "
-                         "{ for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_packed32(M, at + 4ul * k); } "
-                         "else { for (uint k = 0u; k < " + n + "u; ++k) w[k] = (o + 4ul * k + 4ul <= lim) ? gcn_ld32(M, a + 4ul * k) : 0u; } ";
-                for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
-            }
-            body_ += "}";
-        } else {
-            body_ += "{ ulong a = (gcn_u64(" + s(base) + ", " + s(base + 1) + ") & 0xfffffffffffful) + " + offset + "; ";
-            if (count == 1) setScalar(d, hitOne + "gcn_ld32_hint(M, a, gcn_hint)");
-            else {
-                body_ += "uint w[" + n + "]; ulong at = 0ul; " + hitMany +
-                         "if (gcn_locate_hint(M, a, " + std::to_string(4 * count) + "ul, at, gcn_hint)) { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_packed32(M, at + 4ul * k); } "
-                         "else { for (uint k = 0u; k < " + n + "u; ++k) w[k] = gcn_ld32(M, a + 4ul * k); } ";
-                for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
-            }
-            body_ += "}";
+        else
+            body_ += "{ ulong o = 0ul; ulong lim = " + none + "; ulong a = (gcn_u64(" + s(base) + ", " + s(base + 1) + ") & 0xfffffffffffful) + " + offset + "; ";
+        if (count == 1) setScalar(d, hitOne + "gcn_scalar_word(M, a, o, lim, gcn_hint)");
+        else {
+            body_ += "uint w[" + n + "]; " + hitMany + "gcn_scalar_words(M, a, o, lim, " + n + "u, gcn_hint, w); ";
+            for (unsigned k = 0; k < count; ++k) setScalar(d + k, "w[" + std::to_string(k) + "]");
         }
+        body_ += "}";
         return out_.error.empty();
     }
 
@@ -524,7 +715,8 @@ private:
         const bool floatIn = gcn_detail::endsWith(name, "_f32");
         const bool floatOut = (floatIn && name.compare(0, 5, "v_cmp") != 0 && name != "v_cvt_u32_f32" &&
                                name != "v_cvt_i32_f32" && name != "v_cvt_pkrtz_f16_f32" && name != "v_cvt_flr_i32_f32" &&
-                               name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32") ||
+                               name != "v_cvt_rpi_i32_f32" && name != "v_frexp_exp_i32_f32" && name != "v_cvt_f16_f32" &&
+                               name.compare(0, 8, "v_cvt_pk") != 0) ||
                               name.compare(0, 10, "v_cvt_f32_") == 0;
         auto operand = [&](unsigned n) {
             std::string x = source(src[n], i);
@@ -536,8 +728,54 @@ private:
         std::string load = "uint a = " + operand(0) + "; uint b = " + (sources >= 2 ? operand(1) : std::string("0u")) +
                            "; uint c = " + (sources >= 3 ? operand(2) : std::string("0u")) +
                            "; float fa = gf(a); float fb = gf(b); float fc = gf(c); (void)a; (void)b; (void)c; (void)fa; (void)fb; (void)fc; ";
+        // Once the instruction is written, `load` keeps only the operands its
+        // expression reads (MSL text: 150 bytes of declarations per instruction
+        // were half of a pixel program's source, all parsed by Metal).
+        struct Compact {
+            std::string& body; std::size_t from; const std::string& load; const std::string operands[3];
+            ~Compact() {
+                const std::size_t at = body.find(load, from);
+                if (at == std::string::npos) return;
+                const std::size_t rest = at + load.size();
+                auto used = [&](const char* id) {
+                    const std::size_t n = std::strlen(id);
+                    for (std::size_t k = body.find(id, rest); k != std::string::npos; k = body.find(id, k + 1)) {
+                        const bool before = k > 0 && (std::isalnum(static_cast<unsigned char>(body[k - 1])) || body[k - 1] == '_');
+                        const bool after = k + n < body.size() && (std::isalnum(static_cast<unsigned char>(body[k + n])) || body[k + n] == '_');
+                        if (!before && !after) return true;
+                    }
+                    return false;
+                };
+                std::string kept;
+                static const char* const names[3][2] = {{"a", "fa"}, {"b", "fb"}, {"c", "fc"}};
+                for (unsigned k = 0; k < 3; ++k) {
+                    const bool asFloat = used(names[k][1]);
+                    if (!asFloat && !used(names[k][0])) continue;
+                    kept += std::string("uint ") + names[k][0] + " = " + operands[k] + "; ";
+                    if (asFloat) kept += std::string("float ") + names[k][1] + " = gf(" + names[k][0] + "); ";
+                }
+                body.replace(at, load.size(), kept);
+            }
+        } compact{body_, body_.size(), load, {operand(0), sources >= 2 ? operand(1) : std::string("0u"), sources >= 3 ? operand(2) : std::string("0u")}};
         const std::string E = ex();
         sregs_.insert(126);
+        // A 64-bit float source (gcn_d_make): a VGPR pair, an SGPR pair or a
+        // constant (the float constants as doubles, a literal as the high word),
+        // with VOP3's abs and neg on the sign bit.
+        auto f64 = [&](unsigned n) {
+            const unsigned code = src[n];
+            std::string x;
+            if (code >= 256) x = "gcn_u64(" + v(code - 256) + ", " + v(code - 255) + ")";
+            else if (code >= 240 && code <= 247) {
+                static const char* const doubles[8] = {"0x3fe0000000000000ul", "0xbfe0000000000000ul", "0x3ff0000000000000ul", "0xbff0000000000000ul",
+                                                       "0x4000000000000000ul", "0xc000000000000000ul", "0x4010000000000000ul", "0xc010000000000000ul"};
+                x = doubles[code - 240];
+            } else if (code == 255) x = "(ulong(" + scalar(code, i) + ") << 32)";
+            else x = scalar64(code, i);
+            if ((abs >> n) & 1) x = "(" + x + " & 0x7ffffffffffffffful)";
+            if ((neg >> n) & 1) x = "(" + x + " ^ 0x8000000000000000ul)";
+            return x;
+        };
         if (op < 256) { // compares
             const unsigned family = op >> 4, cond = op & 15;
             static const char* const iops[] = {"false", "<", "==", "<=", ">", "!=", ">=", "true"};
@@ -548,6 +786,18 @@ private:
                 const bool sign = family < 12;
                 if (cond == 0) r = "false"; else if (cond == 7) r = "true";
                 else r = sign ? "int(a) " + std::string(iops[cond]) + " int(b)" : "a " + std::string(iops[cond]) + " b";
+            } else if ((family == 10 || family == 11 || family == 14 || family == 15) && cond < 8) {
+                // 64-bit integers: VGPR pairs, SGPR pairs or constants.
+                auto wide = [&](unsigned n) {
+                    return src[n] >= 256 ? "gcn_u64(" + v(src[n] - 256) + ", " + v(src[n] - 255) + ")" : scalar64(src[n], i);
+                };
+                if (cond == 0) r = "false"; else if (cond == 7) r = "true";
+                else if (family < 14) r = "long(" + wide(0) + ") " + iops[cond] + " long(" + wide(1) + ")";
+                else r = "(" + wide(0) + ") " + iops[cond] + " (" + wide(1) + ")";
+            } else if (family == 2 || family == 3 || family == 6 || family == 7) {
+                r = "gcn_cmpd(" + std::to_string(cond) + "u, " + f64(0) + ", " + f64(1) + ")";
+            } else if ((family == 10 || family == 11) && cond == 8) {
+                r = "gcn_classd(" + f64(0) + ", " + source(src[1], i) + ")";
             } else return false;
             body_ += "{ bool cr = false; if (" + E + ") { " + load + "cr = " + r + "; } ";
             setScalar64(sdst, "cr ? 1ul : 0ul");
@@ -555,8 +805,93 @@ private:
             body_ += "}";
             return out_.error.empty();
         }
+        // 64-bit floats: a pair result (d64) or a dword (d32).
+        {
+            std::string d64, d32;
+            auto f = [&](unsigned n) { return "gcn_d2f(" + f64(n) + ")"; };
+            switch (op) {
+            case 384 + 3: d32 = "gcn_d2i(" + f64(0) + ")"; break;
+            case 384 + 4: d64 = "gcn_i2d(int(" + source(src[0], i) + "))"; break;
+            case 384 + 15: {
+                std::string x = f(0);
+                if (omod) x = "(" + x + (omod == 1 ? " * 2.0f)" : omod == 2 ? " * 4.0f)" : " * 0.5f)");
+                if (clamp) x = "gcn_fmin(gcn_fmax(" + x + ", 0.0f), 1.0f)";
+                d32 = "gu(" + x + ")";
+                break;
+            }
+            case 384 + 16: d64 = "gcn_f2d(gf(" + operand(0) + "))"; break;
+            case 384 + 21: d32 = "gcn_d2u(" + f64(0) + ")"; break;
+            case 384 + 22: d64 = "gcn_u2d(" + source(src[0], i) + ")"; break;
+            case 384 + 23: d64 = "gcn_d_round(" + f64(0) + ", 0u)"; break;
+            case 384 + 24: d64 = "gcn_d_round(" + f64(0) + ", 2u)"; break;
+            case 384 + 25: d64 = "gcn_d_round(" + f64(0) + ", 3u)"; break;
+            case 384 + 26: d64 = "gcn_d_round(" + f64(0) + ", 1u)"; break;
+            case 384 + 47: case 384 + 48: d64 = "gcn_f2d(1.0f / " + f(0) + ")"; break;
+            case 384 + 49: case 384 + 50: d64 = "gcn_f2d(1.0f / gcn_sqrt(" + f(0) + "))"; break;
+            case 384 + 52: d64 = "gcn_f2d(gcn_sqrt(" + f(0) + "))"; break;
+            case 384 + 60: d32 = "gcn_d_frexp_exp(" + f64(0) + ")"; break;
+            case 384 + 61: d64 = "gcn_d_frexp_mant(" + f64(0) + ")"; break;
+            case 384 + 62: d64 = "gcn_d_fract(" + f64(0) + ")"; break;
+            case 332: case 368: d64 = "gcn_f2d(gcn_fma(" + f(0) + ", " + f(1) + ", " + f(2) + "))"; break; // fma, div_fmas
+            case 352: d64 = "gcn_f2d(" + f(2) + " / " + f(1) + ")"; break; // div_fixup: numerator / denominator
+            case 356: d64 = "gcn_f2d(" + f(0) + " + " + f(1) + ")"; break;
+            case 357: d64 = "gcn_f2d(" + f(0) + " * " + f(1) + ")"; break;
+            case 358: d64 = "gcn_d_min(" + f64(0) + ", " + f64(1) + ")"; break;
+            case 359: d64 = "gcn_d_max(" + f64(0) + ", " + f64(1) + ")"; break;
+            case 360: d64 = "gcn_d_ldexp(" + f64(0) + ", int(" + source(src[1], i) + "))"; break;
+            case 366: d64 = f64(0); break; // div_scale: no scaling, VCC 0
+            default: break;
+            }
+            if (!d64.empty()) {
+                if (op != 366 && op != 384 + 16 && op != 384 + 4 && op != 384 + 22) {
+                    if (omod) d64 = "gcn_d_ldexp(" + d64 + ", " + (omod == 1 ? "1" : omod == 2 ? "2" : "-1") + ")";
+                    if (clamp) d64 = "gcn_d_max(gcn_d_min(" + d64 + ", 0x3ff0000000000000ul), 0ul)";
+                }
+                body_ += "if (" + E + ") { ulong r = " + d64 + "; " + v(dst) + " = uint(r); " + v(dst + 1) + " = uint(r >> 32); }";
+                if (op == 366) setScalar64(sdst, "0ul");
+                return out_.error.empty();
+            }
+            if (!d32.empty()) {
+                body_ += "if (" + E + ") { " + v(dst) + " = " + d32 + "; }";
+                return out_.error.empty();
+            }
+        }
         if (op == 384 + 2) { setScalar(dst, source(src[0], i)); return out_.error.empty(); } // per-lane approximation
+        // v_readlane_b32 (an SGPR from one lane's VGPR): this lane's, like
+        // v_readfirstlane. v_writelane_b32 (one lane's VGPR from an SGPR): in a
+        // pixel program the quad lane named by the selector's low bits, else
+        // every lane (the selected one is not known per lane outside quads).
+        if (op == 257) { setScalar(dst, source(src[0], i)); return out_.error.empty(); }
+        if (op == 258) {
+            const std::string value = source(src[0], i), lane = source(src[1], i);
+            if (options_.stage == GCNStage::pixel) body_ += "if (((" + lane + ") & 3u) == L.quadLane) " + v(dst) + " = " + value + ";";
+            else body_ += v(dst) + " = " + value + ";";
+            return out_.error.empty();
+        }
         if (op == 384 + 0 || op == 384 + 65) { body_ += "/* nop */"; return true; }
+        // v_movreld_b32 (v[dst + M0] = src0), v_movrels_b32 (dst = v[src0 + M0]),
+        // v_movrelsd_b32 (v[dst + M0] = v[src0 + M0]): registers are variables,
+        // so M0 selects among the 32 after the base (a small array, as games
+        // index them); outside that range a read gives 0 and a write is lost.
+        if (op == 384 + 66 || op == 384 + 67 || op == 384 + 68) {
+            constexpr unsigned span = 32;
+            const bool readRelative = op != 384 + 66, writeRelative = op != 384 + 67;
+            if (readRelative && src[0] < 256) return fail("v_movrels from a scalar operand");
+            const unsigned from = src[0] - 256;
+            std::string code = "{ if (" + E + ") { uint m = " + s(124) + "; uint r = 0u; ";
+            if (readRelative) {
+                code += "switch (m) { ";
+                for (unsigned k = 0; k < span && from + k < 256; ++k) code += "case " + std::to_string(k) + "u: r = " + v(from + k) + "; break; ";
+                code += "default: break; } ";
+            } else code += "r = " + source(src[0], i) + "; ";
+            if (writeRelative) {
+                code += "switch (m) { ";
+                for (unsigned k = 0; k < span && dst + k < 256; ++k) code += "case " + std::to_string(k) + "u: " + v(dst + k) + " = r; break; ";
+                code += "default: break; } ";
+            } else code += v(dst) + " = r; ";
+            body_ += code + "} }";
+            return out_.error.empty();
+        }
         std::string expr, carry;
         const std::string cin = (op >= 296 && op <= 298) ? (vop3 ? "(" + scalar64(src[2], i) + " & 1ul)" : "ulong(" + s(106) + " & 1u)") : "0ul";
         const std::string D = v(dst);
@@ -565,8 +900,13 @@ private:
         case 259: expr = "gu(fa + fb)"; break;
         case 260: expr = "gu(fa - fb)"; break;
         case 261: expr = "gu(fb - fa)"; break;
+        case 262: expr = "(fa == 0.0f || fb == 0.0f) ? " + D + " : gu(fa * fb + gf(" + D + "))"; break; // v_mac_legacy_f32
+        case 269: expr = "gu(fa < fb ? fa : fb)"; break;  // v_min_legacy_f32: the second operand when unordered
+        case 270: expr = "gu(fa >= fb ? fa : fb)"; break; // v_max_legacy_f32
         case 263: expr = "(fa == 0.0f || fb == 0.0f) ? 0u : gu(fa * fb)"; break;
         case 264: expr = "gu(fa * fb)"; break;
+        case 265: expr = "uint(int(a << 8) >> 8) * uint(int(b << 8) >> 8)"; break;
+        case 266: expr = "uint(ulong(long(int(a << 8) >> 8) * long(int(b << 8) >> 8)) >> 32)"; break;
         case 267: expr = "(a & 0xffffffu) * (b & 0xffffffu)"; break;
         case 268: expr = "uint((ulong(a & 0xffffffu) * ulong(b & 0xffffffu)) >> 32)"; break;
         case 271: expr = "gu(gcn_fmin(fa, fb))"; break;
@@ -589,6 +929,12 @@ private:
         case 288: expr = "gu(fa * gf(" + hex(i.literal) + ") + fb)"; break;
         case 289: expr = "gu(fa * fb + gf(" + hex(i.literal) + "))"; break;
         case 290: expr = "gcn_popcount(a) + b"; break;
+        // v_mbcnt_lo/hi: lanes of the mask below this one, plus b. One lane
+        // per invocation: in a pixel quad the lane is its quad position (the
+        // usual mbcnt_lo(-1, 0) then mbcnt_hi(-1, ...) lane id gives 0-3),
+        // elsewhere 0; no lane is in the high half.
+        case 291: expr = "gcn_popcount(a & ((1u << L.quadLane) - 1u)) + b"; break;
+        case 292: expr = "b"; break;
         case 293: carry = "ulong t = ulong(a) + ulong(b); r = uint(t); co = uint(t >> 32);"; break;
         case 294: carry = "r = a - b; co = b > a ? 1u : 0u;"; break;
         case 295: carry = "r = b - a; co = a > b ? 1u : 0u;"; break;
@@ -597,6 +943,11 @@ private:
         case 298: carry = "ulong sub = ulong(a) + " + cin + "; r = uint(ulong(b) - sub); co = sub > ulong(b) ? 1u : 0u;"; break;
         case 299: expr = "gu(gcn_ldexp(fa, int(b)))"; break;
         case 303: expr = "gcn_f16rtz(fa) | (gcn_f16rtz(fb) << 16)"; break;
+        case 300: expr = "(" + D + " & ~(0xffu << (8u * (b & 3u)))) | (gcn_minu(gcn_cvt_u32(gcn_rint(fa)), 255u) << (8u * (b & 3u)))"; break;
+        case 301: expr = "gcn_pknorm(fa, fb, true)"; break;
+        case 302: expr = "gcn_pknorm(fa, fb, false)"; break;
+        case 304: expr = "gcn_minu(a, 65535u) | (gcn_minu(b, 65535u) << 16)"; break;
+        case 305: expr = "(uint(gcn_maxi(gcn_mini(int(a), 32767), -32768)) & 0xffffu) | (uint(gcn_maxi(gcn_mini(int(b), 32767), -32768)) << 16)"; break;
         case 320: expr = "(fa == 0.0f || fb == 0.0f) ? gu(fc) : gu(fa * fb + fc)"; break;
         case 321: expr = "gu(fa * fb + fc)"; break;
         case 322: expr = "uint(int(a << 8) >> 8) * uint(int(b << 8) >> 8) + c"; break;
@@ -618,6 +969,24 @@ private:
         case 344: expr = "uint(gcn_maxi(gcn_mini(int(a), int(b)), gcn_mini(gcn_maxi(int(a), int(b)), int(c))))"; break;
         case 345: expr = "gcn_maxu(gcn_minu(a, b), gcn_minu(gcn_maxu(a, b), c))"; break;
         case 349: expr = "(a > b ? a - b : b - a) + c"; break;
+        case 333: expr = "gcn_lerp_u8(a, b, c)"; break;
+        case 346: expr = "gcn_sad_u8(a, b) + c"; break;
+        case 347: expr = "(gcn_sad_u8(a, b) << 16) + c"; break;
+        case 348: expr = "gcn_sad_u16(a, b) + c"; break;
+        case 350: expr = "(c & ~(0xffu << (8u * (b & 3u)))) | (gcn_minu(gcn_cvt_u32(gcn_rint(fa)), 255u) << (8u * (b & 3u)))"; break;
+        // Division: v_div_scale never scales (vcc 0), so v_div_fmas is a plain
+        // fma and v_div_fixup the IEEE quotient of its numerator and denominator.
+        case 351: expr = "gu(fc / fb)"; break;
+        case 365: carry = "r = a; co = 0u;"; break;
+        case 367: expr = "gu(gcn_fma(fa, fb, fc))"; break;
+        case 353: case 354: case 355: {
+            if (!vop3) return false;
+            const std::string x64 = src[0] >= 256 ? "gcn_u64(" + v(src[0] - 256) + ", " + v(src[0] - 255) + ")" : scalar64(src[0], i);
+            const std::string shifted = op == 353 ? "x << n" : op == 354 ? "x >> n" : "ulong(long(x) >> n)";
+            body_ += "if (" + E + ") { ulong x = " + x64 + "; uint n = " + operand(1) + " & 63u; ulong t = " + shifted + "; " + D + " = uint(t); " +
+                     v(dst + 1) + " = uint(t >> 32); }";
+            return out_.error.empty();
+        }
         case 361: case 363: expr = "a * b"; break;
         case 362: expr = "uint((ulong(a) * ulong(b)) >> 32)"; break;
         case 364: expr = "uint(gcn_mul_i64(a, b) >> 32)"; break;
@@ -658,6 +1027,10 @@ private:
         case 440: expr = "gcn_bfrev(a)"; break;
         case 441: expr = "gcn_ffbh(a)"; break;
         case 442: expr = "gcn_ffbl(a)"; break;
+        case 443: expr = "gcn_ffbh_i32(a)"; break;
+        case 447: expr = "gcn_frexp_exp(fa)"; break;
+        case 448: expr = "gu(gcn_frexp_mant(fa))"; break;
+        case 393: expr = "a"; break; // v_mov_fed_b32
         default: return false;
         }
         if (!carry.empty()) {
@@ -687,14 +1060,86 @@ private:
         sregs_.insert(126);
         return true;
     }
+    // LDS in a compute program: the group's words at T, ldsBytes of them
+    // usable (outside: reads 0, writes and atomics nothing). Addresses are
+    // v[addr] + offset, in bytes; two-address forms use offset0 and offset1 in
+    // elements (st64: 64 elements).
+    bool ldsAccess(const Inst& in) {
+        const GCNInstruction& i = in.i;
+        if ((i.word0 >> 17) & 1) return fail("GDS access: " + in.name);
+        const unsigned op = i.opcode, addr = i.word1 & 0xff, d0 = (i.word1 >> 8) & 0xff, d1 = (i.word1 >> 16) & 0xff, dst = i.word1 >> 24;
+        const unsigned off0 = i.word0 & 0xff, off1 = (i.word0 >> 8) & 0xff, off = i.word0 & 0xffff;
+        auto at = [&](unsigned bytes) { return "a + " + std::to_string(bytes) + "u"; };
+        std::string b;
+        auto store = [&](unsigned bytes, unsigned reg) { b += "gcn_lds_store(T, ldsBytes, " + at(bytes) + ", " + v(reg) + "); "; };
+        auto load = [&](unsigned bytes, unsigned reg) { b += v(reg) + " = gcn_lds_load(T, ldsBytes, " + at(bytes) + "); "; };
+        if (op == 13) store(off, d0);
+        else if (op == 30 || op == 31) b += "gcn_lds_store_bits(T, ldsBytes, " + at(off) + ", " + v(d0) + ", " + (op == 30 ? "8u" : "16u") + "); ";
+        else if (op == 14 || op == 15) { const unsigned k = op == 15 ? 256 : 4; store(off0 * k, d0); store(off1 * k, d1); }
+        else if (op == 77) { store(off, d0); store(off + 4, d0 + 1); }
+        else if (op == 78 || op == 79) {
+            const unsigned k = op == 79 ? 512 : 8;
+            store(off0 * k, d0); store(off0 * k + 4, d0 + 1); store(off1 * k, d1); store(off1 * k + 4, d1 + 1);
+        } else if (op == 54) load(off, dst);
+        else if (op >= 57 && op <= 60)
+            b += v(dst) + " = gcn_lds_load_bits(T, ldsBytes, " + at(off) + ", " + (op <= 58 ? "8u" : "16u") + ", " + (op == 57 || op == 59 ? "true" : "false") + "); ";
+        else if (op == 55 || op == 56) { const unsigned k = op == 56 ? 256 : 4; load(off0 * k, dst); load(off1 * k, dst + 1); }
+        else if (op == 118) { load(off, dst); load(off + 4, dst + 1); }
+        else if (op == 119 || op == 120) {
+            const unsigned k = op == 120 ? 512 : 8;
+            load(off0 * k, dst); load(off0 * k + 4, dst + 1); load(off1 * k, dst + 2); load(off1 * k + 4, dst + 3);
+        } else if (op <= 11 || op == 16 || (op >= 32 && op <= 43) || op == 45 || op == 48) {
+            // Atomics: 0 add, 1 sub, 2 rsub, 3 inc, 4 dec, 5/6 signed min/max,
+            // 7/8 unsigned min/max, 9 and, 10 or, 11 xor, 13 exchange, 16
+            // compare-store (data0 compared, data1 stored); +32 returns the old value.
+            const unsigned kind = op == 45 ? 13 : op & 31;
+            const std::string call = "gcn_lds_atomic(T, ldsBytes, " + at(off) + ", " + std::to_string(kind) + "u, " + v(d0) + ", " +
+                                     (kind == 16 ? v(d1) : std::string("0u")) + ")";
+            b += (op >= 32 ? v(dst) + " = " : std::string()) + call + "; ";
+        } else return fail("unsupported LDS access: " + in.name);
+        // The address is read before any destination is written.
+        body_ += "if (" + std::string(ex()) + ") { uint a = " + v(addr) + "; " + b + "}";
+        sregs_.insert(126);
+        return out_.error.empty();
+    }
     bool ds(const Inst& in) {
         const GCNInstruction& i = in.i;
         const unsigned offset = i.word0 & 0xffff;
-        if (i.opcode != 53 || !(offset & 0x8000)) return fail("LDS access other than a quad swizzle");
+        if (i.opcode != 53) {
+            // Other LDS accesses in a pixel program (CoD left 3857 draws out over
+            // one): no LDS here, so reads and returning atomics give 0 and
+            // writes are dropped, rather than losing the draw. Compute still fails.
+            if (options_.stage == GCNStage::compute) return ldsAccess(in);
+            if (options_.stage != GCNStage::pixel) return fail("LDS access other than a swizzle: " + in.name);
+            const unsigned op = i.opcode, dst = i.word1 >> 24;
+            unsigned returned = 0;
+            if (op == 54 || (op >= 57 && op <= 60)) returned = 1;            // ds_read_b32, u8/i8/u16/i16
+            else if (op == 55 || op == 56 || op == 118) returned = 2;        // read2_b32 (st64), read_b64
+            else if (op == 119 || op == 120) returned = 4;                   // read2_b64 (st64)
+            else if (op >= 32 && op <= 52) returned = 1;                     // 32-bit atomics returning
+            else if (op >= 96 && op <= 116) returned = 2;                    // 64-bit atomics returning
+            body_ += "/* " + in.name + ": no LDS */";
+            if (returned) {
+                body_ += " if (" + std::string(ex()) + ") {";
+                for (unsigned k = 0; k < returned && dst + k < 256; ++k) body_ += " " + v(dst + k) + " = 0u;";
+                body_ += " }";
+                sregs_.insert(126);
+            }
+            ++out_.ldsApproximated;
+            return true;
+        }
         if (options_.stage != GCNStage::pixel) return fail("quad swizzle outside a pixel program");
         const unsigned dst = i.word1 >> 24, src = i.word1 & 0xff;
+        // Quad mode (bit 15): two bits per lane pick the source lane. Bitmask
+        // mode: lane = ((lane & and) | or) ^ xor over groups of 32. Only the
+        // quad is visible here, so the low two bits of that lane are taken;
+        // exact whenever bits 2-4 are kept (and = 1xxx, or = xor = 0 there),
+        // the usual case (swaps and broadcasts within a quad).
+        std::string pick;
+        if (offset & 0x8000) pick = "(" + hex(offset & 0xff) + " >> (2u * L.quadLane)) & 3u";
+        else pick = "(((L.quadLane & " + hex(offset & 0x1f) + ") | " + hex((offset >> 5) & 0x1f) + ") ^ " + hex((offset >> 10) & 0x1f) + ") & 3u";
         // Every lane takes part (inactive ones contribute 0), so quads stay converged.
-        body_ += "{ uint lane = (" + hex(offset & 0xff) + " >> (2u * L.quadLane)) & 3u; uint got = gcn_quad_shuffle(Q, L, " +
+        body_ += "{ uint lane = " + pick + "; uint got = gcn_quad_shuffle(Q, L, " +
                  std::string(ex()) + " ? " + v(src) + " : 0u, lane); if (" + ex() + ") " + v(dst) + " = got; }";
         sregs_.insert(126);
         out_.quad = true;
@@ -707,19 +1152,46 @@ private:
         const bool offen = (w >> 12) & 1, idxen = (w >> 13) & 1;
         if ((w >> 15) & 1) return fail("addr64 buffer access");
         const unsigned op = i.opcode;
-        unsigned count;
+        unsigned count = 1;
         const bool store = (op >= 4 && op <= 7) || op == 24 || op == 26 || (op >= 28 && op <= 31);
-        if (op <= 3) count = op + 1;
+        // buffer_atomic_* (48-64, 32-bit; no rsub): GCNAtomic kinds 0-15.
+        static const int atomicKind[17] = {0, 1, 2, 3, -1, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+        const int atomic = op >= 48 && op <= 64 ? atomicKind[op - 48] : -1;
+        if (atomic >= 0) count = 1;
+        else if (op <= 3) count = op + 1;
         else if (op >= 4 && op <= 7) count = op - 3;
-        else if (op == 12 || op == 24 || op == 26 || op == 28) count = 1;
+        else if ((op >= 8 && op <= 12) || op == 24 || op == 26 || op == 28) count = 1;
         else if (op == 13 || op == 29) count = 2; else if (op == 14 || op == 30) count = 4; else if (op == 15 || op == 31) count = 3;
         else return fail("unsupported buffer access");
-        if (store && options_.stage != GCNStage::compute) return fail("buffer store outside a compute program");
-        const std::string res = "GCNRes4 r = {{" + s(rsrc) + ", " + s(rsrc + 1) + ", " + s(rsrc + 2) + ", " + s(rsrc + 3) + "}}; ";
+        // Outside a compute kernel guest memory is read-only: a store or atomic
+        // is dropped (an atomic returning its value gives 0), the rest of the
+        // program runs. Refusing it lost the whole draw.
+        if ((store || atomic >= 0) && options_.stage != GCNStage::compute) {
+            const bool returns = atomic >= 0 && ((w >> 14) & 1);
+            body_ += "/* " + in.name + " dropped outside a compute program */";
+            if (returns) body_ += " if (" + std::string(ex()) + ") " + v(vdata) + " = 0u;";
+            sregs_.insert(126);
+            return out_.error.empty();
+        }
+        // tbuffer_*_format (MTBUF, opcodes 0-7 like MUBUF's format ones): the
+        // instruction's DFMT (bits 19-22) and NFMT (23-25) replace the V#'s
+        // NUM_FORMAT (word 3 bits 12-14) and DATA_FORMAT (15-18).
+        std::string word3 = s(rsrc + 3);
+        if (i.encoding == GCNEncoding::mtbuf)
+            word3 = "((" + word3 + " & ~0x7f000u) | " + std::to_string(((w >> 23) & 7) << 12 | ((w >> 19) & 15) << 15) + "u)";
+        const std::string res = "GCNRes4 r = {{" + s(rsrc) + ", " + s(rsrc + 1) + ", " + s(rsrc + 2) + ", " + word3 + "}}; ";
         const std::string index = idxen ? v(vaddr) : "0u", voffset = offen ? v(vaddr + (idxen ? 1 : 0)) : "0u";
         const std::string args = index + ", " + voffset + ", " + scalar(w1 >> 24, i) + ", " + std::to_string(w & 0xfff) + "u, " +
                                  (idxen ? "true" : "false") + ", " + (offen ? "true" : "false");
         body_ += "if (" + std::string(ex()) + ") { " + res;
+        if (atomic >= 0) {
+            out_.stores = true;
+            const bool returns = (w >> 14) & 1, swap = atomic == 1 || atomic == 13;
+            body_ += std::string(returns ? v(vdata) + " = " : "") + "gcn_buffer_atomic(M, r, " + args + ", " + std::to_string(atomic) + "u, " + v(vdata) +
+                     ", " + (swap ? v(vdata + 1) : std::string("0u")) + "); }";
+            sregs_.insert(126);
+            return out_.error.empty();
+        }
         if (store) {
             out_.stores = true;
             if (op <= 7) {
@@ -739,6 +1211,8 @@ private:
         if (op <= 3) {
             body_ += "uint4 f = gcn_buffer_format(M, r, " + args + "); ";
             for (unsigned c = 0; c < count; ++c) body_ += v(vdata + c) + " = f[" + std::to_string(c) + "]; ";
+        } else if (op >= 8 && op <= 11) { // ubyte, sbyte, ushort, sshort
+            body_ += v(vdata) + " = gcn_buffer_bytes(M, r, " + args + ", " + (op <= 9 ? "1u" : "2u") + ", " + (op & 1 ? "true" : "false") + "); ";
         } else {
             for (unsigned c = 0; c < count; ++c)
                 body_ += v(vdata + c) + " = gcn_buffer_dword(M, r, " + args + ", " + std::to_string(c) + "u); ";
@@ -752,25 +1226,78 @@ private:
         const std::uint32_t w = i.word0, w1 = i.word1;
         const unsigned vaddr = w1 & 0xff, vdata = (w1 >> 8) & 0xff;
         const unsigned rsrc = ((w1 >> 16) & 0x1f) * 4, samp = ((w1 >> 21) & 0x1f) * 4, dmask = (w >> 8) & 15;
-        const unsigned op = i.opcode;
+        const unsigned raw = i.opcode;
+        // image_gather4* (64-95) address like the matching image_sample*
+        // (32-63); image_sample_cd* (104-111) like image_sample_d*.
+        const bool gather = gcn_detail::imageGather(raw);
+        unsigned op = gather ? raw - 32 : raw;
+        if (raw >= 104 && raw < 112) op = 34 + ((raw & 2) ? 8 : 0) + (raw >= 108 ? 16 : 0);
         unsigned first = 0;
-        if (op == 37 || op == 38 || op == 53 || op == 54) first = 1;
-        if (op >= 48 && op < 64) first += 1;
-        // _d variants: the 2D derivatives (ds/dx, dt/dx, ds/dy, dt/dy) come before the coordinates.
-        if (op == 34 || op == 35 || op == 50 || op == 51) first += 4;
-        if ((op >= 40 && op < 48) || (op >= 56 && op < 64)) return fail("depth-compare sampling");
+        // Address order: offset (_O), bias (_B), depth reference (_C),
+        // derivatives (_D, 2D: four), coordinates.
+        const bool compare = (op >= 40 && op < 48) || (op >= 56 && op < 64);
+        const unsigned base = op & ~16u;
+        if (base == 37 || base == 38 || base == 45 || base == 46) first = 1;
+        const bool offset = op >= 48 && op < 64;
+        if (offset) first += 1;
+        const unsigned reference = first;
+        if (compare) first += 1;
+        if (base == 34 || base == 35 || base == 42 || base == 43) first += 4;
         std::string res = "GCNRes8 t = {{";
         for (unsigned n = 0; n < 8; ++n) res += s(rsrc + n) + (n < 7 ? ", " : "}}; ");
+        // DA: an array or cube, its slice (or face) after the coordinates.
+        const bool array = (w >> 14) & 1;
+        if (array && op >= 32 && op < 64 && vaddr + first + 2 < 256) res += "t = gcn_slice(t, gf(" + v(vaddr + first + 2) + ")); ";
+        else if (array && op <= 2 && vaddr + 2 < 256) res += "t = gcn_slice(t, float(" + v(vaddr + 2) + ")); ";
         std::string call;
-        if (op >= 32 && op < 64) {
+        if (gather) {
+            unsigned component = 0;
+            while (component < 3 && !((dmask >> component) & 1)) ++component;
             res += "GCNRes4 sm = {{" + s(samp) + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
-            call = "gcn_sample(M, t, sm, " + std::string(((w >> 12) & 1) ? "true" : "false") + ", gf(" + v(vaddr + first) + "), gf(" +
-                   v(vaddr + first + 1) + "))";
+            call = "gcn_gather4(M, t, sm, " + std::string(((w >> 12) & 1) ? "true" : "false") + ", gf(" +
+                   v(vaddr + first) + "), gf(" + v(vaddr + first + 1) + "), " +
+                   (offset ? v(vaddr) : std::string("0u")) + ", " + std::to_string(component) + "u, " +
+                   (compare ? "true, gf(" + v(vaddr + reference) + ")" : "false, 0.0f") + ")";
+        } else if (op >= 32 && op < 64) {
+            res += "GCNRes4 sm = {{" + s(samp) + ", " + s(samp + 1) + ", " + s(samp + 2) + ", " + s(samp + 3) + "}}; ";
+            const std::string unorm = (w & 0x1000u) ? "true" : "false";
+            std::string u = "gf(" + v(vaddr + first) + ")", y = "gf(" + v(vaddr + first + 1) + ")";
+            // Only 3D textures use the third coordinate. DA already accounts
+            // for the array slice or cube face, which _O does not displace.
+            std::string z;
+            if (!compare && !array && vaddr + first + 2 < 256) z = "gf(" + v(vaddr + first + 2) + ")";
+            if (offset) {
+                res += "uint offset = " + v(vaddr) + "; bool un = " + unorm + " || ((sm.d[0] >> 15) & 1u) != 0u; ";
+                u = "gcn_offset_coordinate(" + u + ", (t.d[2] & 0x3fffu) + 1u, un, offset)";
+                y = "gcn_offset_coordinate(" + y + ", ((t.d[2] >> 14) & 0x3fffu) + 1u, un, offset >> 8)";
+                if (!z.empty()) z = "gcn_offset_coordinate(" + z + ", (t.d[4] & 0x1fffu) + 1u, un, offset >> 16)";
+            }
+            if (compare)
+                call = "gcn_sample_compare(M, t, sm, " + unorm + ", " + u + ", " + y + ", gf(" + v(vaddr + reference) + "))";
+            else
+                call = "gcn_sample(M, t, sm, " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
         } else if (op == 0 || op == 1) {
-            call = "gcn_image_load(M, t, " + v(vaddr) + ", " + v(vaddr + 1) + ")";
+            // image_load_mip currently uses the base level, like image_load.
+            body_ += "if (" + std::string(ex()) + ") { " + res + "uint4 c = gcn_image_load_words(M, t, " +
+                     v(vaddr) + ", " + v(vaddr + 1) + (options_.stage == GCNStage::compute ? ", true); " : ", false); ");
+            for (unsigned n = 0, out = 0; n < 4; ++n)
+                if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = c[" + std::to_string(n) + "]; ";
+            body_ += "}";
+            sregs_.insert(126);
+            return out_.error.empty();
+        } else if (op == 2) {
+            call = std::string(options_.stage == GCNStage::compute ? "gcn_image_load_linear" : "gcn_image_load") + "(M, t, " +
+                   v(vaddr) + ", " + v(vaddr + 1) + ")";
+        } else if (op == 96) {
+            // image_get_lod: level 0 (MaxPS4 textures have no mip chain).
+            body_ += "if (" + std::string(ex()) + ") { ";
+            for (unsigned n = 0, out = 0; n < 4; ++n)
+                if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = 0u; ";
+            body_ += "}";
+            return out_.error.empty();
         } else if (op == 8 || op == 9) {
             // image_store(_mip): the enabled components, in order, from vdata.
-            if (options_.stage != GCNStage::compute) return fail("image store outside a compute program");
+            if (options_.stage != GCNStage::compute) { body_ += "/* " + in.name + " dropped outside a compute program */"; return out_.error.empty(); }
             out_.stores = true;
             body_ += "if (" + std::string(ex()) + ") { " + res + "gcn_image_store(M, t, " + v(vaddr) + ", " + v(vaddr + 1) + ", uint4(";
             for (unsigned n = 0, in = 0; n < 4; ++n)
@@ -786,10 +1313,32 @@ private:
             body_ += "}";
             sregs_.insert(126);
             return out_.error.empty();
-        } else return fail("unsupported image access " + in.name);
+        } else if (gcn_detail::imageAtomic(op)) {
+            // image_atomic_* on a 2D image of 32-bit texels (its x, y in vaddr),
+            // the GCNAtomic kinds of buffer_atomic_*: in compute kernels only,
+            // dropped elsewhere (a returning one gives 0) like stores.
+            static const unsigned kinds[17] = {0, 1, 2, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+            const unsigned kind = kinds[op - 15];
+            const bool returns = (w >> 13) & 1, swap = kind == 1 || kind == 13;
+            if (options_.stage != GCNStage::compute) {
+                body_ += "/* " + in.name + " dropped outside a compute program */";
+                if (returns) body_ += " if (" + std::string(ex()) + ") " + v(vdata) + " = 0u;";
+                sregs_.insert(126);
+                return out_.error.empty();
+            }
+            out_.stores = true;
+            body_ += "if (" + std::string(ex()) + ") { " + res + (returns ? v(vdata) + " = " : std::string()) + "gcn_image_atomic(M, t, " + v(vaddr) + ", " +
+                     v(vaddr + 1) + ", " + std::to_string(kind) + "u, " + v(vdata) + ", " + (swap ? v(vdata + 1) : std::string("0u")) + "); }";
+            sregs_.insert(126);
+            return out_.error.empty();
+        } else return fail("unsupported image access " + in.name + " (opcode " + std::to_string(raw) + ")");
         body_ += "if (" + std::string(ex()) + ") { " + res + "float4 c = " + call + "; ";
-        for (unsigned n = 0, out = 0; n < 4; ++n)
-            if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = gu(c[" + std::to_string(n) + "]); ";
+        if (gather) {
+            for (unsigned n = 0; n < 4; ++n) body_ += v(vdata + n) + " = gu(c[" + std::to_string(n) + "]); ";
+        } else {
+            for (unsigned n = 0, out = 0; n < 4; ++n)
+                if ((dmask >> n) & 1) body_ += v(vdata + out++) + " = gu(c[" + std::to_string(n) + "]); ";
+        }
         body_ += "}";
         sregs_.insert(126);
         return out_.error.empty();
@@ -815,7 +1364,9 @@ private:
             body_ += "if (" + E + ") { L.color[" + std::to_string(target) + "] = " + value + "; L.colorWritten |= " +
                      std::to_string(1u << target) + "u; }";
             if (done) body_ += " else L.killed = true;";
-        } else if (target == 9) {
+        } else if (target == 8 || target == 9) {
+            // MRTZ (8): a depth/stencil export, approximated by the
+            // rasterized depth; like NULL (9) it still ends the pixel.
             if (done) body_ += "if (!" + E + ") L.killed = true;";
         } else if (target == 12) { out_.position = true; body_ += "L.pos = " + value + ";"; }
         else if (target >= 32 && target < 64) {
@@ -836,10 +1387,23 @@ inline GCNTranslation translateGCN(const GCNMemory& memory, std::uint64_t entry,
 // gcnMetalPrelude()). Buffers: 0 guest memory, writable: one window at
 // `base` or rangeCount copied ranges, as for draws; 1 GCNDispatchState. COMPUTE_PGM_RSRC2 (rsrc2) enables the thread group ids,
 // which follow the user SGPRs, and the thread id components beyond x.
-inline std::string gcnMetalComputeEntry(const std::string& name) {
-    return "struct GCNDispatchState { ulong base; ulong size; uint user[16]; uint userCount; uint rsrc2; uint rangeCount; uint pad; ulong ranges[48]; };\n"
+// With `lds` (GCNTranslation::lds): threadgroup memory 0 holds 16 bytes for
+// gcn_group_any, then the program's LDS, of `ldsBytes` (the state's last
+// 32-bit word before the ranges) bytes.
+// `dirty`: buffer(2) holds one bit per 4 KiB page of the memory buffer, set
+// by the kernel's stores (GCNMemory::dirty): only those pages go back to
+// guest memory, not every buffer the kernel may store to (CoD's kernels
+// copied 16 MiB back each, 252 GB in a session). It also takes the slot
+// buffers (buffer(5) up, GCN_SLOT_PARAMS): large ranges read and stored in
+// place, in guest memory itself.
+inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false) {
+    return "struct GCNDispatchState { ulong base; ulong size; uint user[16]; uint userCount; uint rsrc2; uint rangeCount; uint ldsBytes; ulong ranges[48]; };\n"
            "kernel void gcn_compute(uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]],\n"
-           "    device uchar* mem [[buffer(0)]], constant GCNDispatchState& D [[buffer(1)]]) {\n"
+           "    device uchar* mem [[buffer(0)]], constant GCNDispatchState& D [[buffer(1)]]" +
+           // Writable slots (GCN_SLOT_PARAMS are a draw's, read only).
+           std::string(dirty ? ", device atomic_uint* gcn_dirty [[buffer(2)]], device uchar* x0 [[buffer(5)]], device uchar* x1 [[buffer(6)]],\n"
+                               "    device uchar* x2 [[buffer(7)]], device uchar* x3 [[buffer(8)]], device uchar* x4 [[buffer(9)]], device uchar* x5 [[buffer(10)]]" : "") +
+           std::string(lds ? ", threadgroup atomic_uint* gcn_group [[threadgroup(0)]]" : "") + ") {\n"
            "    GCNLane L; gcn_lane_init(L);\n"
            "    uint n = min(D.userCount, 16u);\n"
            "    for (uint k = 0u; k < n; ++k) L.user[k] = D.user[k];\n"
@@ -847,8 +1411,9 @@ inline std::string gcnMetalComputeEntry(const std::string& name) {
            "    if ((D.rsrc2 & 0x100u) != 0u && n < 20u) L.user[n++] = group.y;\n"
            "    if ((D.rsrc2 & 0x200u) != 0u && n < 20u) L.user[n++] = group.z;\n"
            "    L.vinit[0] = local.x; L.vinit[1] = local.y; L.vinit[2] = local.z;\n"
-           "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n"
-           "    " + name + "(L, M, Q);\n}\n";
+           "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n" +
+           std::string(dirty ? "    M.dirty = gcn_dirty; M.s = GCNSlots GCN_SLOT_ARGS;\n" : "") +
+           "    " + name + (lds ? "(L, M, Q, gcn_group + 4, D.ldsBytes);\n}\n" : "(L, M, Q);\n}\n");
 }
 
 // One past the highest bit set in `bits` (at least 1): an array size.
@@ -866,12 +1431,15 @@ using namespace metal;
 #define GCN_NATIVE_TEXTURES 0
 #define GCN_THREAD thread
 #define GCN_FN inline
+// Rarely taken runtime paths kept out of line (one copy, called), for the compile cost.
+#define GCN_OUTLINE __attribute__((noinline))
 struct GCNRes8 { uint d[8]; };
 struct GCNRes4 { uint d[4]; };
 #if GCN_NATIVE_TEXTURES
-// Up to four of a draw's T#s viewed as Metal textures (a video's Y, U and V
-// planes); bit k of `enabled` marks texture k valid, bit 4 + k its Metal
-// sampler, built on the CPU from S# `sdesc` (the one the draw samples it with).
+// Up to eight of a draw's T#s viewed as Metal textures (a video's Y, U and V
+// planes, a deferred light's G-buffer); `enabled` marks texture k valid (bit
+// k for 0-3, k + 4 for 4-7) and its Metal sampler (bit 4 + k, k + 8), built
+// on the CPU from S# `sdesc` (the one the draw samples it with).
 struct GCNNativeTexture {
     texture2d<float> image [[id(0)]];
     uint enabled [[id(1)]];
@@ -894,6 +1462,26 @@ struct GCNNativeTexture {
     uint4 high3 [[id(18)]];
     sampler samp3 [[id(19)]];
     uint4 sdesc3 [[id(20)]];
+    texture2d<float> image4 [[id(21)]];
+    uint4 low4 [[id(22)]];
+    uint4 high4 [[id(23)]];
+    sampler samp4 [[id(24)]];
+    uint4 sdesc4 [[id(25)]];
+    texture2d<float> image5 [[id(26)]];
+    uint4 low5 [[id(27)]];
+    uint4 high5 [[id(28)]];
+    sampler samp5 [[id(29)]];
+    uint4 sdesc5 [[id(30)]];
+    texture2d<float> image6 [[id(31)]];
+    uint4 low6 [[id(32)]];
+    uint4 high6 [[id(33)]];
+    sampler samp6 [[id(34)]];
+    uint4 sdesc6 [[id(35)]];
+    texture2d<float> image7 [[id(36)]];
+    uint4 low7 [[id(37)]];
+    uint4 high7 [[id(38)]];
+    sampler samp7 [[id(39)]];
+    uint4 sdesc7 [[id(40)]];
 };
 #endif
 // Large ranges live in buffers of their own (buffer(5) up), shared by the
@@ -909,6 +1497,7 @@ struct GCNMemory { device const uchar* p; ulong base; ulong size; constant ulong
 #endif
     GCNSlots s;
     constant uint* u; // The draw's table of scalar values, or null.
+    device atomic_uint* dirty; // A kernel's stored pages, one bit per 4 KiB (gcnMetalComputeEntry), or null.
 };
 GCN_FN device const uchar* gcn_at(GCNMemory M, ulong o) {
     uint k = uint(o >> 48); o &= 0xfffffffffffful;
@@ -918,6 +1507,68 @@ GCN_FN device const uchar* gcn_at(GCNMemory M, ulong o) {
             k == 4u ? M.s.x[3] : k == 5u ? M.s.x[4] : M.s.x[5]) + o;
 }
 struct GCNQuad { uint unused; };
+// A compute program's LDS (GCNTranslation::lds): the group's words, every
+// access atomic so that atomics and plain accesses mix; the 16 bytes before
+// T hold gcn_group_any's vote.
+#define GCN_TG threadgroup
+typedef atomic_uint gcn_lds_word;
+GCN_FN void gcn_barrier() { threadgroup_barrier(mem_flags::mem_threadgroup); }
+GCN_FN bool gcn_group_any(threadgroup atomic_uint* T, bool b) {
+    threadgroup atomic_uint* vote = T - 4;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_store_explicit(vote, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (b) atomic_fetch_or_explicit(vote, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return atomic_load_explicit(vote, memory_order_relaxed) != 0u;
+}
+GCN_FN bool gcn_lds_inside(uint bytes, uint a) { return a < bytes && bytes - a >= 4u; }
+GCN_FN uint gcn_lds_load(threadgroup atomic_uint* T, uint bytes, uint a) {
+    a &= ~3u;
+    return gcn_lds_inside(bytes, a) ? atomic_load_explicit(T + (a >> 2), memory_order_relaxed) : 0u;
+}
+GCN_FN void gcn_lds_store(threadgroup atomic_uint* T, uint bytes, uint a, uint value) {
+    a &= ~3u;
+    if (gcn_lds_inside(bytes, a)) atomic_store_explicit(T + (a >> 2), value, memory_order_relaxed);
+}
+GCN_FN uint gcn_lds_load_bits(threadgroup atomic_uint* T, uint bytes, uint a, uint bits, bool sign) {
+    uint r = (gcn_lds_load(T, bytes, a) >> ((a & 3u) * 8u)) & ((1u << bits) - 1u);
+    if (sign && ((r >> (bits - 1u)) & 1u) != 0u) r |= ~((1u << bits) - 1u);
+    return r;
+}
+GCN_FN void gcn_lds_store_bits(threadgroup atomic_uint* T, uint bytes, uint a, uint value, uint bits) {
+    uint w = a & ~3u;
+    if (!gcn_lds_inside(bytes, w)) return;
+    uint shift = (a & 3u) * 8u, mask = ((1u << bits) - 1u) << shift;
+    atomic_fetch_and_explicit(T + (w >> 2), ~mask, memory_order_relaxed);
+    atomic_fetch_or_explicit(T + (w >> 2), (value << shift) & mask, memory_order_relaxed);
+}
+// The old value; `kind` as GCNTranslator::ldsAccess.
+GCN_FN uint gcn_lds_atomic(threadgroup atomic_uint* T, uint bytes, uint a, uint kind, uint data, uint data2) {
+    a &= ~3u;
+    if (!gcn_lds_inside(bytes, a)) return 0u;
+    threadgroup atomic_uint* p = T + (a >> 2);
+    threadgroup atomic_int* q = (threadgroup atomic_int*)p;
+    switch (kind) {
+    case 0u: return atomic_fetch_add_explicit(p, data, memory_order_relaxed);
+    case 1u: return atomic_fetch_sub_explicit(p, data, memory_order_relaxed);
+    case 5u: return uint(atomic_fetch_min_explicit(q, int(data), memory_order_relaxed));
+    case 6u: return uint(atomic_fetch_max_explicit(q, int(data), memory_order_relaxed));
+    case 7u: return atomic_fetch_min_explicit(p, data, memory_order_relaxed);
+    case 8u: return atomic_fetch_max_explicit(p, data, memory_order_relaxed);
+    case 9u: return atomic_fetch_and_explicit(p, data, memory_order_relaxed);
+    case 10u: return atomic_fetch_or_explicit(p, data, memory_order_relaxed);
+    case 11u: return atomic_fetch_xor_explicit(p, data, memory_order_relaxed);
+    case 13u: return atomic_exchange_explicit(p, data, memory_order_relaxed);
+    default: break;
+    }
+    uint old = atomic_load_explicit(p, memory_order_relaxed);
+    for (;;) {
+        uint next = kind == 2u ? data - old : kind == 3u ? (old >= data ? 0u : old + 1u) :
+                    kind == 4u ? ((old == 0u || old > data) ? data : old - 1u) : kind == 16u ? (old == data ? data2 : old) : old;
+        if (atomic_compare_exchange_weak_explicit(p, &old, next, memory_order_relaxed, memory_order_relaxed)) return old;
+    }
+}
 struct GCNLane {
     uint user[20]; uint vinit[24]; bool exec; uint quadLane;
     float4 attr[GCN_ATTRS];
@@ -943,7 +1594,7 @@ GCN_FN void gcn_lane_init(thread GCNLane& L) {
 // starting at guest address `base` (rangeCount 0) or rangeCount copied ranges
 // as (guest start, length, offset in the buffer) triples; user SGPRs of each
 // stage; GCN_DRAW_* flags.
-struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; uint flags; uint rangeCount; ulong ranges[48]; };
+struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; uint flags; uint rangeCount; ulong ranges[48]; uint stepRate[2]; };
 #define GCN_DRAW_RECT_LIST 1u
 #define GCN_DRAW_FLIP_Y 2u
 #define GCN_DRAW_SITES 4u
@@ -970,6 +1621,7 @@ GCN_FN uint gcn_popcount(uint v) { return popcount(v); }
 GCN_FN uint gcn_bfrev(uint a) { return reverse_bits(a); }
 GCN_FN uint gcn_ffbh(uint a) { return a == 0u ? 0xffffffffu : clz(a); }
 GCN_FN uint gcn_ffbl(uint a) { return a == 0u ? 0xffffffffu : ctz(a); }
+GCN_FN uint gcn_ffbh_i32(uint a) { uint m = int(a) < 0 ? ~a : a; return m == 0u ? 0xffffffffu : clz(m); }
 // Ranges are sorted and disjoint (PM4ResourceScan): the last one starting at
 // or before `a` is the only one that can hold it.
 GCN_FN uint gcn_range(GCNMemory M, ulong a) {
@@ -1012,20 +1664,76 @@ GCN_FN uint gcn_packed32(GCNMemory M, ulong o) { return *(device const uint*)gcn
 GCN_FN uint gcn_packed16(GCNMemory M, ulong o) { return uint(*(device const ushort*)gcn_at(M, o)); }
 GCN_FN uint gcn_packed8(GCNMemory M, ulong o) { return uint(*gcn_at(M, o)); }
 // Stores, from compute kernels only, whose memory buffer (never a slot) is writable.
-GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 4ul, o)) *(device uint*)(M.p + o) = v; }
-GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 2ul, o)) *(device ushort*)(M.p + o) = ushort(v); }
-GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 1ul, o)) *(device uchar*)(M.p + o) = uchar(v); }
+// The pages of `n` bytes stored at memory-buffer offset `o` (gcnMetalComputeEntry's
+// `dirty`): read first, most stores land on a page already marked.
+GCN_FN void gcn_mark_page(device atomic_uint* dirty, uint page) {
+    device atomic_uint* word = dirty + (page >> 5);
+    const uint bit = 1u << (page & 31u);
+    if ((atomic_load_explicit(word, memory_order_relaxed) & bit) == 0u) atomic_fetch_or_explicit(word, bit, memory_order_relaxed);
+}
+GCN_FN void gcn_mark(GCNMemory M, ulong o, ulong n) {
+    if (!M.dirty || (o >> 48) != 0ul) return; // a slot: stored in place
+    gcn_mark_page(M.dirty, uint(o >> 12));
+    if (((o + n - 1ul) >> 12) != (o >> 12)) gcn_mark_page(M.dirty, uint((o + n - 1ul) >> 12));
+}
+GCN_FN void gcn_st32(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 4ul, o)) { *(device uint*)gcn_at(M, o) = v; gcn_mark(M, o, 4ul); } }
+// A 32-bit atomic on guest memory (compute kernels: their memory buffer is
+// writable), the value before it returned; 0 and nothing done outside the
+// draw's ranges or unaligned. `kind`: GCNAtomic (see gcn_buffer_atomic).
+GCN_FN float gcn_atomic_float(uint kind, float old, float src) { return kind == 14u ? min(old, src) : max(old, src); }
+GCN_FN uint gcn_atomic32(GCNMemory M, ulong a, uint kind, uint src, uint cmp) {
+    ulong o = 0ul;
+    if ((a & 3ul) != 0ul || !gcn_locate(M, a, 4ul, o)) return 0u;
+    gcn_mark(M, o, 4ul);
+    device atomic_uint* p = (device atomic_uint*)gcn_at(M, o);
+    device atomic_int* q = (device atomic_int*)gcn_at(M, o);
+    switch (kind) {
+    case 0u: return atomic_exchange_explicit(p, src, memory_order_relaxed);
+    case 2u: return atomic_fetch_add_explicit(p, src, memory_order_relaxed);
+    case 3u: return atomic_fetch_sub_explicit(p, src, memory_order_relaxed);
+    case 4u: return uint(atomic_fetch_min_explicit(q, int(src), memory_order_relaxed));
+    case 5u: return atomic_fetch_min_explicit(p, src, memory_order_relaxed);
+    case 6u: return uint(atomic_fetch_max_explicit(q, int(src), memory_order_relaxed));
+    case 7u: return atomic_fetch_max_explicit(p, src, memory_order_relaxed);
+    case 8u: return atomic_fetch_and_explicit(p, src, memory_order_relaxed);
+    case 9u: return atomic_fetch_or_explicit(p, src, memory_order_relaxed);
+    case 10u: return atomic_fetch_xor_explicit(p, src, memory_order_relaxed);
+    default: break;
+    }
+    // Compare-and-swap (1, 13 by float value) and read-modify-write loops.
+    uint old = atomic_load_explicit(p, memory_order_relaxed);
+    for (uint tries = 0u; tries < 1024u; ++tries) {
+        uint next = old;
+        if (kind == 1u) { if (old != cmp) return old; next = src; }
+        else if (kind == 13u) { if (as_type<float>(old) != as_type<float>(cmp)) return old; next = src; }
+        else if (kind == 11u) next = old >= src ? 0u : old + 1u;
+        else if (kind == 12u) next = (old == 0u || old > src) ? src : old - 1u;
+        else if (kind == 14u || kind == 15u) next = as_type<uint>(gcn_atomic_float(kind, as_type<float>(old), as_type<float>(src)));
+        else return old;
+        if (atomic_compare_exchange_weak_explicit(p, &old, next, memory_order_relaxed, memory_order_relaxed)) return old;
+    }
+    return old;
+}
+GCN_FN void gcn_st16(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 2ul, o)) { *(device ushort*)gcn_at(M, o) = ushort(v); gcn_mark(M, o, 2ul); } }
+GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o = 0ul; if (gcn_locate(M, a, 1ul, o)) { *(device uchar*)gcn_at(M, o) = uchar(v); gcn_mark(M, o, 1ul); } }
 #if GCN_NATIVE_TEXTURES
-// Which of the draw's Metal textures (0 to 3) views T# `t`, or -1.
+// Which of the draw's Metal textures (0 to 7) views T# `t`, or -1. The CPU
+// binds only T#s it can serve (nativeTexture): any format it bound matches.
+// A list of formats here (8_8_8_8, 5_6_5, 8, BC7) had left out the colour
+// targets in other formats (a 16-bit float scene, read back as guest memory
+// that never holds it), BC1-5 and the micro-tiled images the CPU decoded.
 GCN_FN int gcn_native_match(GCNMemory M, GCNRes8 t) {
-    const uint dfmt = (t.d[1] >> 20) & 63u;
-    if (!M.native || M.native->enabled == 0u || (dfmt != 10u && dfmt != 16u && dfmt != 1u && dfmt != 41u)) return -1;
+    if (!M.native || M.native->enabled == 0u) return -1;
     const uint4 low = uint4(t.d[0],t.d[1],t.d[2],t.d[3]), high = uint4(t.d[4],t.d[5],t.d[6],t.d[7]);
     const uint enabled = M.native->enabled;
     if ((enabled & 1u) && all(M.native->low == low) && all(M.native->high == high)) return 0;
     if ((enabled & 2u) && all(M.native->low1 == low) && all(M.native->high1 == high)) return 1;
     if ((enabled & 4u) && all(M.native->low2 == low) && all(M.native->high2 == high)) return 2;
     if ((enabled & 8u) && all(M.native->low3 == low) && all(M.native->high3 == high)) return 3;
+    if ((enabled & 0x100u) && all(M.native->low4 == low) && all(M.native->high4 == high)) return 4;
+    if ((enabled & 0x200u) && all(M.native->low5 == low) && all(M.native->high5 == high)) return 5;
+    if ((enabled & 0x400u) && all(M.native->low6 == low) && all(M.native->high6 == high)) return 6;
+    if ((enabled & 0x800u) && all(M.native->low7 == low) && all(M.native->high7 == high)) return 7;
     return -1;
 }
 // 5_6_5 viewed as B5G6R5Unorm: GCN's first component is the low 5 bits, Metal's blue.
@@ -1042,21 +1750,34 @@ GCN_FN bool gcn_native_read(texture2d<float> image, GCNRes8 t, int x, int y, thr
 // colour target can be wider than the T# reading it (1344 for 1332: tile
 // alignment): clamped addressing then stops at the T#'s last texel, wrapping
 // would need the T#'s own edge. False: gcn_sample filters itself.
-GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
-                              thread float4& value) {
+GCN_FN bool gcn_native_uv(texture2d<float> image, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, thread float2& uv) {
     const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
     const uint iw = image.get_width(), ih = image.get_height();
     if (!usable || iw < w || ih < h) return false;
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     if (iw == w && ih == h) {
-        const float2 uv = un ? float2(u / float(w), v / float(h)) : float2(u, v);
-        value = gcn_native_order(t, image.sample(q, uv, level(0.0f)));
+        uv = un ? float2(u / float(w), v / float(h)) : float2(u, v);
         return true;
     }
-    if ((s.d[0] & 63u) != 18u) return false; // Both axes clamped.
+    // Larger than the T#: each axis clamped (stops at the T#'s last texel) or
+    // wrapped (folded into the T#'s size; a filter at the seam reads the
+    // target's padding row instead of the first one). Mirrored: not here.
+    const uint cx = s.d[0] & 7u, cy = (s.d[0] >> 3) & 7u;
+    if ((cx != 0u && cx != 2u) || (cy != 0u && cy != 2u)) return false;
     const float2 size = float2(float(w), float(h));
-    const float2 texel = clamp(un ? float2(u, v) : float2(u, v) * size, float2(0.5f), size - 0.5f);
-    value = gcn_native_order(t, image.sample(q, texel / float2(float(iw), float(ih)), level(0.0f)));
+    float2 texel = un ? float2(u, v) : float2(u, v) * size;
+    if (cx == 2u) texel.x = clamp(texel.x, 0.5f, size.x - 0.5f); else texel.x -= floor(texel.x / size.x) * size.x;
+    if (cy == 2u) texel.y = clamp(texel.y, 0.5f, size.y - 0.5f); else texel.y -= floor(texel.y / size.y) * size.y;
+    uv = texel / float2(float(iw), float(ih));
+    return true;
+}
+// One sample instruction at the coordinates gcn_native_uv gives (each sample
+// site inlines this: a sample per way of reaching the texture was one more).
+GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
+                              thread float4& value) {
+    float2 uv;
+    if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+    value = gcn_native_order(t, image.sample(q, uv, level(0.0f)));
     return true;
 }
 #endif
@@ -1064,9 +1785,16 @@ GCN_FN bool gcn_native_texel(GCNMemory M, GCNRes8 t, int x, int y, thread float4
 #if GCN_NATIVE_TEXTURES
     const int k = gcn_native_match(M, t);
     if (k < 0) return false;
-    return k == 0 ? gcn_native_read(M.native->image, t, x, y, value) :
-           k == 1 ? gcn_native_read(M.native->image1, t, x, y, value) :
-           k == 2 ? gcn_native_read(M.native->image2, t, x, y, value) : gcn_native_read(M.native->image3, t, x, y, value);
+    switch (k) {
+    case 0: return gcn_native_read(M.native->image, t, x, y, value);
+    case 1: return gcn_native_read(M.native->image1, t, x, y, value);
+    case 2: return gcn_native_read(M.native->image2, t, x, y, value);
+    case 3: return gcn_native_read(M.native->image3, t, x, y, value);
+    case 4: return gcn_native_read(M.native->image4, t, x, y, value);
+    case 5: return gcn_native_read(M.native->image5, t, x, y, value);
+    case 6: return gcn_native_read(M.native->image6, t, x, y, value);
+    default: return gcn_native_read(M.native->image7, t, x, y, value);
+    }
 #else
     return false;
 #endif
@@ -1076,12 +1804,68 @@ GCN_FN bool gcn_native_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, flo
     const int k = gcn_native_match(M, t);
     if (k < 0) return false;
     const uint4 sd = uint4(s.d[0], s.d[1], s.d[2], s.d[3]);
-    const bool usable = ((M.native->enabled >> (4 + k)) & 1u) != 0u &&
-        all(sd == (k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : M.native->sdesc3));
-    return k == 0 ? gcn_native_filter(M.native->image, M.native->samp, usable, t, s, unorm, u, v, value) :
-           k == 1 ? gcn_native_filter(M.native->image1, M.native->samp1, usable, t, s, unorm, u, v, value) :
-           k == 2 ? gcn_native_filter(M.native->image2, M.native->samp2, usable, t, s, unorm, u, v, value) :
-                    gcn_native_filter(M.native->image3, M.native->samp3, usable, t, s, unorm, u, v, value);
+    const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
+                       k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
+    const bool usable = ((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) != 0u && all(sd == want);
+    // The texture and sampler chosen first, one filter: a filter per case had
+    // made each sample eight (MK1's PS 1800: compile 433 -> 380 ms, first draw
+    // 4.6 -> 3.7 s, frame 17.5 -> 16.9 ms on the CI's GPU, same pixels).
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
+                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);
+#else
+    return false;
+#endif
+}
+// gcn_native_sample with a depth coordinate. A 3D image (T# TYPE 10, CoD's
+// 32x32x32 colour grading table) is bound as its slices side by side in one
+// 2D texture (nativeTexture): the two slices around the depth coordinate
+// filtered by Metal's sampler, x kept inside its slice, then blended
+// (nearest: one slice). Any other type as gcn_native_sample, from the same
+// texture choice: two calls made each three-coordinate sample choose among
+// the eight slots twice (every non-array sample has three coordinates).
+GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w, thread float4& value) {
+#if GCN_NATIVE_TEXTURES
+    const int k = gcn_native_match(M, t);
+    if (k < 0) return false;
+    const uint4 sd = uint4(s.d[0], s.d[1], s.d[2], s.d[3]);
+    const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
+                       k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
+    const bool usable = ((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) != 0u && all(sd == want);
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
+                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    // One sample instruction for a 2D image, a second for a 3D one's next
+    // slice: inlined at each sample site, the 2D and 3D paths had four.
+    const bool volume = (t.d[3] >> 28) == 10u;
+    float2 uv = float2(0.0f), next = float2(0.0f);
+    float blend = 0.0f;
+    if (!volume) {
+        if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+    } else {
+        const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
+        if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
+        const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
+        const bool linear = ((s.d[2] >> 20) & 3u) == 1u || ((s.d[2] >> 22) & 3u) == 1u;
+        const float fw = float(width), fd = float(depth);
+        const float x = clamp(un ? u : u * fw, 0.5f, fw - 0.5f), y = un ? v / float(height) : v;
+        float z = (un ? w : w * fd) - (linear ? 0.5f : 0.0f);
+        const float k0 = floor(z);
+        blend = linear ? z - k0 : 0.0f;
+        const float s0 = clamp(k0, 0.0f, fd - 1.0f), s1 = clamp(k0 + 1.0f, 0.0f, fd - 1.0f);
+        uv = float2((s0 * fw + x) / (fw * fd), y);
+        next = float2((s1 * fw + x) / (fw * fd), y);
+    }
+    float4 a = image.sample(q, uv, level(0.0f));
+    if (volume) {
+        const float4 b = image.sample(q, next, level(0.0f));
+        a = a + (b - a) * blend;
+    }
+    value = gcn_native_order(t, a);
+    return true;
 #else
     return false;
 #endif
@@ -1114,34 +1898,63 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
 // negates clip-space y. psInputAddr is SPI_PS_INPUT_ADDR and inputCntl
 // SPI_PS_INPUT_CNTL_0..31, read when the pipeline is built. The fragment
 // returns colour target 0.
-inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTranslation& ps, const std::string& vsName,
-                                       const std::string& psName, std::uint32_t psInputAddr, const std::uint32_t inputCntl[32], bool nativeTextures = false,
-                                       unsigned colorTargets = 1) {
-    // `colorTargets`: bit k, colour attachment k receives MRT k (0 when the
-    // program does not export it). Target 0 alone keeps the float4 return.
-    colorTargets = (colorTargets | 1u) & 0xffu;
-    const bool mrt = colorTargets != 1u;
+// Parameters the pixel program reads flat (bit N: VS parameter N), from the
+// attributes it reads and SPI_PS_INPUT_CNTL.
+inline std::uint32_t gcnFlatParams(const GCNTranslation& ps, const std::uint32_t inputCntl[32]) {
     std::uint32_t flatParams = 0;
     for (unsigned a = 0; a < 32; ++a)
         if (((ps.attributes >> a) & 1) && ((ps.flat >> a) & 1) && !(inputCntl[a] & 0x20)) flatParams |= 1u << (inputCntl[a] & 0x1f);
+    return flatParams;
+}
+// The stages' interface: the position and the vertex program's parameters.
+// Both stages declare it the same way, whether in one library or two.
+inline std::string gcnMetalVaryings(std::uint32_t params, std::uint32_t flatParams) {
     std::string s = "struct GCNVaryings {\n    float4 position [[position]];\n";
     for (unsigned p = 0; p < 32; ++p)
-        if ((vs.params >> p) & 1)
+        if ((params >> p) & 1)
             s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
-    s += "};\n"
-         "GCN_FN GCNVaryings gcn_run_vertex(uint index, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
+    s += "};\n";
+    return s;
+}
+// The native texture table (GCNNativeTexture, buffer 3) passed down to the programs.
+inline std::string gcnMetalNativeEntry(std::string s) {
+    auto replace = [&](const std::string& from, const std::string& to) {
+        for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) s.replace(at, from.size(), to);
+    };
+    replace("constant GCNDrawState& D) {", "constant GCNDrawState& D, constant GCNNativeTexture& N) {");
+    replace("device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {", "device const uint* indices [[buffer(2)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
+    replace("constant GCNDrawState& D [[buffer(1)]] GCN_SLOT_PARAMS) {", "constant GCNDrawState& D [[buffer(1)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
+    replace("iid, mem, S, D)", "iid, mem, S, D, N)");
+    replace("D.rangeCount }", "D.rangeCount, &N }");
+    return s;
+}
+// The vertex stage after gcnMetalVaryings: gcn_run_vertex and gcn_vertex.
+inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::string& vsName, std::uint32_t flatParams, float pointSize) {
+    std::string s;
+    // Points (pointSize > 0, in pixels): the vertex stage returns their size too,
+    // in a struct of its own (the fragment stage's input cannot hold it).
+    if (pointSize > 0.0f) {
+        s += "struct GCNPointVaryings {\n    float4 position [[position]];\n    float point_size [[point_size]];\n";
+        for (unsigned p = 0; p < 32; ++p)
+            if ((vs.params >> p) & 1)
+                s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
+        s += "};\n";
+    }
+    s += "GCN_FN GCNVaryings gcn_run_vertex(uint index, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
          "    GCNLane L; gcn_lane_init(L);\n";
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    L.param[" + std::to_string(p) + "] = float4(0.0f);\n";
     s += "    for (uint k = 0u; k < 16u; ++k) L.user[k] = D.vsUser[k];\n"
-         "    L.vinit[0] = index; L.vinit[3] = iid;\n"
+         // v1/v2: the instance divided by VGT_INSTANCE_STEP_RATE_0/1 (0 in a
+         // state left unset reads as 1); v3: the instance.
+         "    L.vinit[0] = index; L.vinit[1] = iid / max(1u, D.stepRate[0]); L.vinit[2] = iid / max(1u, D.stepRate[1]); L.vinit[3] = iid;\n"
          "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u }; M.s = S;\n"
          "    " + vsName + "(L, M, Q);\n"
          "    GCNVaryings o; o.position = L.pos;\n";
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    o.p" + std::to_string(p) + " = L.param[" + std::to_string(p) + "];\n";
     s += "    return o;\n}\n"
-         "vertex GCNVaryings gcn_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
+         "vertex " + std::string(pointSize > 0.0f ? "GCNPointVaryings" : "GCNVaryings") + " gcn_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
          "    device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]],\n"
          "    device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {\n"
          "    GCNSlots S = GCN_SLOT_ARGS;\n"
@@ -1163,13 +1976,36 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "        o.p" + std::to_string(p) + " = got[1].p" + std::to_string(p) + " + got[2].p" + std::to_string(p) + " - got[0].p" + std::to_string(p) + ";\n";
     s += "    }\n"
-         "    if ((D.flags & GCN_DRAW_FLIP_Y) != 0u) o.position.y = -o.position.y;\n"
-         "    return o;\n}\n"
-         "struct GCNFragment { float4 color [[color(0)]]; uint coverage [[sample_mask]]; };\n";
+         "    if ((D.flags & GCN_DRAW_FLIP_Y) != 0u) o.position.y = -o.position.y;\n";
+    if (pointSize > 0.0f) {
+        char size[32];
+        std::snprintf(size, sizeof size, "%.4ff", double(pointSize));
+        s += "    GCNPointVaryings q; q.position = o.position; q.point_size = " + std::string(size) + ";\n";
+        for (unsigned p = 0; p < 32; ++p)
+            if ((vs.params >> p) & 1) s += "    q.p" + std::to_string(p) + " = o.p" + std::to_string(p) + ";\n";
+        s += "    return q;\n}\n";
+    } else s += "    return o;\n}\n";
+    return s;
+}
+// The fragment stage after gcnMetalVaryings: its outputs and gcn_fragment.
+inline std::string gcnMetalFragmentPart(std::uint32_t vsParams, const GCNTranslation& ps, const std::string& psName, std::uint32_t psInputAddr,
+                                        const std::uint32_t inputCntl[32], unsigned colorTargets, unsigned uintTargets, unsigned intTargets) {
+    // `colorTargets`: bit k, colour attachment k receives MRT k (0 when the
+    // program does not export it). Target 0 alone keeps the float4 return.
+    // `uintTargets`/`intTargets`: attachments in an integer format, which
+    // receive the exported bits as they are (GCN exports raw 32-bit values to
+    // integer targets); they need the struct return for their type.
+    colorTargets = (colorTargets | 1u) & 0xffu;
+    uintTargets &= colorTargets; intTargets &= colorTargets & ~uintTargets;
+    const bool mrt = colorTargets != 1u || uintTargets || intTargets;
+    std::string s;
+    s += "struct GCNFragment { float4 color [[color(0)]]; uint coverage [[sample_mask]]; };\n";
     if (mrt) {
         s += "struct GCNFragmentMRT {";
         for (unsigned c = 0; c < 8; ++c)
-            if ((colorTargets >> c) & 1) s += " float4 c" + std::to_string(c) + " [[color(" + std::to_string(c) + ")]];";
+            if ((colorTargets >> c) & 1)
+                s += std::string((uintTargets >> c) & 1 ? " uint4" : (intTargets >> c) & 1 ? " int4" : " float4") + " c" + std::to_string(c) +
+                     " [[color(" + std::to_string(c) + ")]];";
         s += ps.mayKill ? " uint coverage [[sample_mask]]; };\n" : " };\n";
     }
     s += std::string("fragment ")+(mrt ? "GCNFragmentMRT" : ps.mayKill ? "GCNFragment" : "float4")+
@@ -1191,7 +2027,7 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
         if (cntl & 0x20) {
             const unsigned dv = (cntl >> 8) & 3;
             value = std::string("float4(") + (dv >> 1 ? "1.0f, 1.0f, 1.0f, " : "0.0f, 0.0f, 0.0f, ") + (dv & 1 ? "1.0f)" : "0.0f)");
-        } else if ((vs.params >> (cntl & 0x1f)) & 1) value = "in.p" + std::to_string(cntl & 0x1f);
+        } else if ((vsParams >> (cntl & 0x1f)) & 1) value = "in.p" + std::to_string(cntl & 0x1f);
         else value = "float4(0.0f)";
         s += "    L.attr[" + std::to_string(a) + "] = " + value + ";\n";
     }
@@ -1218,23 +2054,216 @@ inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTransl
         for (unsigned c = 0; c < 8; ++c) {
             if (!((colorTargets >> c) & 1)) continue;
             const bool exported = c == 0 || ((ps.colors >> c) & 1);
-            s += "    out.c" + std::to_string(c) + " = " + (exported ? "L.color[" + std::to_string(c) + "]" : std::string("float4(0.0f)")) + ";\n";
+            const std::string value = exported ? "L.color[" + std::to_string(c) + "]" : std::string("float4(0.0f)");
+            s += "    out.c" + std::to_string(c) + " = " + ((uintTargets >> c) & 1 ? "as_type<uint4>(" + value + ")" :
+                                                           (intTargets >> c) & 1 ? "as_type<int4>(" + value + ")" : value) + ";\n";
         }
         if (ps.mayKill) s += "    out.coverage = L.killed ? 0u : 0xffffffffu;\n";
         s += "    return out;\n}\n";
     } else
     s += ps.mayKill ? "    return { L.color[0], L.killed ? 0u : 0xffffffffu };\n}\n"
                     : "    return L.color[0];\n}\n";
-    if (nativeTextures) {
-        auto replace = [&](const std::string& from, const std::string& to) {
-            for (std::size_t at = 0; (at = s.find(from, at)) != std::string::npos; at += to.size()) s.replace(at, from.size(), to);
-        };
-        replace("constant GCNDrawState& D) {", "constant GCNDrawState& D, constant GCNNativeTexture& N) {");
-        replace("device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {", "device const uint* indices [[buffer(2)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
-        replace("constant GCNDrawState& D [[buffer(1)]] GCN_SLOT_PARAMS) {", "constant GCNDrawState& D [[buffer(1)]], constant GCNNativeTexture& N [[buffer(3)]] GCN_SLOT_PARAMS) {");
-        replace("iid, mem, S, D)", "iid, mem, S, D, N)");
-        replace("D.rangeCount }", "D.rangeCount, &N }");
-    }
     return s;
+}
+inline std::string gcnMetalEntryPoints(const GCNTranslation& vs, const GCNTranslation& ps, const std::string& vsName,
+                                       const std::string& psName, std::uint32_t psInputAddr, const std::uint32_t inputCntl[32], bool nativeTextures = false,
+                                       unsigned colorTargets = 1, unsigned uintTargets = 0, unsigned intTargets = 0, float pointSize = 0.0f) {
+    const std::uint32_t flatParams = gcnFlatParams(ps, inputCntl);
+    std::string s = gcnMetalVaryings(vs.params, flatParams) + gcnMetalVertexPart(vs, vsName, flatParams, pointSize) +
+                    gcnMetalFragmentPart(vs.params, ps, psName, psInputAddr, inputCntl, colorTargets, uintTargets, intTargets);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
+}
+// Each stage in a library of its own (the game's renderer): a vertex program
+// drawn with many pixel programs (one per material) is compiled once, not once
+// per pair. `flatParams` (gcnFlatParams) is the pixel program's, 0 without one:
+// the interface is declared the same in both libraries.
+inline std::string gcnMetalVertexEntry(const GCNTranslation& vs, const std::string& vsName, std::uint32_t flatParams = 0,
+                                       bool nativeTextures = false, float pointSize = 0.0f) {
+    std::string s = gcnMetalVaryings(vs.params, flatParams) + gcnMetalVertexPart(vs, vsName, flatParams, pointSize);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
+}
+inline std::string gcnMetalFragmentEntry(std::uint32_t vsParams, const GCNTranslation& ps, const std::string& psName, std::uint32_t psInputAddr,
+                                         const std::uint32_t inputCntl[32], bool nativeTextures = false, unsigned colorTargets = 1,
+                                         unsigned uintTargets = 0, unsigned intTargets = 0) {
+    std::string s = gcnMetalVaryings(vsParams, gcnFlatParams(ps, inputCntl)) +
+                    gcnMetalFragmentPart(vsParams, ps, psName, psInputAddr, inputCntl, colorTargets, uintTargets, intTargets);
+    return nativeTextures ? gcnMetalNativeEntry(std::move(s)) : s;
+}
+// Runtime functions kept out of line (__attribute__((noinline))): one copy
+// called from every site instead of one inlined copy per site. Inlined, the
+// scalar loads' guest-memory search, the software sampler and the native
+// sampler's eight-way texture choice made the first draw of MK1's and CoD's
+// big pixel programs cost seconds on the CI's GPU (compile at first use).
+struct GCNOutline { bool loads = false, software = false, native = false; };
+inline std::string gcnOutlineMetal(std::string source, GCNOutline outline) {
+    auto mark = [&](bool on, const std::string& head) {
+        const auto at = source.find("GCN_FN " + head);
+        if (on && at != std::string::npos) source.replace(at, 7, "__attribute__((noinline)) ");
+    };
+    mark(outline.loads, "void gcn_scalar_words(");
+    mark(outline.software, "float4 gcn_sample_software(");
+    mark(outline.native, "bool gcn_native_sample(");
+    return source;
+}
+// Native-only sampling: each gcn_sample returns 0 where Metal's sampler
+// cannot read the texture, instead of filtering in software. The software
+// calls go too, not only behind an always-taken return: gcnPruneMetal keeps
+// whatever is named, and the software sampler (every format, tiling, BC
+// blocks: 24 KB) stayed in each pipeline. CoD's oldest pending pipeline was
+// 82 KB of MSL, half of it runtime, still compiling after 137 s.
+inline std::string gcnNativeOnlyMetal(std::string source) {
+    const std::string zero = "float4(0.0f, 0.0f, 0.0f, 0.0f)";
+    for (const std::string check : {"if (gcn_native_sample(M, t, s, unorm, u, v, filtered)) return gcn_texture_swizzle(t, filtered);",
+                                    "if (gcn_native_sample3(M, t, s, unorm, u, v, w, filtered)) return gcn_texture_swizzle(t, filtered);"})
+        for (auto at = source.find(check); at != std::string::npos; at = source.find(check, at + check.size()))
+            source.insert(at + check.size(), "\n    if (true) return " + zero + ";");
+    for (const std::string call : {"gcn_sample_software(M, t, s, unorm, u, v)", "gcn_sample_software(M, gcn_slice_at(t, at), s, unorm, u, v)"})
+        for (auto at = source.find(call); at != std::string::npos; at = source.find(call, at + zero.size())) source.replace(at, call.size(), zero);
+    return source;
+}
+// Metal compiles every function of a library's source: the prelude (47 KB:
+// the software sampler, tiling, every format) went into each pipeline, a
+// depth-only vertex program of 2 KB included. Keeps the functions (GCN_FN or
+// inline) the entry points reach, directly or through others, and drops the
+// rest and the comments. Source it cannot parse comes back unchanged.
+inline std::string gcnPruneMetal(const std::string& in) {
+    // Pruning ran on the game's submission thread for each new pipeline,
+    // twice (both stages), over the whole prelude: 1.7 ms of 2.6 for CoD's
+    // programs on a desktop, about two thirds of its translation time. The
+    // text between slashes is copied in runs, words are tested with a table
+    // and looked up as views, and names are numbered (same output as before).
+    std::string s;
+    s.reserve(in.size());
+    const std::size_t total = in.size();
+    for (std::size_t i = 0; i < total;) {
+        const void* slash = std::memchr(in.data() + i, '/', total - i);
+        const std::size_t to = slash ? std::size_t(static_cast<const char*>(slash) - in.data()) : total;
+        s.append(in, i, to - i);
+        i = to;
+        if (i == total) break;
+        if (i + 1 < total && in[i + 1] == '/') {
+            std::size_t e = in.find('\n', i);
+            if (e == std::string::npos) e = total;
+            // A comment ending in a backslash continues: kept as it is.
+            if (in[e - 1] == '\\') s.append(in, i, e - i);
+            i = e;
+        } else if (i + 1 < total && in[i + 1] == '*') {
+            const std::size_t e = in.find("*/", i + 2);
+            if (e == std::string::npos) return in;
+            s += ' ';
+            i = e + 2;
+        } else s += in[i++];
+    }
+    static const std::array<bool, 256> wordChars = [] {
+        std::array<bool, 256> t{};
+        for (int c = 0; c < 256; ++c) t[c] = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        return t;
+    }();
+    auto word = [](char c) { return wordChars[static_cast<unsigned char>(c)]; };
+    // The characters a definition's extent depends on.
+    static const std::array<bool, 256> bodyChars = [] {
+        std::array<bool, 256> t{};
+        for (const char c : {'#', ';', '{', '}'}) t[static_cast<unsigned char>(c)] = true;
+        return t;
+    }();
+    const std::size_t n = s.size();
+    const char* const p = s.data();
+    // Skips a preprocessor line (with its continuations) starting at i.
+    auto directiveEnd = [&](std::size_t i) {
+        for (;;) {
+            std::size_t e = s.find('\n', i);
+            if (e == std::string::npos) return n;
+            if (e == 0 || p[e - 1] != '\\') return e;
+            i = e + 1;
+        }
+    };
+    auto lineStart = [&](std::size_t i) {
+        while (i > 0 && (p[i - 1] == ' ' || p[i - 1] == '\t')) --i;
+        return i == 0 || p[i - 1] == '\n';
+    };
+    auto at = [&](std::size_t i, std::string_view text) { return n - i >= text.size() && std::memcmp(p + i, text.data(), text.size()) == 0; };
+    constexpr std::string_view outline = "__attribute__((noinline)) ";
+    struct Def { std::size_t name, begin, body, end; };
+    std::vector<Def> defs;
+    std::unordered_map<std::string_view, std::size_t> ids;
+    std::vector<std::vector<std::size_t>> byName;
+    std::uint64_t lengths = 0;      // bit L: a name of L characters (63: longer)
+    std::array<bool, 256> firsts{}; // a name's first character
+    int depth = 0;
+    for (std::size_t i = 0; i < n;) {
+        const char c = p[i];
+        if (c == '#' && lineStart(i)) { i = directiveEnd(i); continue; }
+        if (c == '{') ++depth;
+        else if (c == '}') { if (--depth < 0) return in; }
+        else if (depth == 0 && (c == 'G' || c == 'i' || c == '_') && (i == 0 || !word(p[i - 1])) &&
+                 (at(i, "GCN_FN ") || at(i, "inline ") || at(i, outline) || at(i, "GCN_OUTLINE "))) {
+            // An out-of-line definition: its name follows the attribute's parentheses.
+            const std::size_t from = at(i, outline) ? i + outline.size() : i;
+            const std::size_t open = s.find('(', from);
+            if (open == std::string::npos) return in;
+            std::size_t last = open;
+            while (last > from && !word(p[last - 1])) --last;
+            std::size_t first = last;
+            while (first > from && word(p[first - 1])) --first;
+            if (first == last) return in;
+            std::size_t j = open;
+            int inner = 0;
+            for (; j < n; ++j) {
+                while (j < n && !bodyChars[static_cast<unsigned char>(p[j])]) ++j;
+                if (j == n) break;
+                if (p[j] == '#' && lineStart(j)) { j = directiveEnd(j); if (j == n) break; continue; }
+                if (p[j] == ';' && inner == 0) break;
+                if (p[j] == '{') ++inner;
+                else if (p[j] == '}' && --inner == 0) break;
+            }
+            if (j >= n) return in;
+            const std::string_view name(p + first, last - first);
+            const auto [known, added] = ids.emplace(name, byName.size());
+            if (added) {
+                byName.emplace_back();
+                lengths |= std::uint64_t(1) << std::min<std::size_t>(name.size(), 63);
+                firsts[static_cast<unsigned char>(name[0])] = true;
+            }
+            byName[known->second].push_back(defs.size());
+            defs.push_back({known->second, i, last, j + 1});
+            i = j + 1;
+            continue;
+        }
+        ++i;
+    }
+    if (depth != 0 || defs.empty()) return in;
+    std::vector<std::size_t> work;
+    std::vector<char> kept(byName.size(), 0);
+    auto scan = [&](std::size_t from, std::size_t to) {
+        for (std::size_t i = from; i < to;) {
+            if (!word(p[i])) { ++i; continue; }
+            std::size_t e = i;
+            while (e < to && word(p[e])) ++e;
+            if (!(p[i] >= '0' && p[i] <= '9') && firsts[static_cast<unsigned char>(p[i])] &&
+                (lengths >> std::min<std::size_t>(e - i, 63) & 1)) {
+                const auto found = ids.find(std::string_view(p + i, e - i));
+                if (found != ids.end() && !kept[found->second]) { kept[found->second] = 1; work.push_back(found->second); }
+            }
+            i = e;
+        }
+    };
+    std::size_t from = 0;
+    for (const auto& d : defs) { scan(from, d.begin); from = d.end; }
+    scan(from, n);
+    while (!work.empty()) {
+        const std::size_t name = work.back();
+        work.pop_back();
+        for (std::size_t k : byName[name]) scan(defs[k].body, defs[k].end);
+    }
+    std::string out;
+    out.reserve(n);
+    from = 0;
+    for (const auto& d : defs) {
+        if (kept[d.name]) continue;
+        out.append(s, from, d.begin - from);
+        from = d.end;
+    }
+    out.append(s, from, n - from);
+    return out;
 }
 } // namespace maxps4::gpu

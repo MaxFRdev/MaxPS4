@@ -1,7 +1,9 @@
 #pragma once
+#include <string>
 #include "maxps4_guest_elf.h"
 #include "maxps4_ps4_abi.h"
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <utility>
 #include <vector>
@@ -36,6 +38,10 @@ public:
     // host's answer (0: granted; a Mach kern_return_t on iOS, errno elsewhere).
     static constexpr uint64_t app_area_base = 0x1000000000ULL, app_area_size = uint64_t(16) << 30;
     static void app_area(uint64_t& base, uint64_t& size, int& status);
+    // The host's view of [from, to), for a report: its address-space bounds
+    // and the first mappings there (start, size, protection, user tag).
+    // Empty where the host cannot say.
+    static std::string host_map(uint64_t from, uint64_t to);
     // Unreal Engine games make thousands of small mappings.
     static constexpr size_t region_limit = 65536;
     static constexpr uint64_t base = 0x1000000000ULL;
@@ -52,6 +58,10 @@ public:
     const uint8_t* translate(uint64_t address, size_t length, uint32_t permissions) const override;
     size_t contiguous(uint64_t address, size_t limit, uint32_t permissions) const override;
     void reset();
+    // Placements MaxPS4 chooses (not fixed ones) end below `end`, inside the
+    // window: the rest is a game's own fixed area (maxps4_game_patches.h).
+    // 0: the whole window. reset() keeps it.
+    void set_placement_end(uint64_t end) { placement_end_ = end; }
     size_t allocated() const { return used_; }
     // Placements that did not go as asked, newest last: a fixed PS4 address
     // outside the window the host refused, placed at `result` instead (a game
@@ -80,10 +90,33 @@ private:
         // Host pages at their own address outside the window (a fixed PS4
         // address the host granted): returned to the host when released.
         bool outside = false;
+        // The permissions every page has, or 0xfe when they differ (or some
+        // are unmapped): translate() then keeps the whole region at once.
+        uint8_t uniform = 0xfe;
     };
+    static uint8_t uniform_of(const std::vector<uint8_t>& pages) {
+        if (pages.empty() || pages[0] == 0xff) return 0xfe;
+        for (const uint8_t p : pages) if (p != pages[0]) return 0xfe;
+        return pages[0];
+    }
     const GuestELF& image_;
+    // Guest threads read guest memory (HLE services) while another maps it:
+    // an insert reallocates regions_, so every public call holds this.
+    mutable std::recursive_mutex lock_;
     std::vector<Region> regions_;
+    // Bumped (to a value no instance had before) whenever regions or page
+    // permissions change, under lock_: translate()'s per-thread cache of
+    // page runs is valid while it holds. The GPU thread's resource scans and
+    // copies read guest memory a few dozen times a draw; each translate took
+    // this lock, searched the regions and walked their pages.
+    std::atomic<uint64_t> generation_{next_generation()};
+    static uint64_t next_generation() {
+        static std::atomic<uint64_t> counter{0};
+        return counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+    void changed() { generation_.store(next_generation(), std::memory_order_release); }
     size_t used_ = 0;
+    uint64_t placement_end_ = 0;
     // Read by the session report while the game maps memory.
     mutable std::mutex moved_lock_;
     std::array<Moved, moved_limit> moved_ {};

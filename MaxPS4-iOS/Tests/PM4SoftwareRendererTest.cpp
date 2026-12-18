@@ -93,10 +93,10 @@ int main() {
     masked.context(0x8e, {0});
     masked.drawAuto(3);
     masked.context(0x8e, {0xf});
-    masked.set(0x79, 0x242, {0x2});
+    masked.set(0x79, 0x242, {0x1}); // points
     masked.drawAuto(3);
     renderer.execute(masked.words.data(), masked.words.size());
     assert(renderer.stats.draws == 5 && renderer.stats.skipped == 1 && renderer.stats.failed == 1);
-    assert(renderer.stats.error == "primitive type 2");
+    assert(renderer.stats.error == "primitive type 1");
     std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA target, scissor, skips");
 }

@@ -1,7 +1,9 @@
+#include <chrono>
 #include "../Native/maxps4_ps4_pad.h"
 #include "GuestELFFixture.h"
 #include <cassert>
 #include <cstdio>
+#include <cstring>
 #include <thread>
 using namespace maxps4;
 int main() {
@@ -40,9 +42,29 @@ int main() {
     assert(ps4::get_le(bytes,4) == 0x4080 && bytes[4] == 0 && bytes[5] == 255);
     assert(bytes[8] == 12 && bytes[9] == 244 && bytes[76] == 1 && bytes[104] == 1);
     assert(ps4::get_le(bytes+80,8) > 0 && ps4::get_le(bytes+120,8) == 0);
+    // The tap stays reported for 150 ms of reads, then only the held button.
+    assert(pad.read(handle,output,1,true) == 0 && memory.read(output,bytes,4) && ps4::get_le(bytes,4) == 0x4080);
+    std::this_thread::sleep_for(std::chrono::milliseconds(160));
     assert(pad.read(handle,output,1,true) == 0 && memory.read(output,bytes,4) && ps4::get_le(bytes,4) == 0x4000);
     assert(other.read(handle,output,1,true) == PS4Pad::error(3));
     assert(pad.information(handle,output) == 0 && memory.read(output,bytes,28));
+    {
+        uint8_t info[20];
+        std::memset(info, 0xcc, sizeof info); assert(memory.write(output + 0x100, info, sizeof info));
+        assert(pad.class_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, info, sizeof info));
+        for (uint8_t b : info) assert(b == 0); // a standard controller
+        assert(pad.class_information(handle + 77, output + 0x100) == PS4Pad::error(3));
+        // scePadGetInfo: the first controller, as shadPS4 fills it.
+        uint32_t padInfo[38];
+        std::memset(padInfo, 0xcc, sizeof padInfo); assert(memory.write(output + 0x200, padInfo, sizeof padInfo));
+        assert(pad.info(0) == PS4Pad::error(1) && pad.info(output + 0x200) == 0 && memory.read(output + 0x200, padInfo, sizeof padInfo));
+        assert(padInfo[0] == 1 && padInfo[1] == 0 && padInfo[2] == 1 && padInfo[3] == 0x101 && padInfo[6] == 0 && padInfo[37] == 0);
+        uint8_t ext[44];
+        std::memset(ext, 0xcc, sizeof ext); assert(memory.write(output + 0x100, ext, sizeof ext));
+        assert(pad.ext_information(handle, output + 0x100) == 0 && memory.read(output + 0x100, ext, sizeof ext));
+        assert(ps4::get_le(ext + 4, 2) == 1920 && ext[12] == 1 && ext[28] == 0 && ext[43] == 0);
+        assert(pad.ext_information(handle + 77, output + 0x100) == PS4Pad::error(3));
+    }
     assert(ps4::get_le(bytes+4,2) == 1920 && ps4::get_le(bytes+6,2) == 950);
     assert(bytes[11] == 1 && bytes[12] == 1);
     std::thread producer([&] { for (int i=0;i<1000;++i) assert(pad.update(0x4000,{{1,2,3,4}},5,6,true) == 0); });
@@ -100,6 +122,9 @@ int main() {
         // states checked next do not depend on thread timing (it passed on
         // Windows by chance and failed on the Linux runners, #310).
         assert(multi.read(p1,output,1,true) == 0 && multi.read(p2,output+0x100,1,true) == 0);
+        // A tap stays reported for 150 ms of reads: let those taps expire.
+        std::this_thread::sleep_for(std::chrono::milliseconds(160));
+        assert(multi.read(p1,output,1,true) == 0 && multi.read(p2,output+0x100,1,true) == 0);
         // Player 2 disconnects: its pad reads as disconnected, user 2 stays
         // logged in and keeps its handle; player 1 is unaffected.
         assert(multi.update_player(1,0x2000,{{9,9,9,9}},9,9,false) == 0);
@@ -137,6 +162,8 @@ int main() {
             assert(tap.update_player(player,0x4010,{{128,128,128,128}},0,0,true) == 0);   // 0x10 pressed...
             assert(tap.update_player(player,0x4000,{{128,128,128,128}},0,0,true) == 0);   // ...released before a read
             assert(tap.read(handle,output,1,true) == 0 && memory.read(output,w,120) && ps4::get_le(w,4) == 0x4010);
+            assert(tap.read(handle,output,1,true) == 0 && memory.read(output,w,120) && ps4::get_le(w,4) == 0x4010); // still within 150 ms
+            std::this_thread::sleep_for(std::chrono::milliseconds(160));
             assert(tap.read(handle,output,1,true) == 0 && memory.read(output,w,120) && ps4::get_le(w,4) == 0x4000);
             // A press already read and then released is not repeated.
             assert(tap.update_player(player,0x4010,{{128,128,128,128}},0,0,true) == 0);

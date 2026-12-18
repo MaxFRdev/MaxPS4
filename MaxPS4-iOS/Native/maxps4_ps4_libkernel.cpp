@@ -1,6 +1,15 @@
+// libSceAjm's MP3 decoder (maxps4_ps4_ajm.h), compiled here once.
+#define MINIMP3_IMPLEMENTATION
+#define MINIMP3_NO_SIMD
+#include "minimp3.h"
+// and its ATRAC9 decoder (LibAtrac9, maxps4_atrac9.h).
+#include "maxps4_atrac9.h"
 #include "maxps4_ps4_libkernel.h"
+#include "maxps4_ps4_http_uri.h"
 #include "maxps4_fex_runtime.h"
 #include "maxps4_ps4_kernel_path.h"
+#include "maxps4_png_decode.h"
+#include "maxps4_zlib_inflate.h"
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -22,6 +31,80 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <vector>
+
+namespace maxps4 {
+namespace {
+// PCM out of LibAtrac9's double samples (16-bit scale): S16 as LibAtrac9
+// rounds them, S32 at full scale, float in [-1, 1).
+class At9Decoder final : public PS4At9Decoder {
+public:
+    atrac9::Atrac9Handle handle{};
+    uint32_t decode(const uint8_t* in, size_t size, uint32_t format, bool planar, uint8_t* out, size_t& used) override {
+        atrac9::BitReaderCxt reader;
+        atrac9::InitBitReaderCxt(&reader, in, int(std::min<size_t>(size, 1u << 28)));
+        const atrac9::At9Status status = atrac9::DecodeFrame(&handle.Frame, &reader);
+        if (status != atrac9::ERR_SUCCESS) return uint32_t(status);
+        used = size_t(reader.Position / 8);
+        const size_t samples = size_t(handle.Config.FrameSamples), count = size_t(handle.Config.ChannelCount);
+        for (size_t c = 0; c < count; ++c) {
+            const double* pcm = handle.Frame.Channels[c]->Pcm;
+            for (size_t i = 0; i < samples; ++i) {
+                const size_t index = planar ? c * samples + i : i * count + c;
+                const double x = pcm[i] == pcm[i] ? pcm[i] : 0.0;
+                if (format == 0) {
+                    const int16_t v = int16_t(atrac9::Round(std::clamp(x, -32768.0, 32767.0)));
+                    std::memcpy(out + index * 2, &v, 2);
+                } else if (format == 1) {
+                    const int32_t v = int32_t(std::llround(std::clamp(x * 65536.0, -2147483648.0, 2147483647.0)));
+                    std::memcpy(out + index * 4, &v, 4);
+                } else {
+                    const float v = float(x / 32768.0);
+                    std::memcpy(out + index * 4, &v, 4);
+                }
+            }
+        }
+        return 0;
+    }
+};
+} // namespace
+
+namespace {
+#include "maxps4_ps4_font_data.inc"
+std::vector<uint8_t> decode_base64(const char* const* lines, size_t count) {
+    std::vector<uint8_t> out;
+    uint32_t bits = 0;
+    int held = 0;
+    for (size_t k = 0; k < count; ++k)
+        for (const char* c = lines[k]; *c; ++c) {
+            const char* digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            const char* at = std::strchr(digits, *c);
+            if (*c == '=' || !at) continue;
+            bits = bits << 6 | uint32_t(at - digits);
+            held += 6;
+            if (held >= 8) { held -= 8; out.push_back(uint8_t(bits >> held)); }
+        }
+    return out;
+}
+} // namespace
+const std::vector<uint8_t>& builtin_font_data(bool bold) {
+    static const std::vector<uint8_t> regular = decode_base64(dejavu_sans, sizeof(dejavu_sans) / sizeof(*dejavu_sans));
+    static const std::vector<uint8_t> heavy = decode_base64(dejavu_sans_bold, sizeof(dejavu_sans_bold) / sizeof(*dejavu_sans_bold));
+    return bold ? heavy : regular;
+}
+std::unique_ptr<PS4At9Decoder> PS4At9Decoder::create(const uint8_t config[4]) {
+    auto decoder = std::make_unique<At9Decoder>();
+    uint8_t bytes[4];
+    std::memcpy(bytes, config, 4);
+    if (atrac9::InitDecoder(&decoder->handle, bytes, 16) != atrac9::ERR_SUCCESS) return nullptr;
+    const atrac9::ConfigData& c = decoder->handle.Config;
+    decoder->channels = uint32_t(c.ChannelCount);
+    decoder->rate = uint32_t(c.SampleRate);
+    decoder->frame_samples = uint32_t(c.FrameSamples);
+    decoder->frames_in_superframe = uint32_t(c.FramesPerSuperframe);
+    decoder->superframe_bytes = uint32_t(c.SuperframeBytes);
+    return decoder;
+}
+} // namespace maxps4
 
 namespace maxps4::ps4 {
 Error host_error(int e) {
@@ -99,6 +182,28 @@ constexpr uint8_t internal_sincosf_code[] = {0x48,0x83,0xec,0x08,0xf3,0x0f,0x11,
 constexpr uint8_t internal_atan_code[] = {0x48,0x83,0xec,0x08,0xf2,0x0f,0x11,0x04,0x24,0xdd,0x04,0x24,0xd9,0xe8,0xd9,0xf3,0xdd,0x1c,0x24,0xf2,0x0f,0x10,0x04,0x24,0x48,0x83,0xc4,0x08,0xc3};
 constexpr uint8_t internal_cos_code[] = {0x48,0x83,0xec,0x08,0xf2,0x0f,0x11,0x04,0x24,0xdd,0x04,0x24,0xd9,0xff,0xdd,0x1c,0x24,0xf2,0x0f,0x10,0x04,0x24,0x48,0x83,0xc4,0x08,0xc3};
 constexpr uint8_t internal_tan_code[] = {0x48,0x83,0xec,0x08,0xf2,0x0f,0x11,0x04,0x24,0xdd,0x04,0x24,0xd9,0xf2,0xdd,0xd8,0xdd,0x1c,0x24,0xf2,0x0f,0x10,0x04,0x24,0x48,0x83,0xc4,0x08,0xc3};
+// libm functions the game imports from libSceLibcInternal, compiled from
+// x87 cores with no data, calls or relocations (SysV: xmm0/xmm1 in, xmm0
+// out; sincos stores through rdi/rsi), checked against glibc's libm.
+constexpr uint8_t internal_sin_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xfe,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_exp_code[] = {0x66,0x0f,0x2e,0xc0,0x7a,0x40,0x66,0x48,0x0f,0x7e,0xc0,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xe0,0xff,0x48,0x8d,0x0c,0x00,0x48,0x39,0xd1,0x74,0x32,0xf2,0x0f,0x11,0x44,0x24,0xf0,0xd9,0xea,0xdc,0x4c,0x24,0xf0,0xd9,0xc0,0xd9,0xfc,0xdc,0xe9,0xd9,0xc9,0xd9,0xf0,0xd9,0xe8,0xde,0xc1,0xd9,0xfd,0xdd,0xd9,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3,0x66,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00,0x48,0x85,0xc0,0x79,0xf1,0x31,0xc0,0x66,0x48,0x0f,0x6e,0xc0,0xc3};
+constexpr uint8_t internal_exp2_code[] = {0x66,0x0f,0x2e,0xc0,0x7a,0x3e,0x66,0x48,0x0f,0x7e,0xc0,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xe0,0xff,0x48,0x8d,0x0c,0x00,0x48,0x39,0xd1,0x74,0x2a,0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xc0,0xd9,0xfc,0xdc,0xe9,0xd9,0xc9,0xd9,0xf0,0xd9,0xe8,0xde,0xc1,0xd9,0xfd,0xdd,0xd9,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3,0x0f,0x1f,0x00,0x48,0x85,0xc0,0x79,0xf7,0x31,0xc0,0x66,0x48,0x0f,0x6e,0xc0,0xc3};
+constexpr uint8_t internal_log_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xed,0xd9,0xc9,0xd9,0xf1,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_log10_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xec,0xd9,0xc9,0xd9,0xf1,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_atan2_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xe8,0xf2,0x0f,0x11,0x4c,0x24,0xf0,0xdd,0x44,0x24,0xe8,0xdd,0x44,0x24,0xf0,0xd9,0xf3,0xdd,0x5c,0x24,0xe8,0xf2,0x0f,0x10,0x44,0x24,0xe8,0xc3};
+constexpr uint8_t internal_asin_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xc0,0xd9,0xe8,0xd9,0xca,0xd8,0xc8,0xde,0xea,0xd9,0xc9,0xd9,0xfa,0xd9,0xf3,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_acos_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xc0,0xd9,0xe8,0xd9,0xca,0xd8,0xc8,0xde,0xea,0xd9,0xc9,0xd9,0xfa,0xd9,0xc9,0xd9,0xf3,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_sincos_code[] = {0xf2,0x0f,0x11,0x44,0x24,0xf0,0xdd,0x44,0x24,0xf0,0xd9,0xfb,0xd9,0xc9,0xdd,0x1f,0xdd,0x1e,0xc3};
+constexpr uint8_t internal_pow_code[] = {0x66,0x48,0x0f,0x7e,0xca,0x48,0x89,0xd7,0x66,0x48,0x0f,0x7e,0xc0,0x48,0x01,0xff,0x74,0x7e,0x48,0xb9,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x3f,0x66,0x0f,0x28,0xd0,0x48,0x39,0xc8,0x74,0x0e,0x66,0x0f,0x2e,0xc0,0x7b,0x15,0x66,0x0f,0x28,0xd0,0xf2,0x0f,0x58,0xd1,0x66,0x0f,0x28,0xc2,0xc3,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00,0x66,0x0f,0x2e,0xc9,0x7a,0xe5,0x48,0x89,0xd7,0x48,0xc1,0xef,0x34,0x81,0xe7,0xff,0x07,0x00,0x00,0x81,0xff,0x33,0x04,0x00,0x00,0x7e,0x4d,0x31,0xc9,0x41,0xba,0x01,0x00,0x00,0x00,0x48,0x89,0xc6,0x49,0x89,0xc3,0x48,0xc1,0xee,0x3f,0x4d,0x01,0xdb,0x0f,0x85,0x92,0x00,0x00,0x00,0x21,0xf1,0x48,0x85,0xd2,0x0f,0x88,0x37,0x01,0x00,0x00,0x48,0xc1,0xe1,0x3f,0x66,0x48,0x0f,0x6e,0xd1,0x66,0x0f,0x28,0xc2,0xc3,0x90,0xd9,0xe8,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x54,0x24,0xf0,0x66,0x0f,0x28,0xc2,0xc3,0x0f,0x1f,0x80,0x00,0x00,0x00,0x00,0x81,0xff,0xfe,0x03,0x00,0x00,0x7e,0x40,0xb9,0x33,0x04,0x00,0x00,0x49,0xc7,0xc0,0xff,0xff,0xff,0xff,0x48,0xbe,0xff,0xff,0xff,0xff,0xff,0xff,0x0f,0x00,0x29,0xf9,0x48,0x21,0xd6,0x49,0xd3,0xe0,0x48,0x0f,0xba,0xee,0x34,0x49,0xf7,0xd0,0x49,0x85,0xf0,0x75,0x15,0x48,0xd3,0xee,0x41,0xba,0x01,0x00,0x00,0x00,0x48,0x89,0xf1,0x83,0xe1,0x01,0xe9,0x74,0xff,0xff,0xff,0x90,0x48,0x89,0xc6,0x49,0x89,0xc3,0x31,0xc9,0x45,0x31,0xd2,0x48,0xc1,0xee,0x3f,0x4d,0x01,0xdb,0x0f,0x84,0x6e,0xff,0xff,0xff,0x49,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x49,0x89,0xc1,0x4d,0x21,0xc1,0x4d,0x39,0xc1,0x0f,0x84,0xdf,0x00,0x00,0x00,0x48,0x0f,0xba,0xf0,0x3f,0x66,0x48,0x0f,0x6e,0xd8,0xf2,0x0f,0x11,0x5c,0x24,0xf0,0x81,0xff,0xff,0x07,0x00,0x00,0x0f,0x84,0xa3,0x00,0x00,0x00,0x83,0xe6,0x01,0x45,0x85,0xd2,0x75,0x1b,0x40,0x84,0xf6,0x74,0x16,0x48,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf8,0x7f,0x66,0x48,0x0f,0x6e,0xd0,0xe9,0xd5,0xfe,0xff,0xff,0x66,0x90,0xdd,0x44,0x24,0xf0,0xf2,0x0f,0x11,0x4c,0x24,0xf0,0xd9,0xe8,0xd9,0xc9,0xd9,0xf1,0xdc,0x4c,0x24,0xf0,0xd9,0xc0,0xd9,0xfc,0xdc,0xe9,0xd9,0xc9,0xd9,0xf0,0xd9,0xe8,0xde,0xc1,0xd9,0xfd,0xdd,0xd9,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x54,0x24,0xf0,0x85,0xc9,0x0f,0x84,0x9b,0xfe,0xff,0xff,0x40,0x84,0xf6,0x0f,0x84,0x92,0xfe,0xff,0xff,0x66,0x48,0x0f,0x7e,0xd0,0x48,0x0f,0xba,0xf8,0x3f,0x66,0x48,0x0f,0x6e,0xd0,0xe9,0x7e,0xfe,0xff,0xff,0x0f,0x1f,0x00,0x48,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x85,0xc9,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0xff,0x48,0x0f,0x45,0xc2,0x66,0x48,0x0f,0x6e,0xd0,0xe9,0x57,0xfe,0xff,0xff,0x0f,0x1f,0x40,0x00,0xdd,0x44,0x24,0xf0,0xd9,0xe8,0xd9,0xc9,0xdb,0xe9,0x7a,0x34,0x75,0x32,0xdd,0xd8,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x10,0x54,0x24,0xf0,0xe9,0x34,0xfe,0xff,0xff,0x90,0x48,0x21,0xce,0x48,0xc1,0xe6,0x3f,0x49,0x09,0xf1,0x48,0x85,0xd2,0x49,0x0f,0x49,0xf1,0x66,0x48,0x0f,0x6e,0xd6,0xe9,0x18,0xfe,0xff,0xff,0x0f,0x1f,0x44,0x00,0x00,0x31,0xc0,0xdf,0xf1,0xdd,0xd8,0x0f,0x97,0xc0,0x48,0xc1,0xea,0x3f,0x39,0xd0,0xb8,0x00,0x00,0x00,0x00,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x48,0x0f,0x45,0xc2,0x66,0x48,0x0f,0x6e,0xd0,0xe9,0xe7,0xfd,0xff,0xff,0xc3}; // ends with a jump back: a ret closes it (never reached)
+constexpr uint8_t internal_acosf_code[] = {0xf3,0x0f,0x11,0x44,0x24,0xf0,0xd9,0x44,0x24,0xf0,0x66,0x0f,0xef,0xc0,0xd9,0xc0,0xd9,0xe8,0xd9,0xca,0xd8,0xc8,0xde,0xea,0xd9,0xc9,0xd9,0xfa,0xd9,0xc9,0xd9,0xf3,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x5a,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_asinf_code[] = {0xf3,0x0f,0x11,0x44,0x24,0xf0,0xd9,0x44,0x24,0xf0,0x66,0x0f,0xef,0xc0,0xd9,0xc0,0xd9,0xe8,0xd9,0xca,0xd8,0xc8,0xde,0xea,0xd9,0xc9,0xd9,0xfa,0xd9,0xf3,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x5a,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_exp2f_code[] = {0x0f,0x2e,0xc0,0x7a,0x4a,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xe0,0xff,0x66,0x0f,0xef,0xc9,0xf3,0x0f,0x5a,0xc8,0x66,0x48,0x0f,0x7e,0xc8,0x48,0x8d,0x0c,0x00,0x48,0x39,0xd1,0x74,0x2b,0xf3,0x0f,0x11,0x44,0x24,0xf0,0x66,0x0f,0xef,0xc0,0xd9,0x44,0x24,0xf0,0xd9,0xc0,0xd9,0xfc,0xdc,0xe9,0xd9,0xc9,0xd9,0xf0,0xd9,0xe8,0xde,0xc1,0xd9,0xfd,0xdd,0xd9,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x5a,0x44,0x24,0xf0,0xc3,0x48,0x85,0xc0,0x79,0xfa,0x31,0xc0,0x66,0x48,0x0f,0x6e,0xc0,0xf2,0x0f,0x5a,0xc0,0xc3};
+constexpr uint8_t internal_log10f_code[] = {0xf3,0x0f,0x11,0x44,0x24,0xf0,0x66,0x0f,0xef,0xc0,0xd9,0x44,0x24,0xf0,0xd9,0xec,0xd9,0xc9,0xd9,0xf1,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x5a,0x44,0x24,0xf0,0xc3};
+constexpr uint8_t internal_powf_code[] = {0x66,0x0f,0xef,0xd2,0xf3,0x0f,0x5a,0xd0,0x66,0x48,0x0f,0x7e,0xd0,0x66,0x0f,0xef,0xd2,0xf3,0x0f,0x5a,0xd1,0x66,0x48,0x0f,0x7e,0xd2,0x48,0x89,0xd7,0x48,0x01,0xff,0x74,0x7e,0x48,0xb9,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x3f,0x0f,0x28,0xd0,0x48,0x39,0xc8,0x74,0x0c,0x0f,0x2e,0xc0,0x7b,0x0f,0xf3,0x0f,0x58,0xc8,0x0f,0x28,0xd1,0x0f,0x28,0xc2,0xc3,0x0f,0x1f,0x40,0x00,0x0f,0x2e,0xc9,0x7a,0xec,0x48,0x89,0xd7,0x48,0xc1,0xef,0x34,0x81,0xe7,0xff,0x07,0x00,0x00,0x81,0xff,0x33,0x04,0x00,0x00,0x7e,0x56,0x31,0xc9,0x41,0xba,0x01,0x00,0x00,0x00,0x48,0x89,0xc6,0x49,0x89,0xc3,0x48,0xc1,0xee,0x3f,0x4d,0x01,0xdb,0x0f,0x85,0x9b,0x00,0x00,0x00,0x21,0xf1,0x48,0x85,0xd2,0x0f,0x88,0x48,0x01,0x00,0x00,0x48,0xc1,0xe1,0x3f,0x66,0x48,0x0f,0x6e,0xd1,0xf2,0x0f,0x5a,0xd2,0x0f,0x28,0xc2,0xc3,0x0f,0x1f,0x80,0x00,0x00,0x00,0x00,0xd9,0xe8,0x66,0x0f,0xef,0xd2,0xdd,0x5c,0x24,0xf0,0xf2,0x0f,0x5a,0x54,0x24,0xf0,0x0f,0x28,0xc2,0xc3,0x0f,0x1f,0x40,0x00,0x81,0xff,0xfe,0x03,0x00,0x00,0x7e,0x40,0xb9,0x33,0x04,0x00,0x00,0x49,0xc7,0xc0,0xff,0xff,0xff,0xff,0x48,0xbe,0xff,0xff,0xff,0xff,0xff,0xff,0x0f,0x00,0x29,0xf9,0x48,0x21,0xd6,0x49,0xd3,0xe0,0x48,0x0f,0xba,0xee,0x34,0x49,0xf7,0xd0,0x49,0x85,0xf0,0x75,0x15,0x48,0xd3,0xee,0x41,0xba,0x01,0x00,0x00,0x00,0x48,0x89,0xf1,0x83,0xe1,0x01,0xe9,0x6b,0xff,0xff,0xff,0x90,0x48,0x89,0xc6,0x49,0x89,0xc3,0x31,0xc9,0x45,0x31,0xd2,0x48,0xc1,0xee,0x3f,0x4d,0x01,0xdb,0x0f,0x84,0x65,0xff,0xff,0xff,0x49,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x49,0x89,0xc1,0x4d,0x21,0xc1,0x4d,0x39,0xc1,0x0f,0x84,0x07,0x01,0x00,0x00,0x48,0x0f,0xba,0xf0,0x3f,0x66,0x48,0x0f,0x6e,0xd8,0xf2,0x0f,0x11,0x5c,0x24,0xf0,0x81,0xff,0xff,0x07,0x00,0x00,0x0f,0x84,0xc3,0x00,0x00,0x00,0x83,0xe6,0x01,0x45,0x85,0xd2,0x75,0x23,0x40,0x84,0xf6,0x74,0x1e,0x48,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf8,0x7f,0x66,0x48,0x0f,0x6e,0xd0,0xf2,0x0f,0x5a,0xd2,0xe9,0xce,0xfe,0xff,0xff,0x66,0x0f,0x1f,0x44,0x00,0x00,0xdd,0x44,0x24,0xf0,0xf3,0x0f,0x11,0x4c,0x24,0xf0,0xd9,0xe8,0xd9,0xc9,0xd9,0xf1,0xd8,0x4c,0x24,0xf0,0xd9,0xc0,0xd9,0xfc,0xdc,0xe9,0xd9,0xc9,0xd9,0xf0,0xd9,0xe8,0xde,0xc1,0xd9,0xfd,0xdd,0xd9,0xdd,0x5c,0x24,0xf0,0x85,0xc9,0x74,0x5a,0x40,0x84,0xf6,0x74,0x55,0xf2,0x0f,0x10,0x64,0x24,0xf0,0x66,0x48,0x0f,0x7e,0xe0,0x48,0x0f,0xba,0xf8,0x3f,0x66,0x48,0x0f,0x6e,0xd0,0xf2,0x0f,0x5a,0xd2,0xe9,0x77,0xfe,0xff,0xff,0x0f,0x1f,0x80,0x00,0x00,0x00,0x00,0x48,0xb8,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x85,0xc9,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0xff,0x48,0x0f,0x45,0xc2,0x66,0x48,0x0f,0x6e,0xd0,0xf2,0x0f,0x5a,0xd2,0xe9,0x48,0xfe,0xff,0xff,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00,0x66,0x0f,0xef,0xd2,0xf2,0x0f,0x5a,0x54,0x24,0xf0,0xe9,0x31,0xfe,0xff,0xff,0x90,0xdd,0x44,0x24,0xf0,0xd9,0xe8,0xd9,0xc9,0xdb,0xe9,0x7a,0x44,0x75,0x42,0xdd,0xd8,0xdd,0x5c,0x24,0xf0,0x66,0x0f,0xef,0xd2,0xf2,0x0f,0x5a,0x54,0x24,0xf0,0xe9,0x0d,0xfe,0xff,0xff,0x0f,0x1f,0x44,0x00,0x00,0x48,0x21,0xce,0x48,0xc1,0xe6,0x3f,0x49,0x09,0xf1,0x48,0x85,0xd2,0x49,0x0f,0x49,0xf1,0x66,0x48,0x0f,0x6e,0xd6,0xf2,0x0f,0x5a,0xd2,0xe9,0xe9,0xfd,0xff,0xff,0x66,0x0f,0x1f,0x84,0x00,0x00,0x00,0x00,0x00,0x31,0xc0,0xdf,0xf1,0xdd,0xd8,0x0f,0x97,0xc0,0x48,0xc1,0xea,0x3f,0x39,0xd0,0xb8,0x00,0x00,0x00,0x00,0x48,0xba,0x00,0x00,0x00,0x00,0x00,0x00,0xf0,0x7f,0x48,0x0f,0x45,0xc2,0x66,0x48,0x0f,0x6e,0xd0,0xf2,0x0f,0x5a,0xd2,0xe9,0xb0,0xfd,0xff,0xff,0xc3}; // ends with a jump back: a ret closes it (never reached)
+// String routines, compiled the same way (strcpy_s: 0, EINVAL 22 or ERANGE 34).
+constexpr uint8_t internal_strcat_code[] = {0x80,0x3f,0x00,0x48,0x89,0xf8,0x48,0x89,0xf9,0x74,0x0e,0x0f,0x1f,0x44,0x00,0x00,0x48,0x83,0xc1,0x01,0x80,0x39,0x00,0x75,0xf7,0x31,0xd2,0x0f,0x1f,0x44,0x00,0x00,0x44,0x0f,0xb6,0x04,0x16,0x44,0x88,0x04,0x11,0x48,0x83,0xc2,0x01,0x45,0x84,0xc0,0x75,0xee,0xc3};
+constexpr uint8_t internal_strchr_code[] = {0x0f,0xb6,0x07,0x89,0xf2,0x40,0x38,0xc6,0x75,0x12,0xeb,0x1c,0x0f,0x1f,0x40,0x00,0x0f,0xb6,0x47,0x01,0x48,0x83,0xc7,0x01,0x38,0xd0,0x74,0x0c,0x84,0xc0,0x75,0xf0,0x31,0xc0,0xc3,0x0f,0x1f,0x44,0x00,0x00,0x48,0x89,0xf8,0xc3};
+constexpr uint8_t internal_strcpy_s_code[] = {0x48,0x85,0xff,0x74,0x3e,0x48,0x85,0xf6,0x74,0x39,0x31,0xc0,0x48,0x85,0xd2,0x75,0x10,0xeb,0x2d,0x0f,0x1f,0x44,0x00,0x00,0x48,0x83,0xc0,0x01,0x48,0x39,0xf0,0x73,0x0f,0x0f,0xb6,0x0c,0x02,0x88,0x0c,0x07,0x84,0xc9,0x75,0xec,0x31,0xc0,0xc3,0x90,0xc6,0x07,0x00,0xb8,0x22,0x00,0x00,0x00,0xc3,0x0f,0x1f,0x80,0x00,0x00,0x00,0x00,0xc6,0x07,0x00,0xb8,0x16,0x00,0x00,0x00,0xc3};
 
 // ABI metadata checked against shadPS4 kernel/file_system.{h,cpp}; original
 // implementation below. POSIX variants carry their errno/TLS convention.
@@ -203,11 +308,165 @@ constexpr Binding bindings[] = {
     {"pthread_mutexattr_destroy", "HF7lK46xzjY", PS4KernelService::mutexattr_destroy},
     {"pthread_mutexattr_settype", "mDmgMOGVUqg", PS4KernelService::mutexattr_settype},
     {"pthread_mutexattr_gettype", "GZFlI7RhuQo", PS4KernelService::mutexattr_gettype},
+    // FreeBSD's kind: the same values as the type.
+    {"pthread_mutexattr_setkind_np", "J9rlRuQ8H5s", PS4KernelService::mutexattr_settype},
+    {"pthread_mutexattr_getkind_np", "U6SNV+RnyLQ", PS4KernelService::mutexattr_kind, "libkernel", true},
+    {"pthread_timedjoin_np", "PkS44IGrDkM", PS4KernelService::thread_timedjoin},
+    // Garbage collectors' stop-the-world (Mono, Boehm): see GuestControls.
+    {"pthread_suspend_user_context_np", "cfjAjVTFG6A", PS4KernelService::thread_suspend},
+    {"pthread_resume_user_context_np", "QRdE7dBfNks", PS4KernelService::thread_resume},
+    {"pthread_get_user_context_np", "YkGOXpJEtO8", PS4KernelService::thread_get_context},
+    {"pthread_suspend_np", "4e9dMKt+UYA", PS4KernelService::thread_suspend},
+    {"pthread_resume_np", "BYM3L--ojzI", PS4KernelService::thread_resume},
+    {"pthread_attr_setcreatesuspend_np", "Q2y5IqSDZGs", PS4KernelService::succeed},
+    {"__pthread_cleanup_push_imp", "1xvtUVx1-Sg", PS4KernelService::cleanup_push},
+    {"__pthread_cleanup_pop_imp", "iWsFlYMf3Kw", PS4KernelService::cleanup_pop},
+    {"pthread_cleanup_push", "4ZeZWcMsAV0", PS4KernelService::cleanup_push},
+    {"pthread_cleanup_pop", "RVxb0Ssa5t0", PS4KernelService::cleanup_pop},
+    // libSceNpCommon, and libSceNpCommonCompat of the same module.
+    {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommon"},
+    {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommon"},
+    {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommon"},
+    {"sceNpLwMutexLock", "18j+qk6dRwk", PS4KernelService::mutex_lock, "libSceNpCommon"},
+    {"sceNpMutexUnlock", "oZyb9ktuCpA", PS4KernelService::mutex_unlock, "libSceNpCommon"},
+    {"sceNpLwMutexUnlock", "CQG2oyx1-nM", PS4KernelService::mutex_unlock, "libSceNpCommon"},
+    {"sceNpMutexTryLock", "DuslmoqQ+nk", PS4KernelService::mutex_trylock, "libSceNpCommon"},
+    {"sceNpLwMutexTryLock", "hp0kVgu5Fxw", PS4KernelService::mutex_trylock, "libSceNpCommon"},
+    {"sceNpMutexDestroy", "lQ11BpMM4LU", PS4KernelService::mutex_destroy, "libSceNpCommon"},
+    {"sceNpLwMutexDestroy", "4zxevggtYrQ", PS4KernelService::mutex_destroy, "libSceNpCommon"},
+    {"sceNpCondInit", "q2tsVO3lM4A", PS4KernelService::np_cond_init, "libSceNpCommon"},
+    {"sceNpCondDestroy", "1a+iY5YUJcI", PS4KernelService::cond_destroy, "libSceNpCommon"},
+    {"sceNpCondSignal", "uMJFOA62mVU", PS4KernelService::cond_signal, "libSceNpCommon"},
+    {"sceNpCondTimedwait", "ss2xO9IJxKQ", PS4KernelService::np_cond_timedwait, "libSceNpCommon"},
+    {"sceNpCreateThread", "fhJ5uKzcn0w", PS4KernelService::np_thread_create, "libSceNpCommon"},
+    {"sceNpJoinThread", "EjMsfO3GCIA", PS4KernelService::thread_join, "libSceNpCommon"},
+    {"sceNpCmpNpId", "i8UmXTSq7N4", PS4KernelService::np_cmp_npid, "libSceNpCommon"},
+    {"sceNpCmpNpIdInOrder", "TcwEFnakiSc", PS4KernelService::np_cmp_npid_order, "libSceNpCommon"},
+    {"sceNpCmpOnlineId", "dj+O5aD2a0Q", PS4KernelService::np_cmp_online_id, "libSceNpCommon"},
+    {"sceNpGetPlatformType", "sXVQUIGmk2U", PS4KernelService::np_platform_type, "libSceNpCommon"},
+    {"sceNpGetSystemClockUsec", "PVVsRmMkO1g", PS4KernelService::np_clock_usec, "libSceNpCommon"},
+    {"sceNpIntIsValidOnlineId", "hkeX9iuCwlI", PS4KernelService::np_valid_online_id, "libSceNpCommon"},
+    {"sceNpGetSdkVersion", "Pglk7zFj0DI", PS4KernelService::np_sdk_version, "libSceNpCommon"},
+    // What the NpToolkit modules register with the system: nothing ever calls back.
+    {"sceNetCtlRegisterCallbackForNpToolkit", "wIsKy+TfeLs", PS4KernelService::netctl_callback, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallbackForNpToolkit", "2oUqKR5odGc", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlCheckCallbackForNpToolkit", "u5oqtlIP+Fw", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNetCtlClearEventForNpToolkit", "saYB0b2ZWtI", PS4KernelService::succeed, "libSceNetCtlForNpToolkit", false, false, 0, nullptr, 0, "libSceNetCtl"},
+    {"sceNpCheckCallbackForLib", "JELHf4xPufo", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpRegisterStateCallbackForToolkit", "0c7HbXRKUt4", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpUnregisterStateCallbackForToolkit", "YIvqqvJyjEc", PS4KernelService::succeed, "libSceNpManagerForToolkit", false, false, 0, nullptr, 0, "libSceNpManager"},
+    {"sceNpCheckCallbackForLib", "JELHf4xPufo", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceUserServiceRegisterEventCallback", "wuI7c7UNk0A", PS4KernelService::succeed, "libSceUserService"},
+    {"sceUserServiceUnregisterEventCallback", "spW--yoLQ9o", PS4KernelService::succeed, "libSceUserService"},
+    {"sceUserServiceRegisterEventCallback", "wuI7c7UNk0A", PS4KernelService::succeed, "libSceUserServiceForNpToolkit", false, false, 0, nullptr, 0, "libSceUserService"},
+    {"sceUserServiceUnregisterEventCallback", "spW--yoLQ9o", PS4KernelService::succeed, "libSceUserServiceForNpToolkit", false, false, 0, nullptr, 0, "libSceUserService"},
+    {"sceCoredumpUnregisterCoredumpHandler", "fFkhOgztiCA", PS4KernelService::succeed, "libSceCoredump", false, false, 0, nullptr, 0, "libkernel"},
+    {"sceImeParamInit", "WmYDzdC4EHI", PS4KernelService::ime_param_init, "libSceIme"},
+    // libSceFont and libSceFontFt (maxps4_ps4_font.h).
+    {"sceFontMemoryInit", "whrS4oksXc4", PS4KernelService::font_memory_init, "libSceFont"},
+    {"sceFontMemoryTerm", "h6hIgxXEiEc", PS4KernelService::font_memory_term, "libSceFont"},
+    {"sceFontCreateLibrary", "nWrfPI4Okmg", PS4KernelService::font_create_library, "libSceFont"},
+    {"sceFontCreateLibraryWithEdition", "n590hj5Oe-k", PS4KernelService::font_create_library_edition, "libSceFont"},
+    {"sceFontDestroyLibrary", "FXP359ygujs", PS4KernelService::font_destroy_library, "libSceFont"},
+    {"sceFontCreateRenderer", "u5fZd3KZcs0", PS4KernelService::font_create_renderer, "libSceFont"},
+    {"sceFontCreateRendererWithEdition", "WaSFJoRWXaI", PS4KernelService::font_create_renderer_edition, "libSceFont"},
+    {"sceFontDestroyRenderer", "exAxkyVLt0s", PS4KernelService::font_destroy_renderer, "libSceFont"},
+    {"sceFontSupportSystemFonts", "SsRbbCiWoGw", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontSupportExternalFonts", "mz2iTY0MK4A", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontAttachDeviceCacheBuffer", "CUKn5pX-NVY", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontDettachDeviceCacheBuffer", "UuY-OJF+f0k", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontClearDeviceCache", "I9R5VC6eZWo", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontSetFontsOpenMode", "kihFGYJee7o", PS4KernelService::font_library_call, "libSceFont"},
+    {"sceFontOpenFontSet", "cKYtVmeSTcw", PS4KernelService::font_open_set, "libSceFont"},
+    {"sceFontOpenFontFile", "RvXyHMUiLhE", PS4KernelService::font_open_file, "libSceFont"},
+    {"sceFontOpenFontMemory", "KXUpebrFk1U", PS4KernelService::font_open_memory, "libSceFont"},
+    {"sceFontOpenFontInstance", "JzCH3SCFnAU", PS4KernelService::font_open_instance, "libSceFont"},
+    {"sceFontCloseFont", "vzHs3C8lWJk", PS4KernelService::font_close, "libSceFont"},
+    {"sceFontGetLibrary", "LzmHDnlcwfQ", PS4KernelService::font_get_library, "libSceFont"},
+    {"sceFontSetScalePixel", "N1EBMeGhf7E", PS4KernelService::font_set_scale_pixel, "libSceFont"},
+    {"sceFontSetScalePoint", "sw65+7wXCKE", PS4KernelService::font_set_scale_point, "libSceFont"},
+    {"sceFontGetScalePixel", "CkVmLoCNN-8", PS4KernelService::font_get_scale_pixel, "libSceFont"},
+    {"sceFontGetScalePoint", "GoF2bhB7LYk", PS4KernelService::font_get_scale_point, "libSceFont"},
+    {"sceFontSetResolutionDpi", "I1acwR7Qp8E", PS4KernelService::font_set_dpi, "libSceFont"},
+    {"sceFontSetupRenderScalePixel", "6vGCkkQJOcI", PS4KernelService::font_render_scale_pixel, "libSceFont"},
+    {"sceFontSetupRenderScalePoint", "nMZid4oDfi4", PS4KernelService::font_render_scale_point, "libSceFont"},
+    {"sceFontGetRenderScalePixel", "EY38A01lq2k", PS4KernelService::font_get_render_scale_pixel, "libSceFont"},
+    {"sceFontGetRenderScalePoint", "FEafYUcxEGo", PS4KernelService::font_get_render_scale_point, "libSceFont"},
+    {"sceFontSetEffectSlant", "TMtqoFQjjbA", PS4KernelService::font_set_slant, "libSceFont"},
+    {"sceFontGetEffectSlant", "ynSqYL8VpoA", PS4KernelService::font_get_slant, "libSceFont"},
+    {"sceFontSetEffectWeight", "v0phZwa4R5o", PS4KernelService::font_set_weight, "libSceFont"},
+    {"sceFontGetEffectWeight", "d7dDgRY+Bzw", PS4KernelService::font_get_weight, "libSceFont"},
+    {"sceFontSetupRenderEffectSlant", "lz9y9UFO2UU", PS4KernelService::font_render_slant, "libSceFont"},
+    {"sceFontGetRenderEffectSlant", "Gqa5Pp7y4MU", PS4KernelService::font_get_render_slant, "libSceFont"},
+    {"sceFontSetupRenderEffectWeight", "XIGorvLusDQ", PS4KernelService::font_render_weight, "libSceFont"},
+    {"sceFontGetRenderEffectWeight", "woOjHrkjIYg", PS4KernelService::font_get_render_weight, "libSceFont"},
+    {"sceFontBindRenderer", "3OdRkSjOcog", PS4KernelService::font_bind, "libSceFont"},
+    {"sceFontUnbindRenderer", "1QjhKxrsOB8", PS4KernelService::font_unbind, "libSceFont"},
+    {"sceFontRebindRenderer", "Z2cdsqJH+5k", PS4KernelService::font_call, "libSceFont"},
+    {"sceFontGetHorizontalLayout", "imxVx8lm+KM", PS4KernelService::font_horizontal_layout, "libSceFont"},
+    {"sceFontGetVerticalLayout", "3BrWWFU+4ts", PS4KernelService::font_vertical_layout, "libSceFont"},
+    {"sceFontGetCharGlyphMetrics", "L97d+3OgMlE", PS4KernelService::font_glyph_metrics, "libSceFont"},
+    {"sceFontGetRenderCharGlyphMetrics", "IQtleGLL5pQ", PS4KernelService::font_render_glyph_metrics, "libSceFont"},
+    {"sceFontGetKerning", "sDuhHGNhHvE", PS4KernelService::font_kerning, "libSceFont"},
+    {"sceFontRenderSurfaceInit", "gdUCnU0gHdI", PS4KernelService::font_surface_init, "libSceFont"},
+    {"sceFontRenderSurfaceSetScissor", "vRxf4d0ulPs", PS4KernelService::font_surface_scissor, "libSceFont"},
+    {"sceFontRenderSurfaceSetStyleFrame", "0hr-w30SjiI", PS4KernelService::font_surface_style, "libSceFont"},
+    {"sceFontRenderCharGlyphImage", "3G4zhgKuxE8", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontRenderCharGlyphImageHorizontal", "kAenWy1Zw5o", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontRenderCharGlyphImageVertical", "i6UNdSig1uE", PS4KernelService::font_render_glyph, "libSceFont"},
+    {"sceFontStyleFrameInit", "la2AOWnHEAc", PS4KernelService::font_style_init, "libSceFont"},
+    {"sceFontStyleFrameSetScalePixel", "da4rQ4-+p-4", PS4KernelService::font_style_scale_pixel, "libSceFont"},
+    {"sceFontStyleFrameSetScalePoint", "O997laxY-Ys", PS4KernelService::font_style_scale_point, "libSceFont"},
+    {"sceFontStyleFrameUnsetScale", "bePC0L0vQWY", PS4KernelService::font_style_unset_scale, "libSceFont"},
+    {"sceFontStyleFrameUnsetEffectSlant", "dUmABkAnVgk", PS4KernelService::font_style_unset_slant, "libSceFont"},
+    {"sceFontStyleFrameUnsetEffectWeight", "hwsuXgmKdaw", PS4KernelService::font_style_unset_weight, "libSceFont"},
+    {"sceFontStyleFrameSetResolutionDpi", "dB4-3Wdwls8", PS4KernelService::font_style_dpi, "libSceFont"},
+    {"sceFontStyleFrameSetEffectSlant", "394sckksiCU", PS4KernelService::font_style_slant, "libSceFont"},
+    {"sceFontStyleFrameSetEffectWeight", "faw77-pEBmU", PS4KernelService::font_style_weight, "libSceFont"},
+    {"sceFontStyleFrameGetScalePixel", "2QfqfeLblbg", PS4KernelService::font_style_get_scale_pixel, "libSceFont"},
+    {"sceFontSelectLibraryFt", "oM+XCzVG3oM", PS4KernelService::font_select_library, "libSceFontFt"},
+    {"sceFontSelectRendererFt", "Xx974EW-QFY", PS4KernelService::font_select_renderer, "libSceFontFt"},
+    {"sceFontSelectGlyphsFt", "ojW+VKl4Ehs", PS4KernelService::font_select_glyphs, "libSceFontFt"},
+    {"sceFontFtSupportTrueType", "4BAhDLdrzUI", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenType", "oakL15-mBtc", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenTypeOtf", "dcQeaDr8UJc", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportOpenTypeTtf", "2KXS-HkZT3c", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportSystemFonts", "+ehNXJPUyhk", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtSupportFontFormats", "+jqQjsancTs", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtInitAliases", "e60aorDdpB8", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceFontFtTermAliases", "w5sfH9r8ZJ4", PS4KernelService::succeed, "libSceFontFt"},
+    {"sceNpMutexInit", "uEwag-0YZPc", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexInit", "1CiXI-MyEKs", PS4KernelService::np_mutex_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexLock", "r9Bet+s6fKc", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexLock", "18j+qk6dRwk", PS4KernelService::mutex_lock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexUnlock", "oZyb9ktuCpA", PS4KernelService::mutex_unlock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexUnlock", "CQG2oyx1-nM", PS4KernelService::mutex_unlock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexTryLock", "DuslmoqQ+nk", PS4KernelService::mutex_trylock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexTryLock", "hp0kVgu5Fxw", PS4KernelService::mutex_trylock, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpMutexDestroy", "lQ11BpMM4LU", PS4KernelService::mutex_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpLwMutexDestroy", "4zxevggtYrQ", PS4KernelService::mutex_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondInit", "q2tsVO3lM4A", PS4KernelService::np_cond_init, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondDestroy", "1a+iY5YUJcI", PS4KernelService::cond_destroy, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondSignal", "uMJFOA62mVU", PS4KernelService::cond_signal, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCondTimedwait", "ss2xO9IJxKQ", PS4KernelService::np_cond_timedwait, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCreateThread", "fhJ5uKzcn0w", PS4KernelService::np_thread_create, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpJoinThread", "EjMsfO3GCIA", PS4KernelService::thread_join, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpNpId", "i8UmXTSq7N4", PS4KernelService::np_cmp_npid, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpNpIdInOrder", "TcwEFnakiSc", PS4KernelService::np_cmp_npid_order, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpCmpOnlineId", "dj+O5aD2a0Q", PS4KernelService::np_cmp_online_id, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpGetPlatformType", "sXVQUIGmk2U", PS4KernelService::np_platform_type, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpGetSystemClockUsec", "PVVsRmMkO1g", PS4KernelService::np_clock_usec, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
+    {"sceNpIntIsValidOnlineId", "hkeX9iuCwlI", PS4KernelService::np_valid_online_id, "libSceNpCommonCompat", false, false, 0, nullptr, 0, "libSceNpCommon"},
     {"pthread_mutexattr_setprotocol", "5txKfcMUAok", PS4KernelService::mutexattr_accept},
     {"pthread_cond_init", "0TyVk4MSLt0", PS4KernelService::cond_init},
     {"pthread_cond_destroy", "RXXqi4CtF8w", PS4KernelService::cond_destroy},
     {"pthread_cond_wait", "Op8TBGY5KHg", PS4KernelService::cond_wait},
     {"pthread_cond_timedwait", "27bAgiJmOh0", PS4KernelService::cond_timedwait},
+    // reltimedwait_np takes microseconds: its own service, so that the FEX gate does
+    // not read them as pthread_cond_timedwait's absolute timespec.
+    {"pthread_cond_reltimedwait_np", "K953PF5u6Pc", PS4KernelService::cond_reltimedwait},
+    {"pthread_mutex_isowned_np", "gKqzW-zWhvY", PS4KernelService::mutex_isowned},
+    {"scePthreadMutexIsowned", "W6OrTBO95UY", PS4KernelService::mutex_isowned},
     {"pthread_cond_signal", "2MOy+rUfuhQ", PS4KernelService::cond_signal},
     {"pthread_cond_broadcast", "mkx2fVhNMsg", PS4KernelService::cond_broadcast},
     {"pthread_condattr_init", "mKoTx03HRWA", PS4KernelService::succeed},
@@ -262,11 +521,20 @@ constexpr Binding bindings[] = {
     {"scePthreadSetaffinity", "bt3CTBKmGyI", PS4KernelService::succeed},
     {"scePthreadAttrGetaffinity", "8+s5BzZjxSg", PS4KernelService::attr_getaffinity},
     {"scePthreadAttrGet", "x1X76arYMxU", PS4KernelService::attr_get_np},
-    {"sigprocmask", "aPcyptbOiZs", PS4KernelService::succeed, "libkernel", true},
-    {"_sigprocmask", "6xVpy0Fdq+I", PS4KernelService::succeed, "libkernel", true},
+    {"sigprocmask", "aPcyptbOiZs", PS4KernelService::sig_mask, "libkernel", true},
+    {"_sigprocmask", "6xVpy0Fdq+I", PS4KernelService::sig_mask, "libkernel", true},
     {"sigfillset", "VkTAsrZDcJ0", PS4KernelService::sigfillset, "libkernel", true},
     {"signal", "VADc3MNQ3cM", PS4KernelService::signal, "libkernel", true},
     {"sceKernelIsNeoMode", "WslcK1FQcGI", PS4KernelService::succeed},
+    // A retail console's process: CEX, sandboxed, a PS4 SoC (shadPS4, from hardware).
+    {"sceKernelIsCEX", "8aCOCGoRkUI", PS4KernelService::answer_true},
+    {"sceKernelIsInSandbox", "xeu-pV8wkKs", PS4KernelService::answer_true},
+    {"sceKernelGetMainSocId", "0vTn5IDMU9A", PS4KernelService::main_soc_id},
+    {"sceKernelGetAppInfo", "G-MYv5erXaU", PS4KernelService::app_info},
+    {"sceKernelTitleWorkaroundIsEnabled", "1yca4VvfcNA", PS4KernelService::title_workaround},
+    {"sceKernelGetDirectMemoryType", "BC+OG5m9+bw", PS4KernelService::direct_type},
+    {"sceKernelMemoryPoolGetBlockStats", "bvD+95Q6asU", PS4KernelService::pool_block_stats},
+    {"sceKernelDebugOutText", "9JYNqN6jAKI", PS4KernelService::debug_text},
     {"sceKernelIsAddressSanitizerEnabled", "jh+8XiK4LeE", PS4KernelService::succeed},
     {"sceKernelConvertUtcToLocaltime", "-o5uEDpN+oY", PS4KernelService::utc_to_local},
     {"sceKernelConvertLocaltimeToUtc", "0NTHN1NKONI", PS4KernelService::local_to_utc},
@@ -295,6 +563,10 @@ constexpr Binding bindings[] = {
     {"sceKernelDeleteEqueue", "jpFjmgAC5AE", PS4KernelService::equeue_delete},
     {"sceKernelWaitEqueue", "fzyMKs9kim0", PS4KernelService::equeue_wait},
     {"sceKernelAddUserEvent", "4R6-OvI2cEA", PS4KernelService::user_event_add},
+    {"sceKernelAddTimerEvent", "57ZK+ODEXWY", PS4KernelService::timer_event_add},
+    {"sceKernelDeleteTimerEvent", "YWQFUyXIVdU", PS4KernelService::timer_event_delete},
+    {"sceKernelAddHRTimerEvent", "R74tt43xP6k", PS4KernelService::hrtimer_event_add},
+    {"sceKernelDeleteHRTimerEvent", "J+LF6LwObXU", PS4KernelService::hrtimer_event_delete},
     {"sceKernelAddUserEventEdge", "WDszmSbWuDk", PS4KernelService::user_event_add_edge},
     {"sceKernelDeleteUserEvent", "LJDwdSNTnDg", PS4KernelService::user_event_delete},
     {"sceKernelTriggerUserEvent", "F6e0kwo4cnk", PS4KernelService::user_event_trigger},
@@ -334,6 +606,8 @@ constexpr Binding bindings[] = {
     {"sceGnmDrawIndexOffset", "oYM+YzfCm2Y", PS4KernelService::gnm_draw_index_offset, "libSceGnmDriver"},
     {"sceGnmDrawIndirect", "4v+otIIdjqg", PS4KernelService::gnm_draw_indirect, "libSceGnmDriver"},
     {"sceGnmDrawIndexIndirect", "ED9-Fjr8Ta4", PS4KernelService::gnm_draw_index_indirect, "libSceGnmDriver"},
+    {"sceGnmDrawIndirectMulti", "f5QQLp9rzGk", PS4KernelService::gnm_draw_indirect_multi, "libSceGnmDriver"},
+    {"sceGnmDrawIndexIndirectMulti", "5q95ravnueg", PS4KernelService::gnm_draw_index_indirect_multi, "libSceGnmDriver"},
     {"sceGnmDispatchIndirect", "Z43vKp5k7r0", PS4KernelService::gnm_dispatch_indirect, "libSceGnmDriver"},
     {"sceGnmDispatchInitDefaultHardwareState", "nF6bFRUBRAU", PS4KernelService::gnm_dispatch_init, "libSceGnmDriver"},
     {"sceGnmDrawInitDefaultHardwareState", "Idffwf3yh8s", PS4KernelService::gnm_init350, "libSceGnmDriver"},
@@ -392,12 +666,77 @@ constexpr Binding bindings[] = {
     {"scePadReadState", "YndgXqQVV7c", PS4KernelService::pad_read_state, "libScePad"},
     {"scePadGetControllerInformation", "gjP9-KQzoUk", PS4KernelService::pad_information, "libScePad"},
     {"scePadGetHandle", "u1GRHp+oWoY", PS4KernelService::pad_handle, "libScePad"},
+    // The Ext variants take the arguments of the plain ones (OpenExt adds a parameter, not checked).
+    {"scePadOpenExt", "WFIiSfXGUq8", PS4KernelService::pad_open_ext, "libScePad"},
+    {"scePadOpenExt2", "71E9e6n+2R8", PS4KernelService::pad_open_ext, "libScePad"},
+    {"scePadReadExt", "QjwkT2Ycmew", PS4KernelService::pad_read, "libScePad"},
+    {"scePadReadStateExt", "5Wf4q349s+Q", PS4KernelService::pad_read_state, "libScePad"},
+    // libSceAudio3d: beds and objects mixed to stereo, played through AudioOut.
+    {"sceAudio3dInitialize", "UmCvjSmuZIw", PS4KernelService::audio3d_initialize, "libSceAudio3d"},
+    {"sceAudio3dTerminate", "WW1TS2iz5yc", PS4KernelService::audio3d_terminate, "libSceAudio3d"},
+    {"sceAudio3dGetDefaultOpenParameters", "Im+jOoa5WAI", PS4KernelService::audio3d_default_parameters, "libSceAudio3d"},
+    {"sceAudio3dPortOpen", "XeDDK0xJWQA", PS4KernelService::audio3d_port_open, "libSceAudio3d"},
+    {"sceAudio3dPortCreate", "UHFOgVNz0kk", PS4KernelService::audio3d_port_create, "libSceAudio3d"},
+    {"sceAudio3dPortClose", "OyVqOeVNtSk", PS4KernelService::audio3d_port_close, "libSceAudio3d"},
+    {"sceAudio3dObjectReserve", "jO2tec4dJ2M", PS4KernelService::audio3d_object_reserve, "libSceAudio3d"},
+    {"sceAudio3dObjectUnreserve", "1HXxo-+1qCw", PS4KernelService::audio3d_object_unreserve, "libSceAudio3d"},
+    {"sceAudio3dObjectSetAttribute", "V1FBFpNIAzk", PS4KernelService::audio3d_object_attribute, "libSceAudio3d"},
+    {"sceAudio3dObjectSetAttributes", "4uyHN9q4ZeU", PS4KernelService::audio3d_object_attributes, "libSceAudio3d"},
+    {"sceAudio3dBedWrite", "9tEwE0GV0qo", PS4KernelService::audio3d_bed_write, "libSceAudio3d"},
+    {"sceAudio3dBedWrite2", "xH4Q9UILL3o", PS4KernelService::audio3d_bed_write2, "libSceAudio3d"},
+    {"sceAudio3dPortAdvance", "lw0qrdSjZt8", PS4KernelService::audio3d_advance, "libSceAudio3d"},
+    {"sceAudio3dPortPush", "VEVhZ9qd4ZY", PS4KernelService::audio3d_push, "libSceAudio3d"},
+    {"sceAudio3dPortFlush", "ZOGrxWLgQzE", PS4KernelService::audio3d_flush, "libSceAudio3d"},
+    {"sceAudio3dPortGetQueueLevel", "YaaDbDwKpFM", PS4KernelService::audio3d_queue_level, "libSceAudio3d"},
+    {"sceAudio3dPortGetAttributesSupported", "9ZA23Ia46Po", PS4KernelService::audio3d_attributes_supported, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOpen", "ucEsi62soTo", PS4KernelService::audio3d_out_open, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOutput", "7NYEzJ9SJbM", PS4KernelService::audio3d_out_output, "libSceAudio3d"},
+    {"sceAudio3dAudioOutOutputs", "HbxYY27lK6E", PS4KernelService::audio3d_out_outputs, "libSceAudio3d"},
+    {"sceAudio3dAudioOutClose", "pZlOm1aF3aA", PS4KernelService::audio3d_out_close, "libSceAudio3d"},
+    // Speaker arrays, reports, port state queries and the GPU renderer: nothing to do.
+    {"sceAudio3dCreateSpeakerArray", "lvWMW6vEqFU", PS4KernelService::audio3d_speaker_create, "libSceAudio3d"},
+    {"sceAudio3dDeleteSpeakerArray", "8hm6YdoQgwg", PS4KernelService::audio3d_speaker_delete, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMemorySize", "kEqqyDkmgdI", PS4KernelService::audio3d_speaker_size, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMixCoefficients", "-R1DukFq7Dk", PS4KernelService::audio3d_speaker_mix, "libSceAudio3d"},
+    {"sceAudio3dGetSpeakerArrayMixCoefficients2", "-Re+pCWvwjQ", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortDestroy", "Mw9mRQtWepY", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortFreeState", "uJ0VhGcxCTQ", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetList", "SEggctIeTcI", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetParameters", "flPcUaXVXcw", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetState", "CKHlRW2E9dA", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortGetStatus", "iRX6GJs9tvE", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortQueryDebug", "-pzYDZozm+M", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dPortSetAttribute", "Yq9bfUQ0uJg", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dReportRegisterHandler", "QfNXBrKZeI0", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dReportUnregisterHandler", "psv2gbihC1A", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dSetGpuRenderer", "yEYXcbAGK14", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAudio3dStrError", "Aacl5qkRU6U", PS4KernelService::succeed, "libSceAudio3d"},
+    {"sceAvPlayerInit", "aS66RI0gGgo", PS4KernelService::avplayer_init, "libSceAvPlayer"},
+    {"sceAvPlayerInitEx", "o9eWRkSL+M4", PS4KernelService::avplayer_init_ex, "libSceAvPlayer"},
+    {"sceNgs2SystemCreate", "koBbCMvOKWw", PS4KernelService::ngs2_system_create, "libSceNgs2"},
+    {"sceNgs2SystemCreateWithAllocator", "mPYgU4oYpuY", PS4KernelService::ngs2_system_create, "libSceNgs2"},
+    {"sceNgs2RackCreate", "cLV4aiT9JpA", PS4KernelService::ngs2_rack_create, "libSceNgs2"},
+    {"sceNgs2RackCreateWithAllocator", "U546k6orxQo", PS4KernelService::ngs2_rack_create, "libSceNgs2"},
+    {"sceNgs2RackGetVoiceHandle", "MwmHz8pAdAo", PS4KernelService::ngs2_voice_handle, "libSceNgs2"},
+    {"sceNgs2SystemQueryBufferSize", "pgFAiLR5qT4", PS4KernelService::ngs2_system_query, "libSceNgs2"},
+    {"sceNgs2RackQueryBufferSize", "0eFLVCfWVds", PS4KernelService::ngs2_rack_query, "libSceNgs2"},
+    {"sceNgs2SystemResetOption", "AQkj7C0f3PY", PS4KernelService::ngs2_reset_option, "libSceNgs2"},
+    {"sceNgs2SystemRender", "i0VnXM-C9fc", PS4KernelService::ngs2_render, "libSceNgs2"},
+    {"sceNgs2VoiceGetState", "-TOuuAQ-buE", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2SystemGetInfo", "vU7TQ62pItw", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2RackGetInfo", "M4LYATRhRUE", PS4KernelService::ngs2_info, "libSceNgs2"},
+    {"sceNgs2VoiceGetStateFlags", "rEh728kXk3w", PS4KernelService::ngs2_state_flags, "libSceNgs2"},
+    {"sceSystemServiceParamGetString", "SsC-m-S9JTA", PS4KernelService::system_param_string, "libSceSystemService"},
+    {"sceAppContentTemporaryDataMount", "7bOLX66Iz-U", PS4KernelService::app_temp_mount1, "libSceAppContent"},
     {"sceUserServiceInitialize", "j3YMu1MVNNo", PS4KernelService::user_initialize, "libSceUserService"},
     {"sceUserServiceTerminate", "bwFjS+bX9mA", PS4KernelService::user_terminate, "libSceUserService"},
     {"sceUserServiceGetInitialUser", "CdWp0oHWGr0", PS4KernelService::user_initial, "libSceUserService"},
     {"sceUserServiceGetLoginUserIdList", "fPhymKNvK-A", PS4KernelService::user_login_list, "libSceUserService"},
     {"sceUserServiceGetEvent", "yH17Q6NWtVg", PS4KernelService::user_event, "libSceUserService"},
     {"sceUserServiceGetUserName", "1xxcMiGu2fo", PS4KernelService::user_name, "libSceUserService"},
+    // GetForegroundUser(userId*): the user the game started with.
+    {"sceUserServiceGetForegroundUser", "eNb53LQJmIM", PS4KernelService::user_initial, "libSceUserService"},
+    {"sceUserServiceGetUserColor", "lUoqwTQu4Go", PS4KernelService::user_color, "libSceUserService"},
     {"sceVideoOutOpen", "Up36PTk687E", PS4KernelService::video_open, "libSceVideoOut"},
     {"sceVideoOutClose", "uquVH4-Du78", PS4KernelService::video_close, "libSceVideoOut"},
     {"sceVideoOutSetBufferAttribute", "i6-sR91Wt-4", PS4KernelService::video_attribute, "libSceVideoOut"},
@@ -415,6 +754,10 @@ constexpr Binding bindings[] = {
     {"sceVideoOutGetEventData", "rWUTcKdkUzQ", PS4KernelService::video_event_data, "libSceVideoOut"},
     {"sceVideoOutGetEventCount", "Mt4QHHkxkOc", PS4KernelService::video_event_count, "libSceVideoOut"},
     {"sceVideoOutGetResolutionStatus", "6kPnj51T62Y", PS4KernelService::video_resolution, "libSceVideoOut"},
+    // Alternate NIDs of the same functions (the Sys variants, and a second vblank-status NID).
+    {"sceVideoOutSysGetResolutionStatus", "8XGijEoThE0", PS4KernelService::video_resolution, "libSceVideoOut"},
+    {"sceVideoOutSysAddVblankEvent", "Ek+VR4lcJQI", PS4KernelService::video_add_vblank, "libSceVideoOut"},
+    {"sceVideoOutGetVblankStatus", "d1AjT2uZJn0", PS4KernelService::video_vblank_status, "libSceVideoOut"},
     // Flips follow the host display; a requested rate changes nothing.
     {"sceVideoOutSetFlipRate", "CBiu4mCE1DA", PS4KernelService::video_flip_rate, "libSceVideoOut"},
     // Memory (shadPS4 kernel/memory.cpp).
@@ -422,6 +765,7 @@ constexpr Binding bindings[] = {
     {"sceKernelAllocateDirectMemory", "rTXw65xmLIA", PS4KernelService::direct_allocate},
     {"sceKernelReleaseDirectMemory", "MBuItvba6z8", PS4KernelService::direct_release},
     {"sceKernelMapDirectMemory", "L-Q3LEjIbgA", PS4KernelService::direct_map},
+    {"sceKernelMapDirectMemory2", "BQQniolj9tQ", PS4KernelService::direct_map2},
     {"sceKernelMapNamedFlexibleMemory", "mL8NDH86iQI", PS4KernelService::flexible_map},
     {"sceKernelMapFlexibleMemory", "IWIBBdTHit4", PS4KernelService::flexible_map_unnamed},
     {"sceKernelReleaseFlexibleMemory", "teiItL2boFw", PS4KernelService::flexible_release},
@@ -445,6 +789,7 @@ constexpr Binding bindings[] = {
      false, false, 0, nullptr, 0, "libSceLibcInternal"},
     {"sceSystemServiceParamGetInt", "fZo48un7LK4", PS4KernelService::system_param_int, "libSceSystemService"},
     {"sceSystemServiceGetStatus", "rPo6tV8D9bM", PS4KernelService::system_status, "libSceSystemService"},
+    {"sceSystemServiceLoadExec", "JoBqSQt1yyA", PS4KernelService::load_exec, "libSceSystemService", false, true},
     {"sceSystemServiceReceiveEvent", "656LMQSrg6U", PS4KernelService::system_event, "libSceSystemService"},
     {"sceSystemServiceHideSplashScreen", "Vo5V8KAwCmk", PS4KernelService::succeed, "libSceSystemService"},
     // Save data (shadPS4 libraries/save_data): one directory at a time.
@@ -464,9 +809,33 @@ constexpr Binding bindings[] = {
     {"sceSaveDataSetupSaveDataMemory", "v7AAAMo0Lz4", PS4KernelService::save_memory_setup, "libSceSaveData"},
     {"sceSaveDataGetSaveDataMemory", "7Bt5pBC-Aco", PS4KernelService::save_memory_get, "libSceSaveData"},
     {"sceSaveDataSetSaveDataMemory", "h3YURzXGSVQ", PS4KernelService::save_memory_set, "libSceSaveData"},
+    {"sceAjmInitialize", "dl+4eHSzUu4", PS4KernelService::ajm_initialize, "libSceAjm"},
+    {"sceAjmFinalize", "MHur6qCsUus", PS4KernelService::ajm_finalize, "libSceAjm"},
+    {"sceAjmModuleRegister", "Q3dyFuwGn64", PS4KernelService::ajm_module_register, "libSceAjm"},
+    {"sceAjmModuleUnregister", "Wi7DtlLV+KI", PS4KernelService::ajm_module_unregister, "libSceAjm"},
+    {"sceAjmInstanceCreate", "AxoDrINp4J8", PS4KernelService::ajm_instance_create, "libSceAjm"},
+    {"sceAjmInstanceDestroy", "RbLbuKv8zho", PS4KernelService::ajm_instance_destroy, "libSceAjm"},
+    {"sceAjmBatchJobControlBufferRa", "dmDybN--Fn8", PS4KernelService::ajm_job_control, "libSceAjm"},
+    {"sceAjmBatchJobRunBufferRa", "ElslOCpOIns", PS4KernelService::ajm_job_run, "libSceAjm"},
+    {"sceAjmBatchStartBuffer", "fFFkk0xfGWs", PS4KernelService::ajm_batch_start, "libSceAjm"},
+    {"sceAjmBatchWait", "-qLsfDAywIY", PS4KernelService::ajm_batch_wait, "libSceAjm"},
+    {"sceAjmBatchJobRunSplitBufferRa", "7jdAXK+2fMo", PS4KernelService::ajm_job_split, "libSceAjm"},
+    {"sceAjmBatchJobInlineBuffer", "stlghnic3Jc", PS4KernelService::ajm_job_inline, "libSceAjm"},
+    {"sceAjmInstanceCodecType", "diXjQNiMu-s", PS4KernelService::ajm_codec_type, "libSceAjm"},
+    {"sceAjmDecMp3ParseFrame", "eDFeTyi+G3Y", PS4KernelService::ajm_mp3_parse, "libSceAjm"},
+    // Batches run at once: nothing to cancel; AJM sees all of guest memory.
+    {"sceAjmBatchCancel", "NVDXiUesSbA", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmBatchErrorDump", "WfAiBW8Wcek", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmMemoryRegister", "bkRHEYG6lEM", PS4KernelService::succeed, "libSceAjm"},
+    {"sceAjmMemoryUnregister", "pIpGiaYkHkM", PS4KernelService::succeed, "libSceAjm"},
+    {"sceSaveDataSetupSaveDataMemory2", "oQySEUfgXRA", PS4KernelService::save_memory_setup2, "libSceSaveData"},
+    {"sceSaveDataGetSaveDataMemory2", "QwOO7vegnV8", PS4KernelService::save_memory_get2, "libSceSaveData"},
+    {"sceSaveDataSetSaveDataMemory2", "cduy9v4YmT4", PS4KernelService::save_memory_set2, "libSceSaveData"},
     {"sceSaveDataInitialize", "ZkZhskCPXFw", PS4KernelService::save_init, "libSceSaveData"},
     {"sceSaveDataInitialize2", "l1NmDeDpNGU", PS4KernelService::save_init, "libSceSaveData"},
     {"sceSaveDataGetEventResult", "j8xKtiFj0SY", PS4KernelService::save_event, "libSceSaveData"},
+    {"sceSaveDataCheckBackupData", "RQOqDbk3bSU", PS4KernelService::save_no_backup, "libSceSaveData"},
+    {"sceSaveDataRestoreBackupData", "lU9YRFsgwSU", PS4KernelService::save_no_backup, "libSceSaveData"},
     {"sceSaveDataRegisterEventCallback", "hsKd5c21sQc", PS4KernelService::succeed, "libSceSaveData"},
     {"sceSaveDataGetProgress", "ANmSWUiyyGQ", PS4KernelService::save_progress, "libSceSaveData"},
     {"sceSaveDataClearProgress", "Wz-4JZfeO9g", PS4KernelService::succeed, "libSceSaveData"},
@@ -474,6 +843,8 @@ constexpr Binding bindings[] = {
     {"sceSaveDataDialogInitialize", "s9e3+YpRnzw", PS4KernelService::save_dialog_init, "libSceSaveDataDialog"},
     {"sceSaveDataDialogOpen", "4tPhsP6FpDI", PS4KernelService::save_dialog_open, "libSceSaveDataDialog"},
     {"sceSaveDataDialogUpdateStatus", "KK3Bdg1RWK0", PS4KernelService::save_dialog_update, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogGetStatus", "ERKzksauAJA", PS4KernelService::save_dialog_update, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogIsReadyToDisplay", "en7gNVnh878", PS4KernelService::answer_true, "libSceSaveDataDialog"},
     {"sceSaveDataDialogGetResult", "yEiJ-qqr6Cg", PS4KernelService::save_dialog_result, "libSceSaveDataDialog"},
     {"sceSaveDataDialogTerminate", "YuH2FA7azqQ", PS4KernelService::save_dialog_term, "libSceSaveDataDialog"},
     // PSN: always signed out, so games take their offline path (shadPS4 np_manager).
@@ -486,6 +857,25 @@ constexpr Binding bindings[] = {
     {"sceNpCheckNpAvailabilityA", "8Z2Jc5GvGDI", PS4KernelService::np_signed_out, "libSceNpManager"},
     {"sceNpCheckPlus", "r6MyYJkryz8", PS4KernelService::np_signed_out, "libSceNpManager"},
     {"sceNpCreateRequest", "GpLQDNKICac", PS4KernelService::np_create_request, "libSceNpManager"},
+    // The account is signed out: what needs it answers so, its outputs untouched.
+    {"sceNpCheckNpReachability", "KfGZg2y73oM", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountCountry", "Ghz9iWDUtC4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountCountryA", "JT+t00a3TxA", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountDateOfBirth", "8VBTeRf1ZwI", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountDateOfBirthA", "q3M7XzBKC3s", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountLanguage", "KZ1Mj9yEGYc", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetAccountLanguageA", "TPMbgIxvog0", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetParentalControlInfo", "ilwLM4zOmu4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetNpReachabilityState", "e-ZuhGEoeC4", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpHasSignedUp", "Oad3rvY-NJQ", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpIsPlusMember", "Ybu6AxV6S0o", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetUserIdByAccountId", "VgYczPGB5ss", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetUserIdByOnlineId", "F6E4ycq9Dbg", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetGamePresenceStatus", "IPb1hd1wAGc", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpGetGamePresenceStatusA", "oPO9U42YpgI", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpPollAsync", "uqcPJLWL08M", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpWaitAsync", "jyi5p9XWUSs", PS4KernelService::np_signed_out, "libSceNpManager"},
+    {"sceNpCreateAsyncRequest", "eiqMCt9UshI", PS4KernelService::np_create_request, "libSceNpManager"},
     {"sceNpDeleteRequest", "S7QTn72PrDw", PS4KernelService::succeed, "libSceNpManager"},
     // Application content: the add-ons the host lists, a full (not trial) game, /temp0.
     {"sceAppContentInitialize", "R9lA82OraNs", PS4KernelService::app_init, "libSceAppContent", false, false, 0, nullptr, 0, "libSceAppContentUtil"},
@@ -515,6 +905,10 @@ constexpr Binding bindings[] = {
     {"sceNpTrophyGetGameInfo", "YYP3f2W09og", PS4KernelService::trophy_game_info, "libSceNpTrophy"},
     {"sceNpTrophyGetGroupInfo", "wTUwGfspKic", PS4KernelService::trophy_group_info, "libSceNpTrophy"},
     {"sceNpTrophyGetTrophyInfo", "qqUVGDgQBm0", PS4KernelService::trophy_group_info, "libSceNpTrophy"},
+    // No trophy icons (the trophy pack is not read): as a title without them.
+    {"sceNpTrophyGetGameIcon", "HLwz1fRIycA", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
+    {"sceNpTrophyGetGroupIcon", "w4uMPmErD4I", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
+    {"sceNpTrophyGetTrophyIcon", "eBL+l6HG9xk", PS4KernelService::trophy_no_icon, "libSceNpTrophy"},
     {"sceNpTrophyGetTrophyUnlockState", "LHuSmO3SLd8", PS4KernelService::trophy_unlock_state, "libSceNpTrophy"},
     {"sceNpTrophyDestroyContext", "E1Wrwd07Lr8", PS4KernelService::succeed, "libSceNpTrophy"},
     {"sceNpTrophyDestroyHandle", "GNcF4oidY0Y", PS4KernelService::succeed, "libSceNpTrophy"},
@@ -522,6 +916,37 @@ constexpr Binding bindings[] = {
     {"sceNpTrophyShowTrophyList", "d9jpdPz5f-8", PS4KernelService::succeed, "libSceNpTrophy"},
     {"sceNpTrophyCaptureScreenshot", "cqGkYAN-gRw", PS4KernelService::succeed, "libSceNpTrophy"},
     {"sceRtcGetTime_t", "BtqmpTRXHgk", PS4KernelService::rtc_time_t, "libSceRtc"},
+    {"sceRtcTickAddTicks", "AqVMssr52Rc", PS4KernelService::rtc_add_micro, "libSceRtc"},
+    {"sceRtcTickAddMicroseconds", "XPIiw58C+GM", PS4KernelService::rtc_add_micro, "libSceRtc"},
+    {"sceRtcTickAddSeconds", "07O525HgICs", PS4KernelService::rtc_add_seconds, "libSceRtc"},
+    {"sceRtcTickAddMinutes", "mn-tf4QiFzk", PS4KernelService::rtc_add_minutes, "libSceRtc"},
+    {"sceRtcTickAddHours", "MDc5cd8HfCA", PS4KernelService::rtc_add_hours, "libSceRtc"},
+    {"sceRtcTickAddDays", "NR1J0N7L2xY", PS4KernelService::rtc_add_days, "libSceRtc"},
+    {"sceRtcTickAddWeeks", "gI4t194c2W8", PS4KernelService::rtc_add_weeks, "libSceRtc"},
+    {"sceRtcTickAddMonths", "CL6y9q-XbuQ", PS4KernelService::rtc_add_months, "libSceRtc"},
+    {"sceRtcTickAddYears", "-5y2uJ62qS8", PS4KernelService::rtc_add_years, "libSceRtc"},
+    {"sceRtcCompareTick", "fNaZ4DbzHAE", PS4KernelService::rtc_compare, "libSceRtc"},
+    {"sceRtcCheckValid", "lPEBYdVX0XQ", PS4KernelService::rtc_check_valid, "libSceRtc"},
+    {"sceRtcGetDayOfWeek", "CyIK-i4XdgQ", PS4KernelService::rtc_day_of_week, "libSceRtc"},
+    {"sceRtcGetDaysInMonth", "3O7Ln8AqJ1o", PS4KernelService::rtc_days_in_month, "libSceRtc"},
+    {"sceRtcIsLeapYear", "Ug8pCwQvh0c", PS4KernelService::rtc_leap_year, "libSceRtc"},
+    {"sceRtcConvertLocalTimeToUtc", "8Yr143yEnRo", PS4KernelService::rtc_local_to_utc, "libSceRtc"},
+    {"sceRtcSetTime_t", "bDEVVP4bTjQ", PS4KernelService::rtc_set_time_t, "libSceRtc"},
+    {"sceRtcGetWin32FileTime", "jfRO0uTjtzA", PS4KernelService::rtc_get_filetime, "libSceRtc"},
+    {"sceRtcSetWin32FileTime", "n5JiAJXsbcs", PS4KernelService::rtc_set_filetime, "libSceRtc"},
+    {"sceRtcFormatRFC3339", "WJ3rqFwymew", PS4KernelService::rtc_format_3339, "libSceRtc"},
+    {"sceRtcFormatRFC3339Precise", "lja0nNPWojg", PS4KernelService::rtc_format_3339, "libSceRtc"},
+    {"sceRtcFormatRFC3339LocalTime", "DwuHIlLGW8I", PS4KernelService::rtc_format_3339_local, "libSceRtc"},
+    {"sceRtcFormatRFC3339PreciseLocalTime", "tOZ6fwwHZOA", PS4KernelService::rtc_format_3339_local, "libSceRtc"},
+    {"sceRtcFormatRFC2822", "eiuobaF-hK4", PS4KernelService::rtc_format_2822, "libSceRtc"},
+    {"sceRtcFormatRFC2822LocalTime", "AxHBk3eat04", PS4KernelService::rtc_format_2822_local, "libSceRtc"},
+    {"sceRtcGetDosTime", "E7AR4o7Ny7E", PS4KernelService::rtc_get_dos, "libSceRtc"},
+    {"sceRtcSetDosTime", "aYPCd1cChyg", PS4KernelService::rtc_set_dos, "libSceRtc"},
+    {"sceRtcParseRFC3339", "99bMGglFW3I", PS4KernelService::rtc_parse_3339, "libSceRtc"},
+    {"sceRtcParseDateTime", "NxEI1KByvCI", PS4KernelService::rtc_parse_any, "libSceRtc"},
+    {"sceRtcGetCurrentRawNetworkTick", "HWxHOdbM-Pg", PS4KernelService::rtc_current_tick, "libSceRtc"},
+    {"sceRtcGetCurrentAdNetworkTick", "LN3Zcb72Q0c", PS4KernelService::rtc_current_tick, "libSceRtc"},
+    {"sceRtcGetCurrentDebugNetworkTick", "Ot1DE3gif84", PS4KernelService::rtc_current_tick, "libSceRtc"},
     {"sceCoredumpRegisterCoredumpHandler", "8zLSfEfW5AU", PS4KernelService::succeed, "libSceCoredump", false, false, 0, nullptr, 0, "libkernel"},
     // Message and error dialogs have no screen: they finish at once, answered
     // OK/Yes, so a game waiting for FINISHED goes on.
@@ -532,6 +957,35 @@ constexpr Binding bindings[] = {
     {"sceMsgDialogGetResult", "Lr8ovHH9l6A", PS4KernelService::msg_result, "libSceMsgDialog"},
     {"sceMsgDialogClose", "HTrcDKlFKuM", PS4KernelService::msg_close, "libSceMsgDialog"},
     {"sceMsgDialogTerminate", "ePw-kqZmelo", PS4KernelService::msg_term, "libSceMsgDialog"},
+    // Touch pad gestures: no recognizer events (CoD updates and polls them
+    // every frame). Invitation and profile dialogs are never running (status 0).
+    {"sceSystemGestureOpen", "qpo-mEOwje0", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceSystemGestureInitializePrimitiveTouchRecognizer", "3pcAvmwKCvM", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceSystemGestureCreateTouchRecognizer", "FWF8zkhr854", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceSystemGestureUpdatePrimitiveTouchRecognizer", "GgFMb22sbbI", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceSystemGestureUpdateTouchRecognizer", "j4h82CQWENo", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceSystemGestureGetTouchEventsCount", "h8uongcBNVs", PS4KernelService::succeed, "libSceSystemGesture"},
+    {"sceInvitationDialogUpdateStatus", "9+g9iOq+7kg", PS4KernelService::succeed, "libSceInvitationDialog"},
+    {"sceNpProfileDialogUpdateStatus", "haVZE9FgKqE", PS4KernelService::succeed, "libSceNpProfileDialog"},
+    // Space for temporary and download data (CoD asks at boot; unanswered,
+    // it read whatever the stack held): 4 GiB.
+    {"sceAppContentTemporaryDataGetAvailableSpaceKb", "SaKib2Ug0yI", PS4KernelService::app_content_space, "libSceAppContent", false, false, 0, nullptr, 0, "libSceAppContentUtil"},
+    {"sceAppContentDownloadDataGetAvailableSpaceKb", "Gl6w5i0JokY", PS4KernelService::app_content_space, "libSceAppContent", false, false, 0, nullptr, 0, "libSceAppContentUtil"},
+    // A fixed, locally administered MAC address, and its text form.
+    {"sceNetGetMacAddress", "6Oc0bLsIYe0", PS4KernelService::net_mac_address, "libSceNet"},
+    {"sceNetEtherNtostr", "v6M4txecCuo", PS4KernelService::net_ether_ntostr, "libSceNet"},
+    // Online and sharing services that only need to start: no effect here.
+    {"sceGameLiveStreamingInitialize", "kvYEw2lBndk", PS4KernelService::succeed, "libSceGameLiveStreaming"},
+    {"sceGameLiveStreamingEnableLiveStreaming", "dWM80AX39o4", PS4KernelService::succeed, "libSceGameLiveStreaming"},
+    {"scePlayGoPrefetch", "-Q1-u1a7p0g", PS4KernelService::succeed, "libScePlayGo"},
+    {"sceContentExportInit", "FzEWeYnAFlI", PS4KernelService::succeed, "libSceContentExport"},
+    {"sceNpPartyInitialize", "lhYCTQmBkds", PS4KernelService::succeed, "libSceNpParty"},
+    // Call of Duty: Modern Warfare Remastered reads its party members once at start.
+    {"sceNpPartyGetMembers", "T2UOKf00ZN0", PS4KernelService::np_party_members, "libSceNpParty"},
+    {"sceNpPartyGetState", "aEzKdJzATZ0", PS4KernelService::np_party_state, "libSceNpParty"},
+    {"sceNpPartyRegisterHandler", "kA88gbv71ao", PS4KernelService::succeed, "libSceNpParty"},
+    {"sceSharePlayInitialize", "isruqthpYcw", PS4KernelService::succeed, "libSceSharePlay"},
+    {"sceSharePlaySetProhibition", "co2NCj--pnc", PS4KernelService::succeed, "libSceSharePlay"},
     {"sceErrorDialogInitialize", "I88KChlynSs", PS4KernelService::error_init, "libSceErrorDialog"},
     {"sceErrorDialogOpen", "M2ZF-ClLhgY", PS4KernelService::error_open, "libSceErrorDialog"},
     {"sceErrorDialogUpdateStatus", "WWiGuh9XfgQ", PS4KernelService::error_status, "libSceErrorDialog"},
@@ -544,6 +998,14 @@ constexpr Binding bindings[] = {
     {"sceNetCtlGetInfo", "obuxdTiwkF8", PS4KernelService::netctl_info, "libSceNetCtl"},
     {"sceNetCtlRegisterCallback", "UJ+Z7Q+4ck0", PS4KernelService::netctl_callback, "libSceNetCtl"},
     {"sceNetCtlCheckCallback", "iQw3iQPhvUQ", PS4KernelService::succeed, "libSceNetCtl"},
+    // IPv6 variants: disconnected too.
+    {"sceNetCtlGetStateV6", "+lxqIKeU9UY", PS4KernelService::netctl_state, "libSceNetCtl"},
+    {"sceNetCtlGetInfoV6", "Jy1EO5GdlcM", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlGetResultV6", "H5yARg37U5g", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlGetNatInfo", "JO4yuTuMoKI", PS4KernelService::netctl_info, "libSceNetCtl"},
+    {"sceNetCtlRegisterCallbackV6", "1NE9OWdBIww", PS4KernelService::netctl_callback, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallback", "Rqm2OnZMCz0", PS4KernelService::succeed, "libSceNetCtl"},
+    {"sceNetCtlUnregisterCallbackV6", "hIUVeUNxAwc", PS4KernelService::succeed, "libSceNetCtl"},
     {"sceNetInit", "Nlev7Lg8k3A", PS4KernelService::succeed, "libSceNet"},
     {"sceNetPoolCreate", "dgJBaeJnGpo", PS4KernelService::net_pool, "libSceNet"},
     // PlayGo: every chunk is installed and local, nothing is left to download.
@@ -571,6 +1033,17 @@ constexpr Binding bindings[] = {
     {"sceAudioOutOutput", "QOQtbeDqsT4", PS4KernelService::audio_output, "libSceAudioOut"},
     {"sceAudioOutOutputs", "w3PdaSTSwGE", PS4KernelService::audio_outputs, "libSceAudioOut"},
     {"sceAudioOutGetPortState", "GrQ9s4IrNaQ", PS4KernelService::audio_port_state, "libSceAudioOut"},
+    {"sceAudioOutGetLastOutputTime", "Ptlts326pds", PS4KernelService::audio_last_time, "libSceAudioOut"},
+    {"sceAudioOutGetSystemState", "R5hemoKKID8", PS4KernelService::audio_system_state, "libSceAudioOut"},
+    // libSceMouse / libSceKeyboard: no mouse or keyboard is connected.
+    {"sceMouseInit", "Qs0wWulgl7U", PS4KernelService::succeed, "libSceMouse"},
+    {"sceMouseOpen", "RaqxZIf6DvE", PS4KernelService::mouse_open, "libSceMouse"},
+    {"sceMouseRead", "x8qnXqh-tiM", PS4KernelService::mouse_read, "libSceMouse"},
+    {"sceMouseClose", "cAnT0Rw-IwU", PS4KernelService::mouse_close, "libSceMouse"},
+    {"sceKeyboardInit", "wadT3QBCGY0", PS4KernelService::succeed, "libSceKeyboard"},
+    {"sceKeyboardOpen", "HJ+KnEHcaxI", PS4KernelService::keyboard_open, "libSceKeyboard"},
+    {"sceKeyboardReadState", "6HpE68bzX6M", PS4KernelService::keyboard_read, "libSceKeyboard"},
+    {"sceKeyboardClose", "0LWei+c7RNc", PS4KernelService::succeed, "libSceKeyboard"},
     {"sceAudioOutSetVolume", "b+uAV89IlxE", PS4KernelService::succeed, "libSceAudioOut"},
     {"msync", "tZY4+SZNFhA", PS4KernelService::succeed, "libkernel", true},
     {"sceKernelMlock", "3k6kx-zOOSQ", PS4KernelService::succeed},
@@ -592,6 +1065,16 @@ constexpr Binding bindings[] = {
     {"scePthreadGetname", "How7B8Oet6k", PS4KernelService::thread_getname},
     // Imported by the libc games ship (Orbis error codes).
     {"scePthreadAttrGetschedparam", "FXPWHNk8Of0", PS4KernelService::attr_getschedparam},
+    // Thread priorities are not applied (CoD reads and sets its threads'): the
+    // default policy and priority are reported, a new one accepted.
+    {"scePthreadGetschedparam", "P41kTWUS3EI", PS4KernelService::thread_getschedparam},
+    {"scePthreadSetschedparam", "oIRFTjoILbg", PS4KernelService::succeed},
+    // Hardware tuning and video output colour settings, without effect here.
+    {"sceKernelSetFsstParam", "VjBtg5Btl94", PS4KernelService::succeed},
+    {"sceKernelSetPrtAperture", "BohYr-F7-is", PS4KernelService::succeed},
+    {"sceKernelSetGPO", "ca7v6Cxulzs", PS4KernelService::succeed},
+    {"sceVideoOutColorSettingsSetGamma_", "DYhhWbJSeRg", PS4KernelService::succeed, "libSceVideoOut"},
+    {"sceVideoOutAdjustColor_", "pv9CI5VC+R0", PS4KernelService::succeed, "libSceVideoOut"},
     {"scePthreadMutexReltimedlockNp", "IafI2PxcPnQ", PS4KernelService::mutex_reltimedlock},
     {"pthread_getname_np", "9HzfhdtESio", PS4KernelService::thread_getname, "libkernel", true},
     // libSceLibcInternal (see internal_memcpy_code).
@@ -616,6 +1099,24 @@ constexpr Binding bindings[] = {
     {"internal_strncpy_s", "YNzNkJzYqEg", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_strncpy_s_code, sizeof(internal_strncpy_s_code)},
     {"internal_tan", "T7uyNqP7vQA", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_tan_code, sizeof(internal_tan_code)},
     {"internal_tanf", "ZE6RNL+eLbk", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_tanf_code, sizeof(internal_tanf_code)},
+    {"internal_sin", "H8ya2H00jbI", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_sin_code, sizeof(internal_sin_code)},
+    {"internal_exp", "NVadfnzQhHQ", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_exp_code, sizeof(internal_exp_code)},
+    {"internal_exp2", "dnaeGXbjP6E", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_exp2_code, sizeof(internal_exp2_code)},
+    {"internal_log", "rtV7-jWC6Yg", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_log_code, sizeof(internal_log_code)},
+    {"internal_log10", "WuMbPBKN1TU", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_log10_code, sizeof(internal_log10_code)},
+    {"internal_atan2", "HUbZmOnT-Dg", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_atan2_code, sizeof(internal_atan2_code)},
+    {"internal_asin", "7Ly52zaL44Q", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_asin_code, sizeof(internal_asin_code)},
+    {"internal_acos", "JBcgYuW8lPU", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_acos_code, sizeof(internal_acos_code)},
+    {"internal_sincos", "jMB7EFyu30Y", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_sincos_code, sizeof(internal_sincos_code)},
+    {"internal_pow", "9LCjpWyQ5Zc", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_pow_code, sizeof(internal_pow_code)},
+    {"internal_acosf", "QI-x0SL8jhw", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_acosf_code, sizeof(internal_acosf_code)},
+    {"internal_asinf", "GZWjF-YIFFk", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_asinf_code, sizeof(internal_asinf_code)},
+    {"internal_exp2f", "wuAQt-j+p4o", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_exp2f_code, sizeof(internal_exp2f_code)},
+    {"internal_log10f", "lhpd6Wk6ccs", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_log10f_code, sizeof(internal_log10f_code)},
+    {"internal_powf", "1D0H2KNjshE", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_powf_code, sizeof(internal_powf_code)},
+    {"internal_strcat", "Ls4tzzhimqQ", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_strcat_code, sizeof(internal_strcat_code)},
+    {"internal_strchr", "ob5xAW4ln-0", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_strchr_code, sizeof(internal_strchr_code)},
+    {"internal_strcpy_s", "5Xa2ACNECdo", PS4KernelService::succeed, "libSceLibcInternal", false, false, 0, internal_strcpy_s_code, sizeof(internal_strcpy_s_code)},
     // libc start-up (Crash Bandicoot 4): thread exit handlers and sanitizer
     // replacement tables, none here.
     {"_sceKernelSetThreadAtexitCount", "pB-yGZ2nQ9o", PS4KernelService::succeed},
@@ -650,10 +1151,23 @@ constexpr Binding bindings[] = {
     {"sceKernelAioSubmitReadCommands", "HgX7+AORI58", PS4KernelService::aio_read},
     {"sceKernelAioSubmitWriteCommands", "XQ8C8y+de+E", PS4KernelService::aio_write},
     {"sceKernelAioWaitRequest", "KOF-oJbQVvc", PS4KernelService::aio_wait},
+    // Requests complete on submission (aio_read): polls, waits and cancels find them done.
+    {"sceKernelAioPollRequest", "2pOuoWoCxdk", PS4KernelService::aio_wait},
+    {"sceKernelAioCancelRequest", "fR521KIGgb8", PS4KernelService::aio_wait},
+    {"sceKernelAioPollRequests", "o7O4z3jwKzo", PS4KernelService::aio_states},
+    {"sceKernelAioWaitRequests", "lgK+oIWkJyA", PS4KernelService::aio_states},
+    {"sceKernelAioCancelRequests", "3Lca1XBrQdY", PS4KernelService::aio_states},
+    {"sceKernelAioDeleteRequests", "Ft3EtsZzAoY", PS4KernelService::succeed},
+    {"sceKernelAioSetParam", "9WK-vhNXimw", PS4KernelService::succeed},
+    {"sceKernelAioSubmitReadCommandsMultiple", "lXT0m3P-vs4", PS4KernelService::aio_read_multiple},
+    {"sceKernelAioSubmitWriteCommandsMultiple", "xT3Cpz0yh6Y", PS4KernelService::aio_write_multiple},
     {"sceKernelMemoryPoolReserve", "pU-QydtGcGY", PS4KernelService::pool_reserve},
     {"sceKernelMemoryPoolCommit", "Vzl66WmfLvk", PS4KernelService::pool_commit},
     {"sceKernelMemoryPoolDecommit", "LXo1tpFqJGs", PS4KernelService::pool_decommit},
     {"sceKernelMemoryPoolExpand", "qCSfqDILlns", PS4KernelService::pool_expand},
+    {"sceKernelMemoryPoolBatch", "YN878uKRBbE", PS4KernelService::pool_batch},
+    {"kqueue", "nh2IFMgKTv8", PS4KernelService::posix_kqueue, "libkernel", true},
+    {"kevent", "RW-GEfpnsqg", PS4KernelService::posix_kevent, "libkernel", true},
     // No network: every socket call fails as if the protocol were unsupported.
     {"accept", "3e+4Iv7IJ8U", PS4KernelService::net_unavailable, "libkernel", true},
     {"bind", "KuOmgKoqCdY", PS4KernelService::net_unavailable, "libkernel", true},
@@ -674,6 +1188,9 @@ constexpr Binding bindings[] = {
     {"sceVideoOutConfigureOutputMode_", "N1bEoJ4SRw4", PS4KernelService::succeed, "libSceVideoOut"},
     {"sceVideoOutModeSetAny_", "pjkDsgxli6c", PS4KernelService::succeed, "libSceVideoOut"},
     {"sceVideoOutSetWindowModeMargins", "MTxxrOCeSig", PS4KernelService::succeed, "libSceVideoOut"},
+    {"scePadDeviceClassGetExtendedInformation", "AcslpN1jHR8", PS4KernelService::pad_class_information, "libScePad"},
+    {"scePadGetExtControllerInformation", "hGbf2QTBmqc", PS4KernelService::pad_ext_information, "libScePad"},
+    {"sceRemoteplayGetConnectionStatus", "g3PNjYKWqnQ", PS4KernelService::remoteplay_status, "libSceRemoteplay"},
     {"scePadSetLightBar", "RR4novUEENY", PS4KernelService::succeed, "libScePad"},
     {"scePadResetLightBar", "DscD1i9HX1w", PS4KernelService::succeed, "libScePad"},
     {"scePadSetVibration", "yFVnOdGxvZY", PS4KernelService::succeed, "libScePad"},
@@ -702,6 +1219,163 @@ constexpr Binding bindings[] = {
     {"madvise", "Jahsnh4KKkg", PS4KernelService::succeed, "libkernel", true},
     {"flock", "9eMlfusH4sU", PS4KernelService::succeed, "libkernel", true},
     {"fcntl", "8nY19bKoiZk", PS4KernelService::succeed, "libkernel", true},
+    // Timed locks and attribute calls (pthread_* names return errno values).
+    {"pthread_mutex_timedlock", "Io9+nTKXZtA", PS4KernelService::mutex_timedlock_abs},
+    {"pthread_rwlock_timedrdlock", "lb8lnYo-o7k", PS4KernelService::rwlock_rd_abs},
+    {"pthread_rwlock_timedwrlock", "9zklzAl9CGM", PS4KernelService::rwlock_wr_abs},
+    // The reltimed ones take microseconds (u32); the sce names return Orbis codes.
+    {"pthread_rwlock_reltimedrdlock_np", "dYv-+If2GPk", PS4KernelService::rwlock_rd_us},
+    {"pthread_rwlock_reltimedwrlock_np", "RRnSj8h8VR4", PS4KernelService::rwlock_wr_us},
+    {"scePthreadRwlockTimedrdlock", "iPtZRWICjrM", PS4KernelService::rwlock_rd_us},
+    {"scePthreadRwlockTimedwrlock", "adh--6nIqTk", PS4KernelService::rwlock_wr_us},
+    {"pthread_rwlockattr_init", "xFebsA4YsFI", PS4KernelService::succeed},
+    {"pthread_rwlockattr_destroy", "qsdmgXjqSgk", PS4KernelService::succeed},
+    {"pthread_rwlockattr_settype_np", "8NuOHiTr1Vw", PS4KernelService::succeed},
+    {"pthread_rwlockattr_gettype_np", "l+bG5fsYkhg", PS4KernelService::out_zero},
+    {"pthread_rwlockattr_setpshared", "OuKg+kRDD7U", PS4KernelService::succeed},
+    {"pthread_rwlockattr_getpshared", "VqEMuCv-qHY", PS4KernelService::out_zero},
+    {"scePthreadRwlockattrInit", "yOfGg-I1ZII", PS4KernelService::succeed},
+    {"scePthreadRwlockattrDestroy", "i2ifZ3fS2fo", PS4KernelService::succeed},
+    {"scePthreadRwlockattrSettype", "h-OifiouBd8", PS4KernelService::succeed},
+    {"scePthreadRwlockattrGettype", "Kyls1ChFyrc", PS4KernelService::out_zero},
+    {"pthread_attr_setstack", "-SrbXpGR1f0", PS4KernelService::attr_setstack},
+    {"pthread_attr_getstack", "vQm4fDEsWi8", PS4KernelService::attr_getstack},
+    {"pthread_attr_getguardsize", "JNkVVsVDmOk", PS4KernelService::attr_getguardsize},
+    {"scePthreadAttrGetguardsize", "txHtngJ+eyc", PS4KernelService::attr_getguardsize},
+    {"pthread_attr_getschedpolicy", "RtLRV-pBTTY", PS4KernelService::attr_getpolicy},
+    {"scePthreadAttrGetschedpolicy", "NMyIQ9WgWbU", PS4KernelService::attr_getpolicy},
+    {"pthread_attr_getinheritsched", "oLjPqUKhzes", PS4KernelService::attr_getinherit},
+    {"scePthreadAttrGetinheritsched", "lpMP8HhkBbg", PS4KernelService::attr_getinherit},
+    {"pthread_attr_getschedparam", "qlk9pSLsUmM", PS4KernelService::attr_getschedparam},
+    {"pthread_attr_getscope", "e2G+cdEkOmU", PS4KernelService::out_zero},
+    {"pthread_attr_getstackaddr", "DxmIMUQ-wXY", PS4KernelService::out_zero},
+    {"scePthreadAttrGetstackaddr", "Ru36fiTtJzA", PS4KernelService::out_zero},
+    {"pthread_attr_setschedpolicy", "JarMIy8kKEY", PS4KernelService::succeed},
+    {"pthread_attr_setscope", "xesmlSI-KCI", PS4KernelService::succeed},
+    {"pthread_attr_setstackaddr", "suCrEbr0xIQ", PS4KernelService::succeed},
+    {"scePthreadAttrSetstackaddr", "F+yfmduIBB8", PS4KernelService::succeed},
+    {"scePthreadAttrSetcreatesuspend", "GZSR0Ooae9Q", PS4KernelService::succeed},
+    {"pthread_attr_get_np", "Ucsu-OK+els", PS4KernelService::attr_get_np},
+    {"pthread_mutexattr_getprotocol", "yDaWxUE50s0", PS4KernelService::out_zero},
+    {"scePthreadMutexattrGetprotocol", "GoTmFeui+hQ", PS4KernelService::out_zero},
+    {"pthread_mutexattr_getpshared", "PmL-TwKUzXI", PS4KernelService::out_zero},
+    {"pthread_mutexattr_setpshared", "EXv3ztGqtDM", PS4KernelService::succeed},
+    {"scePthreadMutexattrSetpshared", "mxKx9bxXF2I", PS4KernelService::succeed},
+    {"pthread_mutexattr_setprioceiling", "ZLvf6lVAc4M", PS4KernelService::succeed},
+    {"scePthreadMutexattrSetprioceiling", "532IaQguwMg", PS4KernelService::succeed},
+    {"pthread_mutexattr_getprioceiling", "+m8+quqOwhM", PS4KernelService::out_zero},
+    {"scePthreadMutexattrGetprioceiling", "SgjMpyH9Z9I", PS4KernelService::out_zero},
+    {"pthread_condattr_getclock", "cTDYxTUNPhM", PS4KernelService::out_zero},
+    {"pthread_condattr_getpshared", "h0qUqSuOmC8", PS4KernelService::out_zero},
+    {"pthread_condattr_setpshared", "3BpP850hBT4", PS4KernelService::succeed},
+    {"scePthreadCondattrInit", "m5-2bsNfv7s", PS4KernelService::succeed},
+    {"scePthreadCondattrDestroy", "waPcxYiR3WA", PS4KernelService::succeed},
+    // The other POSIX names of the file calls (also imported from libScePosix):
+    // without them a game's mkdir or unlink "succeeded" without doing anything.
+    {"_open", "6c3rCVE-fTU", PS4KernelService::open, "libkernel", true},
+    {"_close", "NNtFaKJbPt0", PS4KernelService::close, "libkernel", true},
+    {"_fcntl", "t0fXUzq61Z4", PS4KernelService::succeed, "libkernel", true},
+    {"pread", "ezv-RSBNKqI", PS4KernelService::pread, "libkernel", true},
+    {"pwrite", "C2kJ-byS5rM", PS4KernelService::pwrite, "libkernel", true},
+    {"readv", "I7ImcLds-uU", PS4KernelService::readv, "libkernel", true},
+    {"_readv", "+WRlkKjZvag", PS4KernelService::readv, "libkernel", true},
+    {"writev", "Z2aKdxzS4KE", PS4KernelService::writev, "libkernel", true},
+    {"_writev", "YSHRBRLn2pI", PS4KernelService::writev, "libkernel", true},
+    {"mkdir", "JGMio+21L4c", PS4KernelService::mkdir, "libkernel", true},
+    {"rename", "NN01qLRhiqU", PS4KernelService::rename, "libkernel", true},
+    {"unlink", "VAzswvTOCzI", PS4KernelService::unlink, "libkernel", true},
+    {"fsync", "juWbTNM+8hw", PS4KernelService::fsync, "libkernel", true},
+    {"truncate", "ayrtszI7GBg", PS4KernelService::truncate, "libkernel", true},
+    {"getdents", "2G6i6hMIUUY", PS4KernelService::getdents, "libkernel", true},
+    {"chmod", "z0dtnPxYgtg", PS4KernelService::succeed, "libkernel", true},
+    {"sleep", "0wu33hunNdE", PS4KernelService::kernel_sleep, "libkernel", true},
+    {"sysconf", "mkawd0NA9ts", PS4KernelService::sysconf, "libkernel", true},
+    // More of libkernel's POSIX and sce calls (names checked against their NIDs).
+    {"sceKernelWritev", "kAt6VDbHmro", PS4KernelService::writev},
+    {"sceKernelPreadv", "yTj62I7kw4s", PS4KernelService::preadv},
+    {"sceKernelPwritev", "mBd4AfLP+u8", PS4KernelService::pwritev},
+    {"pwritev", "FCcmRZhWtOk", PS4KernelService::pwritev, "libkernel", true},
+    {"sceKernelFdatasync", "30Rh4ixbKy4", PS4KernelService::fsync},
+    {"sceKernelFchmod", "UtszJWHrDcA", PS4KernelService::succeed},
+    {"fchmod", "n01yNbQO5W4", PS4KernelService::succeed, "libkernel", true},
+    {"utimes", "GDuV00CHrUg", PS4KernelService::succeed, "libkernel", true},
+    {"futimes", "+0EDo7YzcoU", PS4KernelService::succeed, "libkernel", true},
+    {"sceKernelFutimes", "NLq2b1jOaN0", PS4KernelService::succeed},
+    {"sigemptyset", "+F7C-hdk7+E", PS4KernelService::sigset_empty, "libkernel", true},
+    {"sigpending", "hpoDTzy9Yy0", PS4KernelService::sigset_empty, "libkernel", true}, // nothing pending
+    {"sigaddset", "JUimFtKe0Kc", PS4KernelService::sigset_add, "libkernel", true},
+    {"sigdelset", "Nd-u09VFSCA", PS4KernelService::sigset_del, "libkernel", true},
+    {"sigismember", "JnNl8Xr-z4Y", PS4KernelService::sigset_member, "libkernel", true},
+    {"pthread_sigmask", "JZKw5+Wrnaw", PS4KernelService::sig_mask},
+    {"sigaction", "KiJEPEWRyUY", PS4KernelService::sig_action, "libkernel", true},
+    {"sigaltstack", "sHziAegVp74", PS4KernelService::sig_altstack, "libkernel", true},
+    {"pthread_kill", "yH-uQW3LbX0", PS4KernelService::succeed}, // signals are never delivered
+    // pthread_create_name_np(thread*, attr, entry, arg, name): scePthreadCreate's arguments.
+    {"pthread_create_name_np", "Jmi+9w9u0E4", PS4KernelService::thread_create},
+    {"pthread_rename_np", "9vyP6Z7bqzc", PS4KernelService::succeed},
+    {"pthread_setprio", "a2P9wYGeZvc", PS4KernelService::succeed},
+    {"pthread_setcancelstate", "lZzFeSxPl08", PS4KernelService::optional_zero},
+    {"pthread_setcanceltype", "2dEhvvjlq30", PS4KernelService::optional_zero},
+    {"scePthreadSetcancelstate", "OAmWq+OHSjw", PS4KernelService::optional_zero},
+    {"scePthreadSetcanceltype", "sCJd99Phct0", PS4KernelService::optional_zero},
+    {"pthread_getaffinity_np", "Jb2uGFMr688", PS4KernelService::affinity_np},
+    {"pthread_setaffinity_np", "5KWrg7-ZqvE", PS4KernelService::succeed},
+    {"pthread_attr_getaffinity_np", "-wzZ7dvA7UU", PS4KernelService::affinity_np},
+    {"pthread_attr_setaffinity_np", "o8pd4juNbgc", PS4KernelService::succeed},
+    {"pthread_mutex_setname_np", "nTxZBp8YNGc", PS4KernelService::succeed},
+    {"pthread_cond_setname_np", "EZ8h70dtFLg", PS4KernelService::succeed},
+    {"pthread_rwlock_setname_np", "Uwxgnsi3xeM", PS4KernelService::succeed},
+    {"sem_setname", "-wUggz2S5yk", PS4KernelService::succeed, "libkernel", true},
+    // sem_reltimedwait_np(sem*, u32 usec): scePthreadSemTimedwait's relative wait, errno results.
+    {"sem_reltimedwait_np", "4SbrhCozqQU", PS4KernelService::psem_timedwait, "libkernel", true},
+    // Signalto wakes one given thread: waking every waiter is allowed (spurious wakeups).
+    {"pthread_cond_signalto_np", "CI6Qy73ae10", PS4KernelService::cond_broadcast},
+    {"scePthreadCondSignalto", "o69RpYO-Mu0", PS4KernelService::cond_broadcast},
+    {"pthread_barrierattr_getpshared", "a5JZMyjFV68", PS4KernelService::out_zero},
+    {"pthread_barrierattr_setpshared", "jqrGJJxFhmU", PS4KernelService::succeed},
+    {"scePthreadBarrierattrGetpshared", "SkutDtgqJ9g", PS4KernelService::out_zero},
+    {"scePthreadBarrierattrSetpshared", "NpfpcLf5PYM", PS4KernelService::succeed},
+    {"scePthreadCondattrGetclock", "6qM3kO5S3Oo", PS4KernelService::out_zero},
+    {"scePthreadCondattrGetpshared", "Dn-DRWi9t54", PS4KernelService::out_zero},
+    {"scePthreadCondattrSetclock", "c-bxj027czs", PS4KernelService::succeed},
+    {"scePthreadCondattrSetpshared", "6xMew9+rZwI", PS4KernelService::succeed},
+    {"scePthreadRwlockattrSetpshared", "-ZvQH18j10c", PS4KernelService::succeed},
+    {"scePthreadMutexattrGetpshared", "losEubHc64c", PS4KernelService::out_zero},
+    {"scePthreadAttrGetscope", "+7B2AEKKns8", PS4KernelService::out_zero},
+    {"scePthreadAttrSetscope", "YdZfEZfRnPk", PS4KernelService::succeed},
+    {"sceKernelError", "D4yla3vx4tY", PS4KernelService::kernel_error_code},
+    {"sceKernelGettimezone", "kOcnerypnQA", PS4KernelService::kernel_timezone},
+    {"sceKernelGetOpenPsId", "DLORcroUqbc", PS4KernelService::open_psid},
+    {"sceKernelGetAllowedSdkVersionOnSystem", "YeU23Szo3BM", PS4KernelService::allowed_sdk},
+    {"sceKernelMunlock", "xQIIfJ860sk", PS4KernelService::succeed},
+    {"sceKernelEnableDmemAliasing", "usHTMoFoBTM", PS4KernelService::succeed},
+    {"sceKernelClearVirtualRangeName", "mkgXxsoxWHg", PS4KernelService::succeed},
+    {"sceKernelSettimeofday", "ChCOChPU-YM", PS4KernelService::succeed}, // the host clock is not changed
+    // MapNamedSystemFlexibleMemory takes MapNamedFlexibleMemory's arguments; the
+    // configured flexible size is the one AvailableFlexibleMemorySize reports.
+    {"sceKernelMapNamedSystemFlexibleMemory", "kc+LEEIYakc", PS4KernelService::flexible_map},
+    {"sceKernelConfiguredFlexibleMemorySize", "n1-v6FgU7MQ", PS4KernelService::flexible_available},
+    {"sceKernelGetModuleList2", "ZzzC3ZGVAkc", PS4KernelService::module_list},
+    {"sceKernelGetModuleInfo2", "QgsKEUfkqMA", PS4KernelService::module_info},
+    // libSceZlib (sceSysmoduleLoadModule(ZLIB)): zlib streams inflated into game buffers.
+    {"sceZlibInitialize", "m1YErdIXCp4", PS4KernelService::zlib_init, "libSceZlib"},
+    {"sceZlibFinalize", "6na+Sa-B83w", PS4KernelService::zlib_finalize, "libSceZlib"},
+    {"sceZlibInflate", "TLar1HULv1Q", PS4KernelService::zlib_inflate, "libSceZlib"},
+    {"sceZlibWaitForDone", "uB8VlDD4e0s", PS4KernelService::zlib_wait, "libSceZlib"},
+    {"sceZlibGetResult", "2eDcGHC0YaM", PS4KernelService::zlib_result, "libSceZlib"},
+    // libScePngDec: PNG images decoded into game buffers (maxps4_png_decode.h).
+    {"scePngDecQueryMemorySize", "-6srIGbLTIU", PS4KernelService::png_query, "libScePngDec"},
+    {"scePngDecCreate", "m0uW+8pFyaw", PS4KernelService::png_create, "libScePngDec"},
+    {"scePngDecDelete", "QbD+eENEwo8", PS4KernelService::png_delete, "libScePngDec"},
+    {"scePngDecParseHeader", "U6h4e5JRPaQ", PS4KernelService::png_parse_header, "libScePngDec"},
+    {"scePngDecDecode", "WC216DD3El4", PS4KernelService::png_decode, "libScePngDec"},
+    // libSceAudioIn: no microphone; a game's capture thread gets silence at the device's pace.
+    {"sceAudioInInit", "SxQprgjttKE", PS4KernelService::succeed, "libSceAudioIn"},
+    {"sceAudioInOpen", "5NE8Sjc7VC8", PS4KernelService::audioin_open, "libSceAudioIn"},
+    {"sceAudioInHqOpen", "nya-R5gDYhM", PS4KernelService::audioin_open, "libSceAudioIn"},
+    {"sceAudioInInput", "LozEOU8+anM", PS4KernelService::audioin_input, "libSceAudioIn"},
+    {"sceAudioInClose", "Jh6WbHhnI68", PS4KernelService::audioin_close, "libSceAudioIn"},
+    {"sceAudioInGetSilentState", "BohEAQ7DlUE", PS4KernelService::audioin_silent, "libSceAudioIn"},
     {"clock_getres", "smIj7eqzZE8", PS4KernelService::clock_getres, "libkernel", true},
     {"pthread_equal", "7Xl257M4VNI", PS4KernelService::thread_equal, "libkernel", true},
     {"pthread_condattr_setclock", "EjllaAqAPZo", PS4KernelService::succeed, "libkernel", true},
@@ -709,6 +1383,33 @@ constexpr Binding bindings[] = {
     {"sem_destroy", "cDW233RAwWo", PS4KernelService::sem_destroy, "libkernel", true},
     {"sem_wait", "YCV5dGGBcCo", PS4KernelService::sem_wait, "libkernel", true},
     {"sem_post", "IKP8typ0QUk", PS4KernelService::sem_post, "libkernel", true},
+    {"sem_timedwait", "w5IHyvahg-o", PS4KernelService::sem_timedwait, "libkernel", true},
+    {"sem_trywait", "WBWzsRifCEA", PS4KernelService::sem_trywait, "libkernel", true},
+    {"sem_getvalue", "Bq+LRV-N6Hk", PS4KernelService::sem_getvalue, "libkernel", true},
+    // scePthreadSem*: the same semaphores, Orbis error codes returned (no
+    // errno); Init's flag must be 0 like sem_init's pshared, Timedwait's
+    // timeout is relative, in microseconds.
+    {"scePthreadSemInit", "GEnUkDZoUwY", PS4KernelService::sem_init},
+    {"scePthreadSemDestroy", "Vwc+L05e6oE", PS4KernelService::sem_destroy},
+    {"scePthreadSemWait", "C36iRE0F5sE", PS4KernelService::sem_wait},
+    {"scePthreadSemPost", "aishVAiFaYM", PS4KernelService::sem_post},
+    {"scePthreadSemTrywait", "H2a+IN9TP0E", PS4KernelService::sem_trywait},
+    {"scePthreadSemTimedwait", "fjN6NQHhK8k", PS4KernelService::psem_timedwait},
+    {"scePthreadSemGetvalue", "DjpBvGlaWbQ", PS4KernelService::sem_getvalue},
+    // Barriers: pthread_* names get POSIX results (pthread_token), sce* Orbis codes.
+    {"pthread_barrier_init", "ZsXLFtd2jqQ", PS4KernelService::barrier_init},
+    {"pthread_barrier_wait", "CawZgCYqXWk", PS4KernelService::barrier_wait},
+    {"pthread_barrier_destroy", "+Pqub9HZCPo", PS4KernelService::barrier_destroy},
+    {"pthread_barrierattr_init", "4nqCnLJSvck", PS4KernelService::barrierattr_init},
+    {"pthread_barrierattr_destroy", "AsCQCYTbe80", PS4KernelService::succeed},
+    {"pthread_barrier_init", "ZsXLFtd2jqQ", PS4KernelService::barrier_init, "libScePosix"},
+    {"pthread_barrier_wait", "CawZgCYqXWk", PS4KernelService::barrier_wait, "libScePosix"},
+    {"pthread_barrier_destroy", "+Pqub9HZCPo", PS4KernelService::barrier_destroy, "libScePosix"},
+    {"scePthreadBarrierInit", "5dgOEPsEGqw", PS4KernelService::barrier_init},
+    {"scePthreadBarrierWait", "t9vVyTglqHQ", PS4KernelService::barrier_wait},
+    {"scePthreadBarrierDestroy", "HudB2Jv2MPY", PS4KernelService::barrier_destroy},
+    {"scePthreadBarrierattrInit", "SDkV9xhINKI", PS4KernelService::barrierattr_init},
+    {"scePthreadBarrierattrDestroy", "oT-j4DqJHY8", PS4KernelService::succeed},
     {"recvmsg", "hI7oVeOluPM", PS4KernelService::net_unavailable, "libkernel", true},
     {"sendmsg", "aNeavPDNKzA", PS4KernelService::net_unavailable, "libkernel", true},
     {"inet_ntop", "5jRCs2axtr4", PS4KernelService::net_ntop, "libkernel", true},
@@ -723,6 +1424,23 @@ constexpr Binding bindings[] = {
     {"sceNetGetsockopt", "xphrZusl78E", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetListen", "kOj1HiAGE54", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetRecvmsg", "wvuUDv0jrMI", PS4KernelService::net_unavailable, "libSceNet"},
+    // Offline: datagrams, peer and socket queries, ioctl, DNS and the resolver
+    // refused as the other socket calls are (the missing-import stub answered
+    // 0, a success). The random words, process time and sleep work.
+    {"sceNetRecvfrom", "304ooNZxWDY", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetSendto", "gvD1greCu0A", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetpeername", "TCkRD0DWNLg", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetSockInfo", "hLuXdjHnhiI", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetIoctl", "ghqRRVQxqKo", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartNtoa", "Nd91WaWmG2w", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartAton", "Apb4YDxKsRI", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverStartNtoaMultipleRecordsEx", "sT4nBQKUPqM", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetResolverAbort", "AzqoBha7js4", PS4KernelService::succeed, "libSceNet"},
+    {"sceNetGetDnsInfo", "nCL0NyZsd5A", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetSetDnsInfo", "B-M6KjO8-+w", PS4KernelService::net_unavailable, "libSceNet"},
+    {"sceNetGetRandom", "G3O2j9f5z00", PS4KernelService::net_random, "libSceNet"},
+    {"sceNetGetSystemTime", "p2vxsE2U3RQ", PS4KernelService::net_system_time, "libSceNet"},
+    {"sceNetUsleep", "bjrzRLFali0", PS4KernelService::net_usleep, "libSceNet"},
     {"sceNetSendmsg", "2eKbgcboJso", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetSetsockopt", "2mKX2Spso7I", PS4KernelService::net_unavailable, "libSceNet"},
     {"sceNetShutdown", "TSM6whtekok", PS4KernelService::net_unavailable, "libSceNet"},
@@ -740,6 +1458,143 @@ constexpr Binding bindings[] = {
     // HTTP, HTTP/2 and Web API contexts open; every request fails (offline).
     {"sceHttpInit", "A9cVMUtEp4Y", PS4KernelService::net_pool, "libSceHttp"},
     {"sceHttpTerm", "Ik-KpLTlf7Q", PS4KernelService::succeed, "libSceHttp"},
+    // Memory pool statistics, read at start by Call of Duty: Modern Warfare Remastered.
+    {"sceHttpGetMemoryPoolStats", "16sMmVuOvgU", PS4KernelService::pool_stats, "libSceHttp"},
+    {"sceHttpUriParse", "IWalAn-guFs", PS4KernelService::http_uri_parse, "libSceHttp"},
+    {"sceHttpUriBuild", "5LZA+KPISVA", PS4KernelService::http_uri_build, "libSceHttp"},
+    {"sceHttpUriCopy", "CR-l-yI-o7o", PS4KernelService::http_uri_copy, "libSceHttp"},
+    {"sceHttpUriMerge", "3lgQ5Qk42ok", PS4KernelService::http_uri_merge, "libSceHttp"},
+    {"sceHttpUriEscape", "YuOW3dDAKYc", PS4KernelService::http_uri_escape, "libSceHttp"},
+    {"sceHttpUriUnescape", "thTS+57zoLM", PS4KernelService::http_uri_unescape, "libSceHttp"},
+    {"sceHttpUriSweepPath", "mUU363n4yc0", PS4KernelService::http_uri_sweep, "libSceHttp"},
+    {"sceHttpParseStatusLine", "Qq8SfuJJJqE", PS4KernelService::http_parse_status, "libSceHttp"},
+    {"sceHttpParseResponseHeader", "hPTXo3bICzI", PS4KernelService::http_parse_header, "libSceHttp"},
+    {"sceSslGetMemoryPoolStats", "-PoIzr3PEk0", PS4KernelService::pool_stats, "libSceSsl"},
+    {"sceNpWebApiGetMemoryPoolStats", "3OnubUs02UM", PS4KernelService::pool_stats, "libSceNpWebApi"},
+    // Called once each at start by Call of Duty: Modern Warfare Remastered, left
+    // unresolved until now: the WebApi library's context (as sceHttpInit's) and
+    // callbacks registered with nothing ever to report while signed out.
+    {"sceNpWebApiInitialize", "G3AnLNdRBjE", PS4KernelService::net_pool, "libSceNpWebApi"},
+    // Callbacks with nothing to report while signed out, request settings and
+    // presence: the remaining NpManager calls of the shadPS4 list.
+    {"sceNpRegisterGamePresenceCallbackA", "KswxLxk4c1Y", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterGamePresenceCallbackA", "aJZyCcHxzu4", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterStateCallback", "mjjTXh+NHWY", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterPlusEventCallback", "xViqJdDgKl0", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpUnregisterNpReachabilityStateCallback", "cRILAEvn+9M", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpSetTimeout", "-QglDeRr8D8", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpAbortRequest", "OzKvTvg3ZYU", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpSetGamePresenceOnlineA", "C0gNCiRIi4U", PS4KernelService::np_signed_out, "libSceNpManager"},
+    // The internal forms of LoadModule and IsLoaded: every module is there.
+    {"sceSysmoduleLoadModuleInternal", "39iV5E1HoCk", PS4KernelService::succeed, "libSceSysmodule"},
+    {"sceSysmoduleIsLoadedInternal", "ynFKQ5bfGks", PS4KernelService::succeed, "libSceSysmodule"},
+    // sceKernelGetProcessType(pid): ORBIS_KERNEL_PROCESS_TYPE_BIG_APP (0).
+    {"sceKernelGetProcessType", "+g+UP8Pyfmo", PS4KernelService::succeed, "libkernel"},
+    {"scePadGetInfo", "1Odcw19nADw", PS4KernelService::pad_info, "libScePad"},
+    // Ngs2 system calls shadPS4 accepts without effect.
+    {"sceNgs2SystemDestroy", "u-WrYDaJA3k", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemLock", "gThZqM5PYlQ", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemUnlock", "JXRC5n0RQls", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemSetUserData", "GZB2v0XnG0k", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemGetUserData", "4lFaRxd-aLs", PS4KernelService::ngs2_user_data, "libSceNgs2"},
+    {"sceNgs2SystemSetSampleRate", "-tbc2SxQD60", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemSetGrainSamples", "l4Q2dWEH6UM", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2SystemEnumRackHandles", "U-+7HsswcIs", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2ReportRegisterHandler", "uBIN24Tv2MI", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceNgs2ReportUnregisterHandler", "nPzb7Ly-VjE", PS4KernelService::succeed, "libSceNgs2"},
+    {"sceVideoOutGetBufferLabelAddress", "OcQybQejHEY", PS4KernelService::video_label_address, "libSceVideoOut"},
+    {"sceVideoOutSubmitChangeBufferAttribute", "IOdgHlCGU-k", PS4KernelService::video_change_attribute, "libSceVideoOut"},
+    // No PlayStation Camera: none attached, the rest refused as not connected
+    // (the missing-import stub answered 0, a success).
+    {"sceCameraIsAttached", "p6n3Npi3YY4", PS4KernelService::succeed, "libSceCamera"},
+    {"sceCameraOpen", "BHn83xrF92E", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraClose", "OMS9LlcrvBo", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraStart", "9EpRYMy7rHU", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraStop", "2G2C0nmd++M", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetFrameData", "mxgMmR+1Kr0", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetDeviceInfo", "WZpxnSAM-ds", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraGetConfig", "ZaqmGEtYuL0", PS4KernelService::camera_not_connected, "libSceCamera"},
+    {"sceCameraSetConfig", "VQ+5kAqsE2Q", PS4KernelService::camera_not_connected, "libSceCamera"},
+    // No Move controller: a handle, as shadPS4 gives one, then nothing
+    // connected (ORBIS_MOVE_ERROR_NO_CONTROLLER_CONNECTED is 1).
+    {"sceMoveInit", "j1ITE-EoJmE", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveTerm", "tsZi60H4ypY", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveOpen", "HzC60MfjJxU", PS4KernelService::move_open, "libSceMove"},
+    {"sceMoveClose", "XX6wlxpHyeo", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveReadStateLatest", "ttU+JOhShl4", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveReadStateRecent", "f2bcpK6kJfg", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveGetDeviceInfo", "GWXTyxs4QbE", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveGetExtensionPortInfo", "y5h7f8H1Jnk", PS4KernelService::answer_true, "libSceMove"},
+    {"sceMoveSetLightSphere", "T8KYHPs1JE8", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveResetLightSphere", "zuxWAg3HAac", PS4KernelService::succeed, "libSceMove"},
+    {"sceMoveSetVibration", "IFQwtT2CeY0", PS4KernelService::succeed, "libSceMove"},
+    // No VR headset.
+    {"sceHmdInitialize", "K4KnH0QkT2c", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdInitialize315", "s-J66ar9g50", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdTerminate", "z-RMILqP6tE", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdOpen", "d2g5Ij7EUzo", PS4KernelService::hmd_disconnected, "libSceHmd"},
+    {"sceHmdClose", "6biw1XHTSqQ", PS4KernelService::succeed, "libSceHmd"},
+    {"sceHmdGetDeviceInformation", "thDt9upZlp8", PS4KernelService::hmd_device_info, "libSceHmd"},
+    // Save data memory is written through and saves need no backup; another
+    // title's save is not there; add-ons have no entitlement keys; PlayGo has
+    // the whole game installed.
+    {"sceSaveDataSyncSaveDataMemory", "wiT9jeC7xPw", PS4KernelService::succeed, "libSceSaveData"},
+    {"sceSaveDataBackup", "z1JA8-iJt3k", PS4KernelService::succeed, "libSceSaveData"},
+    {"sceSaveDataTransferringMount", "WAzWTZm1H+I", PS4KernelService::save_transfer_mount, "libSceSaveData"},
+    {"sceAppContentGetEntitlementKey", "XTWR0UXvcgs", PS4KernelService::entitlement_key, "libSceAppContent"},
+    {"scePlayGoSetToDoList", "gUPGiOQ1tmQ", PS4KernelService::succeed, "libScePlayGo"},
+    // Progress bars of dialogs that finish at once (msg_open, save_dialog_open).
+    {"sceMsgDialogProgressBarInc", "Gc5k1qcK4fs", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceMsgDialogProgressBarSetMsg", "6H-71OdrpXM", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceMsgDialogProgressBarSetValue", "wTpfglkmv34", PS4KernelService::succeed, "libSceMsgDialog"},
+    {"sceSaveDataDialogClose", "fH46Lag88XY", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogProgressBarInc", "V-uEeFKARJU", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    {"sceSaveDataDialogProgressBarSetValue", "hay1CfTmLyA", PS4KernelService::succeed, "libSceSaveDataDialog"},
+    // Signal handlers a game installs for its crash reports: accepted, never
+    // called (MaxPS4 reports guest faults itself).
+    {"sceKernelInstallExceptionHandler", "WkwEd3N7w0Y", PS4KernelService::succeed},
+    {"sceKernelRemoveExceptionHandler", "Qhv5ARAoOEc", PS4KernelService::succeed},
+    // sync(): files are written through.
+    {"sync", "Y2OqwJQ3lr8", PS4KernelService::succeed},
+    // Spin and yield counts of a mutex: none (0), any accepted.
+    {"pthread_mutex_getspinloops_np", "x4vQj3JKKmc", PS4KernelService::optional_zero},
+    {"pthread_mutex_getyieldloops_np", "OxEIUqkByy4", PS4KernelService::optional_zero},
+    {"pthread_mutex_setspinloops_np", "5-ncLMtL5+g", PS4KernelService::succeed},
+    {"pthread_mutex_setyieldloops_np", "frFuGprJmPc", PS4KernelService::succeed},
+    {"scePadSetLightBarForTracker", "iHuOWdvQVpg", PS4KernelService::succeed, "libScePad"},
+    // The clock is the iPhone's: setting it is accepted, without effect.
+    {"sceRtcSetCurrentTick", "d4fHLCGmY80", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentNetworkTick", "qhDBtIo+auw", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentAdNetworkTick", "sV2tK+yOhBU", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetCurrentDebugNetworkTick", "VLDUPKmw5L8", PS4KernelService::succeed, "libSceRtc"},
+    {"sceRtcSetConf", "fFLgmNUpChg", PS4KernelService::succeed, "libSceRtc"},
+    // libSceFiber (maxps4_ps4_fiber.h): sceFiberInitialize is the SDK's inline
+    // wrapper of _sceFiberInitializeImpl, as GetThreadFramePointerAddress is.
+    {"_sceFiberInitializeImpl", "hVYD7Ou2pCQ", PS4KernelService::fiber_initialize, "libSceFiber"},
+    {"_sceFiberInitializeWithInternalOptionImpl", "7+OJIpko9RY", PS4KernelService::fiber_initialize_option, "libSceFiber"},
+    {"sceFiberOptParamInitialize", "asjUJJ+aa8s", PS4KernelService::fiber_option_initialize, "libSceFiber"},
+    {"sceFiberFinalize", "JeNX5F-NzQU", PS4KernelService::fiber_finalize, "libSceFiber"},
+    {"sceFiberRun", "a0LLrZWac0M", PS4KernelService::fiber_run, "libSceFiber"},
+    {"sceFiberSwitch", "PFT2S-tJ7Uk", PS4KernelService::fiber_switch, "libSceFiber"},
+    {"sceFiberGetSelf", "p+zLIOg27zU", PS4KernelService::fiber_get_self, "libSceFiber"},
+    {"sceFiberReturnToThread", "B0ZX2hx9DMw", PS4KernelService::fiber_return, "libSceFiber"},
+    {"_sceFiberAttachContextAndRun", "avfGJ94g36Q", PS4KernelService::fiber_attach_run, "libSceFiber"},
+    {"_sceFiberAttachContextAndSwitch", "ZqhZFuzKT6U", PS4KernelService::fiber_attach_switch, "libSceFiber"},
+    {"sceFiberGetInfo", "uq2Y5BFz0PE", PS4KernelService::fiber_get_info, "libSceFiber"},
+    {"sceFiberStartContextSizeCheck", "Lcqty+QNWFc", PS4KernelService::fiber_size_check_start, "libSceFiber"},
+    {"sceFiberStopContextSizeCheck", "Kj4nXMpnM8Y", PS4KernelService::fiber_size_check_stop, "libSceFiber"},
+    {"sceFiberRename", "JzyT91ucGDc", PS4KernelService::fiber_rename, "libSceFiber"},
+    {"_sceFiberGetThreadFramePointerAddress", "0dy4JtMUcMQ", PS4KernelService::fiber_frame_pointer, "libSceFiber"},
+    {"sceHttpsSetSslCallback", "htyBOoWeS58", PS4KernelService::succeed, "libSceHttp"},
+    {"sceNpRegisterStateCallback", "VfRSmPmj8Q8", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpRegisterPlusEventCallback", "GImICnh+boA", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNpRegisterGamePresenceCallback", "uFJpaKNBAj4", PS4KernelService::succeed, "libSceNpManager"},
+    {"sceNetGetMemoryPoolStats", "rMyh97BU5pY", PS4KernelService::pool_stats, "libSceNet"},
+    {"sceNetEpollCreate", "SF47kB2MNTo", PS4KernelService::net_epoll_create, "libSceNet"},
+    {"sceNetEpollControl", "ZVw46bsasAk", PS4KernelService::net_epoll_control, "libSceNet"},
+    {"sceNetEpollWait", "drjIbDbA7UQ", PS4KernelService::net_epoll_wait, "libSceNet"},
+    {"sceNetEpollAbort", "w21YgGGNtBk", PS4KernelService::net_epoll_abort, "libSceNet"},
+    {"sceNetEpollDestroy", "Inp1lfL+Jdw", PS4KernelService::net_epoll_destroy, "libSceNet"},
     {"sceHttpDeleteTemplate", "4I8vEpuEhZ8", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteConnection", "P6A3ytpsiYc", PS4KernelService::succeed, "libSceHttp"},
     {"sceHttpDeleteRequest", "qe7oZ+v4PWA", PS4KernelService::succeed, "libSceHttp"},
@@ -750,6 +1605,15 @@ constexpr Binding bindings[] = {
     {"sceHttpAddRequestHeader", "EY28T2bkN7k", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpSendRequest", "1e2BNwI-XzE", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpReadData", "P5pdoykPYTk", PS4KernelService::net_unavailable, "libSceHttp"},
+    // The other ways to make a connection or request, and to wait on one: unavailable too
+    // (unbound, they returned 0, a valid-looking id with nothing behind it).
+    {"sceHttpCreateConnection", "Kiwv9r4IZCc", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequest", "tsGVru3hCe8", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequest2", "rGNm+FjIXKk", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateRequestWithURL2", "Cnp77podkCU", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpCreateEpoll", "6381dWF+xsQ", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpWaitRequest", "qISjDHrxONc", PS4KernelService::net_unavailable, "libSceHttp"},
+    {"sceHttpGetAllResponseHeaders", "aCYPMSUIaP8", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpGetStatusCode", "0a2TBNfE3BU", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpGetResponseContentLength", "yuO2H2Uvnos", PS4KernelService::net_unavailable, "libSceHttp"},
     {"sceHttpSetRequestContentLength", "PTiFIUxCpJc", PS4KernelService::net_unavailable, "libSceHttp"},
@@ -829,10 +1693,13 @@ constexpr Binding bindings[] = {
     {"scePlayGoDialogGetResult", "wx9TDplJKB4", PS4KernelService::msg_result, "libScePlayGoDialog"},
     {"scePlayGoDialogTerminate", "okgIGdr5Iz0", PS4KernelService::msg_term, "libScePlayGoDialog"},
     // No on-screen keyboard: the IME dialog does not open.
-    {"sceImeDialogInit", "NUeBrN7hzf0", PS4KernelService::net_unavailable, "libSceImeDialog"},
-    {"sceImeDialogGetResult", "x01jxu+vxlc", PS4KernelService::net_unavailable, "libSceImeDialog"},
-    {"sceImeDialogGetStatus", "IADmD4tScBY", PS4KernelService::succeed, "libSceImeDialog"},
-    {"sceImeDialogTerm", "gyTyVn+bXMw", PS4KernelService::succeed, "libSceImeDialog"},
+    // The on-screen keyboard dialog, accepted at once as the other dialogs are.
+    {"sceImeDialogInit", "NUeBrN7hzf0", PS4KernelService::ime_dialog_init, "libSceImeDialog"},
+    {"sceImeDialogGetResult", "x01jxu+vxlc", PS4KernelService::ime_dialog_result, "libSceImeDialog"},
+    {"sceImeDialogGetStatus", "IADmD4tScBY", PS4KernelService::ime_dialog_status, "libSceImeDialog"},
+    {"sceImeDialogTerm", "gyTyVn+bXMw", PS4KernelService::ime_dialog_term, "libSceImeDialog"},
+    {"sceImeDialogAbort", "oBmw4xrmfKs", PS4KernelService::ime_dialog_abort, "libSceImeDialog"},
+    {"sceImeDialogForceClose", "bX4H+sxPI-o", PS4KernelService::ime_dialog_abort, "libSceImeDialog"},
     // GPU debugging, validation and resource registration: off and empty.
     {"sceGnmDebugHardwareStatus", "qpGITzPE+Zc", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmDisableMipStatsReport", "HHo1BAljZO8", PS4KernelService::succeed, "libSceGnmDriver"},
@@ -855,7 +1722,7 @@ constexpr Binding bindings[] = {
     {"sceRazorCaptureImmediate", "u9YKpRRHe-M", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceRazorIsLoaded", "f33OrruQYbM", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmSetResourceRegistrationUserMemory", "q-qhDxP67Hg", PS4KernelService::succeed, "libSceGnmDriver"},
-    {"sceGnmQueryResourceRegistrationUserMemoryRequirements", "6IMbpR7nTzA", PS4KernelService::succeed, "libSceGnmDriver"},
+    {"sceGnmQueryResourceRegistrationUserMemoryRequirements", "6IMbpR7nTzA", PS4KernelService::gnm_debug_failure, "libSceGnmDriver"},
     {"sceGnmSetResourceUserData", "K3BKBBYKUSE", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmGetGpuBlockStatus", "oL4hGI1PMpw", PS4KernelService::succeed, "libSceGnmDriver"},
     {"sceGnmGetLastWaitedAddress", "iFirFzgYsvw", PS4KernelService::succeed, "libSceGnmDriver"},
@@ -900,6 +1767,27 @@ public:
     HostFD& operator=(const HostFD&) = delete;
     int fd;
 };
+// A deadline from a guest timespec: absolute on CLOCK_REALTIME, or relative.
+// Far deadlines (INT64_MAX seconds) are capped to a day from now.
+Error timespec_deadline(PS4GuestMemory& memory, uint64_t address, bool relative,
+                        std::chrono::system_clock::time_point& deadline) {
+    uint8_t spec[16];
+    if (!address || !memory.read(address, spec, sizeof(spec))) return fault;
+    const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+    if (nanos < 0 || nanos >= 1000000000) return inval;
+    const auto now = std::chrono::system_clock::now();
+    const auto cap = now + std::chrono::hours(24);
+    if (relative) {
+        deadline = seconds < 0 ? now : seconds >= 86400 ? cap :
+            now + std::chrono::duration_cast<std::chrono::system_clock::duration>(std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos));
+        return ok;
+    }
+    const int64_t capSeconds = std::chrono::duration_cast<std::chrono::seconds>(cap.time_since_epoch()).count();
+    deadline = seconds < 0 ? now : seconds >= capSeconds ? cap :
+        std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
+            std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos)));
+    return ok;
+}
 }
 const PS4KernelExport* libkernel_exports(size_t& count) {
     count = sizeof(bindings) / sizeof(bindings[0]);
@@ -915,7 +1803,191 @@ PS4KernelService resolve_libkernel(std::string_view symbol, std::string_view lib
     return PS4KernelService::unresolved;
 }
 PS4Libkernel::PS4Libkernel(PS4GuestMemory& memory, PS4VirtualMemory* dynamic)
-    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {}
+    : memory_(memory), dynamic_(dynamic), threads_(memory), videoout_(memory, threads_), user_service_(memory), pad_(memory), audio_(memory, threads_), audio3d_(memory, audio_), fibers_(memory), font_(memory), ajm_(memory), gnm_(memory), graphics_(memory), started_us_(monotonic_us()) {
+    // libSceFont's handles live in pages of the process; its font files are
+    // the game's (sceFontOpenFontFile), read whole.
+    font_.set_mapper([this](uint64_t size) {
+        std::lock_guard<std::mutex> guard(lock_);
+        uint64_t at = 0;
+        return dynamic_ && !dynamic_->place(0, size, 0, 3, false, at) ? at : 0;
+    });
+    font_.set_reader([this](uint64_t path, std::vector<uint8_t>& data) { return read_file(path, data, 64u << 20); });
+}
+// A whole game file at a guest path, at most `limit` bytes.
+bool PS4Libkernel::read_file(uint64_t path, std::vector<uint8_t>& data, size_t limit) {
+    std::lock_guard<std::mutex> guard(lock_);
+    size_t mount = 0;
+    char relative[PS4KernelPath::max_path], leaf[PS4KernelPath::max_path];
+    Error e = resolve(path, mount, relative);
+    if (e) return false;
+    HostFD directory(parent(mount, relative, leaf, e));
+    if (directory.fd < 0) return false;
+    HostFD file(::openat(directory.fd, leaf, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK));
+    struct ::stat info{};
+    if (file.fd < 0 || ::fstat(file.fd, &info) != 0 || !S_ISREG(info.st_mode) || info.st_size <= 0 ||
+        uint64_t(info.st_size) > limit)
+        return false;
+    data.resize(size_t(info.st_size));
+    size_t done = 0;
+    while (done < data.size()) {
+        const ssize_t got = ::pread(file.fd, data.data() + done, data.size() - done, off_t(done));
+        if (got < 0 && errno == EINTR) continue;
+        if (got <= 0) return false;
+        done += size_t(got);
+    }
+    return true;
+}
+bool PS4Libkernel::read_text(uint64_t address, size_t limit, std::string& text) const {
+    text.clear();
+    char chunk[256];
+    while (text.size() <= limit && address <= UINT64_MAX - text.size() - sizeof chunk) {
+        // Whole chunks, byte by byte where one would cross the end of a mapping.
+        if (memory_.read(address + text.size(), chunk, sizeof chunk)) {
+            const auto* end = static_cast<const char*>(std::memchr(chunk, 0, sizeof chunk));
+            text.append(chunk, end ? size_t(end - chunk) : sizeof chunk);
+            if (end) return text.size() <= limit;
+            continue;
+        }
+        char one = 0;
+        if (!memory_.read(address + text.size(), &one, 1)) return false;
+        if (!one) return true;
+        text.push_back(one);
+    }
+    return false;
+}
+// libSceHttp's URI and response helpers: the parsing in maxps4_ps4_http_uri.h,
+// guest strings read in, results written out. A parsed element's strings
+// live in the caller's pool, one after the other with their NULs.
+int64_t PS4Libkernel::http(PS4KernelService service, const PS4KernelCall& c) {
+    using S = PS4KernelService;
+    namespace h = maxps4::http;
+    constexpr size_t limit = 0x10000;
+    auto put64 = [&](uint64_t at, uint64_t value) { uint8_t b[8]; put_le(b, 0, value, 8); return memory_.write(at, b, 8); };
+    auto put32 = [&](uint64_t at, uint32_t value) { uint8_t b[4]; put_le(b, 0, value, 4); return memory_.write(at, b, 4); };
+    auto store = [&](const h::Uri& uri, uint64_t out, uint64_t pool, uint64_t prepare) -> int64_t {
+        if (prepare < h::pool_size(uri)) return h::out_of_memory;
+        std::vector<uint8_t> bytes;
+        uint8_t element[h::element_size]{};
+        element[0] = uri.opaque ? 1 : 0;
+        const std::string* fields[7] = {&uri.scheme, &uri.username, &uri.password, &uri.hostname, &uri.path, &uri.query, &uri.fragment};
+        for (size_t k = 0; k < 7; ++k) {
+            put_le(element, 8 + 8 * k, pool + bytes.size(), 8);
+            bytes.insert(bytes.end(), fields[k]->begin(), fields[k]->end());
+            bytes.push_back(0);
+        }
+        put_le(element, 64, uri.port, 2);
+        return memory_.write(pool, bytes.data(), bytes.size()) && memory_.write(out, element, sizeof element) ? 0 : kernel_error(fault);
+    };
+    auto load = [&](uint64_t at, h::Uri& uri) {
+        uint8_t element[h::element_size];
+        if (!memory_.read(at, element, sizeof element)) return false;
+        uri.opaque = element[0] != 0;
+        std::string* fields[7] = {&uri.scheme, &uri.username, &uri.password, &uri.hostname, &uri.path, &uri.query, &uri.fragment};
+        for (size_t k = 0; k < 7; ++k) {
+            const uint64_t text = get_le(element + 8 + 8 * k, 8);
+            if (text && !read_text(text, limit, *fields[k])) return false;
+        }
+        uri.port = uint16_t(get_le(element + 64, 2));
+        return true;
+    };
+    // A result string and its NUL: its size to `require`, the bytes to `out` if given.
+    auto answer = [&](const std::string& text, uint64_t out, uint64_t require, uint64_t prepare) -> int64_t {
+        if (require && !put64(require, text.size() + 1)) return kernel_error(fault);
+        if (!out) return 0;
+        if (prepare < text.size() + 1) return h::out_of_memory;
+        return memory_.write(out, text.c_str(), text.size() + 1) ? 0 : kernel_error(fault);
+    };
+    std::string first, second;
+    switch (service) {
+    // sceHttpUriParse(out, uri, pool, require, prepare): with no out or pool,
+    // the pool's size only.
+    case S::http_uri_parse: {
+        if (!c.rsi) return h::invalid_url;
+        const bool write = c.rdi && c.rdx;
+        if (!write && !c.rcx) return h::invalid_value;
+        if (!read_text(c.rsi, limit, first)) return h::invalid_url;
+        h::Uri uri;
+        if (const int32_t e = h::parse(first, uri)) return e;
+        if (c.rcx && !put64(c.rcx, h::pool_size(uri))) return kernel_error(fault);
+        return write ? store(uri, c.rdi, c.rdx, c.r8) : 0;
+    }
+    // sceHttpUriCopy(out, element, pool, require, prepare).
+    case S::http_uri_copy: {
+        if (!c.rsi) return h::invalid_url;
+        const bool write = c.rdi && c.rdx;
+        if (!write && !c.rcx) return h::invalid_value;
+        h::Uri uri;
+        if (!load(c.rsi, uri)) return kernel_error(fault);
+        if (c.rcx && !put64(c.rcx, h::pool_size(uri))) return kernel_error(fault);
+        return write ? store(uri, c.rdi, c.rdx, c.r8) : 0;
+    }
+    // sceHttpUriBuild(out, require, prepare, element, option).
+    case S::http_uri_build: {
+        if (!c.rcx) return h::invalid_url;
+        if (!c.rdi && !c.rsi) return h::invalid_value;
+        h::Uri uri;
+        if (!load(c.rcx, uri)) return kernel_error(fault);
+        return answer(h::build(uri, uint32_t(c.r8)), c.rdi, c.rsi, c.rdx);
+    }
+    // sceHttpUriMerge(out, url, relative, require, prepare, option).
+    case S::http_uri_merge: {
+        if (!c.rsi || !c.rdx) return h::invalid_url;
+        if (!c.rdi && !c.rcx) return h::invalid_value;
+        if (!read_text(c.rsi, limit, first) || !read_text(c.rdx, limit, second)) return h::invalid_url;
+        std::string merged;
+        if (const int32_t e = h::merge(first, second, merged)) return e;
+        return answer(merged, c.rdi, c.rcx, c.r8);
+    }
+    // sceHttpUriEscape / Unescape(out, require, prepare, in).
+    case S::http_uri_escape:
+    case S::http_uri_unescape:
+        if (!c.rcx) return h::invalid_value;
+        if (!read_text(c.rcx, limit, first)) return kernel_error(fault);
+        return answer(service == S::http_uri_escape ? h::escape(first) : h::unescape(first), c.rdi, c.rsi, c.rdx);
+    // sceHttpUriSweepPath(out, path, size): `size` counts the path's NUL.
+    case S::http_uri_sweep: {
+        if (!c.rdx) return 0;
+        if (!c.rdi || !c.rsi || c.rdx > limit) return h::invalid_value;
+        first.assign(size_t(c.rdx - 1), '\0');
+        if (!first.empty() && !memory_.read(c.rsi, first.data(), first.size())) return kernel_error(fault);
+        first.resize(std::strlen(first.c_str()));
+        const std::string swept = h::sweep_path(first);
+        return memory_.write(c.rdi, swept.c_str(), swept.size() + 1) ? 0 : kernel_error(fault);
+    }
+    // sceHttpParseStatusLine(line, length, major*, minor*, code*, reason**,
+    // reason length* on the stack): the bytes of the line, its '\n' included.
+    case S::http_parse_status: {
+        if (!c.rdi) return h::parse_invalid_response;
+        uint8_t seventh[8]{};
+        const uint64_t reason_length = c.rsp && memory_.read(c.rsp + 8, seventh, sizeof seventh) ? get_le(seventh, 8) : 0;
+        if (!c.rdx || !c.rcx || !c.r8 || !c.r9 || !reason_length) return h::parse_invalid_value;
+        first.assign(size_t(std::min<uint64_t>(c.rsi, limit)), '\0');
+        if (!first.empty() && !memory_.read(c.rdi, first.data(), first.size())) return kernel_error(fault);
+        h::StatusLine line;
+        const int64_t consumed = h::parse_status_line(first, line);
+        if (!put32(c.rdx, uint32_t(consumed < 0 ? 0 : line.major)) || !put32(c.rcx, uint32_t(consumed < 0 ? 0 : line.minor)))
+            return kernel_error(fault);
+        if (consumed < 0) return consumed;
+        if (!put32(c.r8, uint32_t(line.code)) || !put64(c.r9, c.rdi + line.reason) || !put64(reason_length, line.reason_length))
+            return kernel_error(fault);
+        return consumed;
+    }
+    // sceHttpParseResponseHeader(header, length, field, value**, value length*).
+    case S::http_parse_header: {
+        if (!c.rdi) return h::parse_invalid_response;
+        if (!c.rdx || !c.rcx || !c.r8) return h::parse_invalid_value;
+        if (!read_text(c.rdx, 0xfff, second)) return h::parse_invalid_value;
+        first.assign(size_t(std::min<uint64_t>(c.rsi, limit)), '\0');
+        if (!first.empty() && !memory_.read(c.rdi, first.data(), first.size())) return kernel_error(fault);
+        h::HeaderValue value;
+        const int64_t end = h::parse_response_header(first, second, value);
+        if (end < 0) return end;
+        if (!put64(c.rcx, value.present ? c.rdi + value.at : 0) || !put64(c.r8, value.length)) return kernel_error(fault);
+        return end;
+    }
+    default: return kernel_error(nosys);
+    }
+}
 PS4Libkernel::~PS4Libkernel() {
     reset();
 }
@@ -923,6 +1995,23 @@ void PS4Libkernel::close_files() {
     for (auto& file : files_) { if (file.fd >= 0) ::close(file.fd); file = File{}; }
 }
 void PS4Libkernel::reset() {
+    // Threads still waiting at a barrier go on (the game is stopping).
+    barrier_epoch_.fetch_add(1);
+    { std::lock_guard<std::mutex> guard(barriers_lock_); barriers_.clear(); }
+    {
+        std::lock_guard<std::mutex> guard(audio_in_lock_);
+        audio_in_ports_ = {};
+    }
+    mice_open_.store(0);
+    {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        zlib_ready_ = false;
+        zlib_finished_.clear();
+        zlib_results_.clear();
+        zlib_next_ = 1;
+        ++zlib_epoch_;
+    }
+    zlib_finished_cv_.notify_all();
     std::lock_guard<std::mutex> guard(lock_);
     close_files();
     for (auto& mount : mounts_) {
@@ -932,15 +2021,24 @@ void PS4Libkernel::reset() {
     videoout_.reset();
     user_service_.reset();
     pad_.reset();
+    audio3d_.reset();
+    fibers_.reset();
+    { std::lock_guard<std::mutex> cleanups(cleanups_lock_); cleanups_.clear(); }
+    { std::lock_guard<std::mutex> speakers(speaker_arrays_lock_); speaker_arrays_.clear(); }
+    font_.reset();
     audio_.reset();
     graphics_.reset();
     if (dynamic_) dynamic_->reset();
     threads_.reset();
-    errno_table_ = errno_table_size_ = process_param_ = heap_trace_ = 0;
+    errno_table_ = errno_table_size_ = process_param_ = heap_trace_ = video_labels_ = 0;
     console_.clear();
     compute_.fill({});
-    save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
+    save_root_.clear(); save_dir_.clear(); save_dialog_status_ = msg_dialog_status_ = error_dialog_status_ = ime_dialog_status_ = ime_dialog_end_ = 0; sandbox_word_ = 0; system_language_ = 1; addcont_.clear(); modules_.clear();
     direct_.clear();
+    {
+        std::lock_guard<std::mutex> epoll_guard(epoll_lock_);
+        epolls_.clear();
+    }
     started_us_ = monotonic_us();
 }
 int64_t PS4Libkernel::mount(const char* guest, const char* directory) {
@@ -1064,6 +2162,12 @@ int64_t PS4Libkernel::save_service(PS4KernelService service, const PS4KernelCall
     case S::save_mount1: return save_mount(c.rdi, c.rsi, true);
     case S::save_umount2: return save_umount(c.rsi); // Umount2(mode, mountPoint*).
     case S::save_event: return save_error(save_not_found); // No event pending.
+    // Check/RestoreBackupData: saves are never backed up here, so there is none to find.
+    case S::save_no_backup: {
+        uint8_t wire[24];
+        if (!c.rdi || !memory_.read(c.rdi, wire, sizeof(wire)) || !get_le(wire + 16, 8)) return save_error(save_parameter);
+        return save_error(save_not_found);
+    }
     case S::save_progress: return c.rdi && put(c.rdi, 0x3f800000, 4) ? 0 : save_error(save_parameter); // 1.0f.
     // GetMountInfo(mountPoint*, {u64 blocks, u64 freeBlocks}*): 32 KiB blocks, plenty free.
     case S::save_mount_info: {
@@ -1170,6 +2274,34 @@ int64_t PS4Libkernel::save_service(PS4KernelService service, const PS4KernelCall
         if (!std::filesystem::is_directory(path, error)) return save_error(save_not_found);
         std::filesystem::remove_all(path, error);
         return error ? kernel_error(io) : 0;
+    }
+    // Save data memory (v2), on the v1 file (slot 0; parameters and icons
+    // ignored). CoD keeps its options there. Setup2(const Setup2*, Result*):
+    // memorySize at +8, existedMemorySize at Result+0. Get2(Get2*) and
+    // Set2(const Set2*): MemoryData* at +8 ({buf, bufSize, offset}, 64 bytes
+    // each), Set2's dataNum at +32.
+    case S::save_memory_setup2: case S::save_memory_get2: case S::save_memory_set2: {
+        if (!c.rdi) return save_error(save_parameter);
+        PS4KernelCall v1 = c;
+        if (service == S::save_memory_setup2) {
+            uint64_t size = 0;
+            if (!memory_.read(c.rdi + 8, &size, 8)) return save_error(save_parameter);
+            v1.rsi = size; v1.rdx = c.rsi;
+            return save_service(S::save_memory_setup, v1);
+        }
+        uint64_t data = 0;
+        uint32_t count = 1;
+        if (!memory_.read(c.rdi + 8, &data, 8)) return save_error(save_parameter);
+        if (service == S::save_memory_set2 && !memory_.read(c.rdi + 32, &count, 4)) return save_error(save_parameter);
+        if (!data) return 0; // only parameters or an icon
+        for (uint32_t n = 0; n < count && n < 64; ++n) {
+            uint64_t entry[3] = {};
+            if (!memory_.read(data + uint64_t(n) * 64, entry, sizeof entry)) return save_error(save_parameter);
+            v1.rsi = entry[0]; v1.rdx = entry[1]; v1.rcx = entry[2];
+            const int64_t done = save_service(service == S::save_memory_get2 ? S::save_memory_get : S::save_memory_set, v1);
+            if (done) return done;
+        }
+        return 0;
     }
     // Save data memory (v1): SetupSaveDataMemory(userId, size, size_t* existed),
     // Get/SetSaveDataMemory(userId, buffer, size, offset): one file per game.
@@ -1511,6 +2643,11 @@ void civil_from_days(int64_t z, int64_t& y, unsigned& m, unsigned& d) {
     y = int64_t(yoe) + era * 400 + (m <= 2);
 }
 constexpr uint64_t unix_epoch_tick = 62135596800ULL * 1000000ULL; // 0001-01-01 to 1970-01-01.
+bool leap(int64_t y) { return (y % 4 == 0 && y % 100 != 0) || y % 400 == 0; }
+unsigned days_in_month(int64_t y, unsigned m) {
+    static constexpr unsigned length[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    return m == 2 && leap(y) ? 29 : length[m - 1];
+}
 int64_t local_offset_us() {
     const time_t now = ::time(nullptr);
     tm local{};
@@ -1521,6 +2658,7 @@ int64_t local_offset_us() {
 int64_t PS4Libkernel::rtc(PS4KernelService service, const PS4KernelCall& c) {
     using S = PS4KernelService;
     constexpr int64_t invalid = int32_t(0x80B50002U), bad_pointer = int32_t(0x80B50001U);
+    constexpr int64_t invalid_year = int32_t(0x80B50008U); // then month, day, hour, minute, second, microsecond
     auto now_tick = [] {
         timespec t{};
         ::clock_gettime(CLOCK_REALTIME, &t);
@@ -1589,6 +2727,234 @@ int64_t PS4Libkernel::rtc(PS4KernelService service, const PS4KernelCall& c) {
         uint64_t tick = 0;
         if (!get_tick(c.rdi, tick)) return bad_pointer;
         return put_tick(c.rsi, tick + uint64_t(local_offset_us())) ? 0 : bad_pointer;
+    }
+    case S::rtc_local_to_utc: {
+        uint64_t tick = 0;
+        if (!get_tick(c.rdi, tick)) return bad_pointer;
+        return put_tick(c.rsi, tick - uint64_t(local_offset_us())) ? 0 : bad_pointer;
+    }
+    // TickAdd*(out tick*, const in tick*, add): Hours to Weeks take an int32, the others an int64.
+    case S::rtc_add_micro: case S::rtc_add_seconds: case S::rtc_add_minutes: case S::rtc_add_hours:
+    case S::rtc_add_days: case S::rtc_add_weeks: {
+        uint64_t tick = 0;
+        if (!c.rdi || !get_tick(c.rsi, tick)) return bad_pointer;
+        const bool narrow = service == S::rtc_add_hours || service == S::rtc_add_days || service == S::rtc_add_weeks;
+        const int64_t add = narrow ? int64_t(int32_t(uint32_t(c.rdx))) : int64_t(c.rdx);
+        const int64_t unit = service == S::rtc_add_micro ? 1 : service == S::rtc_add_seconds ? 1000000LL
+                           : service == S::rtc_add_minutes ? 60000000LL : service == S::rtc_add_hours ? 3600000000LL
+                           : service == S::rtc_add_days ? 86400000000LL : 604800000000LL;
+        return put_tick(c.rdi, tick + uint64_t(add * unit)) ? 0 : bad_pointer;
+    }
+    // TickAddMonths/Years(out, in, int32): the same day and time, the day clamped to the
+    // target month's length; a result outside years 1 to 9999 is an invalid year.
+    case S::rtc_add_months: case S::rtc_add_years: {
+        uint64_t tick = 0;
+        if (!c.rdi || !get_tick(c.rsi, tick)) return bad_pointer;
+        const int64_t add = int64_t(int32_t(uint32_t(c.rdx)));
+        const int64_t micros = int64_t(tick) - int64_t(unix_epoch_tick);
+        int64_t days = micros / 86400000000LL, rest = micros % 86400000000LL;
+        if (rest < 0) { rest += 86400000000LL; --days; }
+        int64_t y; unsigned m, d;
+        civil_from_days(days, y, m, d);
+        int64_t months = y * 12 + (m - 1) + (service == S::rtc_add_months ? add : add * 12);
+        const int64_t year = months / 12;
+        const unsigned month = unsigned(months % 12) + 1;
+        if (months < 12 || year > 9999) return invalid_year;
+        d = std::min(d, days_in_month(year, month));
+        return put_tick(c.rdi, uint64_t(int64_t(unix_epoch_tick) + days_from_civil(year, month, d) * 86400000000LL + rest)) ? 0 : bad_pointer;
+    }
+    // CompareTick(a*, b*): 1 when a <= b, else 0 (as libSceRtc returns it).
+    case S::rtc_compare: {
+        uint64_t a = 0, b = 0;
+        if (!get_tick(c.rdi, a) || !get_tick(c.rsi, b)) return bad_pointer;
+        return a <= b ? 1 : 0;
+    }
+    // CheckValid(const dateTime*): the first field out of range names the error.
+    case S::rtc_check_valid: {
+        uint8_t wire[16];
+        if (!c.rdi || !memory_.read(c.rdi, wire, sizeof(wire))) return bad_pointer;
+        const unsigned year = unsigned(get_le(wire, 2)), month = unsigned(get_le(wire + 2, 2)), day = unsigned(get_le(wire + 4, 2));
+        if (!year || year > 9999) return invalid_year;
+        if (!month || month > 12) return invalid_year + 1;
+        if (!day || day > days_in_month(year, month)) return invalid_year + 2;
+        if (get_le(wire + 6, 2) > 23) return invalid_year + 3;
+        if (get_le(wire + 8, 2) > 59) return invalid_year + 4;
+        if (get_le(wire + 10, 2) > 59) return invalid_year + 5;
+        if (get_le(wire + 12, 4) > 999999) return invalid_year + 6;
+        return 0;
+    }
+    // GetDayOfWeek(year, month, day): 0 Sunday to 6 Saturday.
+    case S::rtc_day_of_week: {
+        const int32_t year = int32_t(uint32_t(c.rdi)), month = int32_t(uint32_t(c.rsi)), day = int32_t(uint32_t(c.rdx));
+        if (year < 1 || year > 9999) return invalid_year;
+        if (month < 1 || month > 12) return invalid_year + 1;
+        if (day < 1 || unsigned(day) > days_in_month(year, unsigned(month))) return invalid_year + 2;
+        const int64_t weekday = (days_from_civil(year, unsigned(month), unsigned(day)) + 4) % 7; // 1970-01-01 was a Thursday
+        return weekday < 0 ? weekday + 7 : weekday;
+    }
+    case S::rtc_days_in_month: {
+        const int32_t year = int32_t(uint32_t(c.rdi)), month = int32_t(uint32_t(c.rsi));
+        if (year < 1) return invalid_year;
+        if (month < 1 || month > 12) return invalid_year + 1;
+        return days_in_month(year, unsigned(month));
+    }
+    case S::rtc_leap_year: {
+        const int32_t year = int32_t(uint32_t(c.rdi));
+        if (year < 1) return invalid_year;
+        return leap(year) ? 1 : 0;
+    }
+    // SetTime_t(dateTime*, time_t).
+    case S::rtc_set_time_t:
+        return put_date(c.rdi, uint64_t(int64_t(unix_epoch_tick) + int64_t(c.rsi) * 1000000)) ? 0 : bad_pointer;
+    // GetWin32FileTime(const dateTime*, u64*): 100 ns since 1601-01-01 (UTC);
+    // SetWin32FileTime(dateTime*, u64 fileTime).
+    case S::rtc_get_filetime: case S::rtc_set_filetime: {
+        const int64_t epoch1601 = int64_t(unix_epoch_tick) + days_from_civil(1601, 1, 1) * 86400000000LL;
+        if (service == S::rtc_set_filetime) return put_date(c.rdi, uint64_t(epoch1601 + int64_t(c.rsi / 10))) ? 0 : bad_pointer;
+        uint8_t wire[16];
+        if (!c.rdi || !c.rsi || !memory_.read(c.rdi, wire, sizeof(wire))) return bad_pointer;
+        const unsigned year = unsigned(get_le(wire, 2)), month = unsigned(get_le(wire + 2, 2)), day = unsigned(get_le(wire + 4, 2));
+        const uint64_t hour = get_le(wire + 6, 2), minute = get_le(wire + 8, 2), second = get_le(wire + 10, 2), micro = get_le(wire + 12, 4);
+        if (year < 1601 || year > 9999 || !month || month > 12 || !day || day > days_in_month(year, month) || hour > 23 ||
+            minute > 59 || second > 59 || micro > 999999)
+            return invalid;
+        const int64_t tick = int64_t(unix_epoch_tick) + days_from_civil(year, month, day) * 86400000000LL +
+                             int64_t(((hour * 60 + minute) * 60 + second) * 1000000 + micro);
+        uint8_t out[8]; put_le(out, 0, uint64_t(tick - epoch1601) * 10, 8);
+        return memory_.write(c.rsi, out, 8) ? 0 : bad_pointer;
+    }
+    // RFC 3339 "2000-01-01T00:00:00.00Z" (two decimals, zone "+hh:mm") and RFC 2822
+    // "Sat, 01 Jan 2000 00:00:00 +0000", at the tick plus the zone's minutes.
+    case S::rtc_format_3339: case S::rtc_format_3339_local: case S::rtc_format_2822: case S::rtc_format_2822_local: {
+        if (!c.rdi) return bad_pointer;
+        uint64_t tick = now_tick();
+        if (c.rsi && !get_tick(c.rsi, tick)) return bad_pointer;
+        const bool local = service == S::rtc_format_3339_local || service == S::rtc_format_2822_local;
+        const int64_t zone = local ? local_offset_us() / 60000000 : int64_t(signed32(c.rdx));
+        const int64_t micros = int64_t(tick) - int64_t(unix_epoch_tick) + zone * 60000000;
+        int64_t days = micros / 86400000000LL, rest = micros % 86400000000LL;
+        if (rest < 0) { rest += 86400000000LL; --days; }
+        int64_t year; unsigned month, day;
+        civil_from_days(days, year, month, day);
+        if (year < 1 || year > 9999) return invalid;
+        const unsigned seconds = unsigned(rest / 1000000), centis = unsigned(rest % 1000000 / 10000);
+        const int64_t magnitude = zone < 0 ? -zone : zone;
+        const char sign = zone < 0 ? '-' : '+';
+        char text[48];
+        if (service == S::rtc_format_3339 || service == S::rtc_format_3339_local) {
+            int n = std::snprintf(text, sizeof(text), "%04d-%02u-%02uT%02u:%02u:%02u.%02u", int(year), month, day,
+                                  seconds / 3600, seconds / 60 % 60, seconds % 60, centis);
+            if (zone) std::snprintf(text + n, sizeof(text) - size_t(n), "%c%02d:%02d", sign, int(magnitude / 60), int(magnitude % 60));
+            else std::snprintf(text + n, sizeof(text) - size_t(n), "Z");
+        } else {
+            static constexpr const char* week[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static constexpr const char* months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            const int64_t weekday = ((days + 4) % 7 + 7) % 7; // 1970-01-01 was a Thursday
+            std::snprintf(text, sizeof(text), "%s, %02u %s %04d %02u:%02u:%02u %c%02d%02d", week[weekday], day, months[month - 1],
+                          int(year), seconds / 3600, seconds / 60 % 60, seconds % 60, sign, int(magnitude / 60), int(magnitude % 60));
+        }
+        return memory_.write(c.rdi, text, std::strlen(text) + 1) ? 0 : bad_pointer;
+    }
+    // ParseRFC3339(tick*, text): "2024-01-31T07:00:00.12Z" or "...+hh:mm" (any fraction
+    // digits, up to microseconds); ParseDateTime also reads RFC 2822 "Wed, 31 Jan 2024
+    // 07:00:00 +0000" (day of one or two digits, GMT/UT/Z for +0000). The tick is UTC.
+    case S::rtc_parse_3339: case S::rtc_parse_any: {
+        constexpr int64_t bad_parse = int32_t(0x80B50007U);
+        char text[64]{};
+        if (!c.rdi || !c.rsi || !memory_.read_cstring(c.rsi, text, sizeof(text))) return bad_pointer;
+        const size_t length = std::strlen(text);
+        size_t at = 0;
+        // Exactly `digits` digits, or nothing read.
+        auto number = [&](size_t digits, unsigned& value) {
+            if (length - at < digits) return false;
+            unsigned read = 0;
+            for (size_t i = 0; i < digits; ++i) {
+                const char ch = text[at + i];
+                if (ch < '0' || ch > '9') return false;
+                read = read * 10 + unsigned(ch - '0');
+            }
+            at += digits;
+            value = read;
+            return true;
+        };
+        auto expect = [&](char ch) { if (at < length && text[at] == ch) { ++at; return true; } return false; };
+        unsigned year = 0, month = 0, day = 0, hour = 0, minute = 0, second = 0, micro = 0;
+        int64_t zone = 0; // minutes east of UTC
+        const bool rfc3339 = length > 4 && text[4] == '-';
+        if (rfc3339) {
+            if (!number(4, year) || !expect('-') || !number(2, month) || !expect('-') || !number(2, day)) return bad_parse;
+            if (!(expect('T') || expect('t') || expect(' '))) return bad_parse;
+            if (!number(2, hour) || !expect(':') || !number(2, minute) || !expect(':') || !number(2, second)) return bad_parse;
+            if (expect('.')) {
+                unsigned scale = 100000, digits = 0;
+                while (at < length && text[at] >= '0' && text[at] <= '9') {
+                    micro += unsigned(text[at++] - '0') * scale;
+                    scale /= 10;
+                    ++digits;
+                }
+                if (!digits) return bad_parse;
+            }
+            if (!(expect('Z') || expect('z'))) {
+                const bool east = expect('+');
+                if (!east && !expect('-')) return bad_parse;
+                unsigned zh = 0, zm = 0;
+                if (!number(2, zh) || !expect(':') || !number(2, zm) || zh > 23 || zm > 59) return bad_parse;
+                zone = (east ? 1 : -1) * int64_t(zh * 60 + zm);
+            }
+        } else {
+            if (service == S::rtc_parse_3339) return bad_parse;
+            static constexpr const char* months[12] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            if (length > 4 && text[3] == ',') at = 4; // the day of the week is optional
+            while (expect(' ')) {}
+            if (!number(2, day) && !number(1, day)) return bad_parse;
+            if (!expect(' ') || length - at < 4) return bad_parse;
+            for (unsigned m = 0; m < 12; ++m) if (!strncasecmp(text + at, months[m], 3)) month = m + 1;
+            at += 3;
+            if (!month || !expect(' ') || !number(4, year) || !expect(' ')) return bad_parse;
+            if (!number(2, hour) || !expect(':') || !number(2, minute) || !expect(':') || !number(2, second) || !expect(' ')) return bad_parse;
+            if (!strcmp(text + at, "GMT") || !strcmp(text + at, "UT") || !strcmp(text + at, "Z")) {
+                at = length;
+            } else {
+                const bool east = expect('+');
+                if (!east && !expect('-')) return bad_parse;
+                unsigned zh = 0, zm = 0;
+                if (!number(2, zh) || !number(2, zm) || zh > 23 || zm > 59) return bad_parse;
+                zone = (east ? 1 : -1) * int64_t(zh * 60 + zm);
+            }
+        }
+        if (at != length || !year || year > 9999 || !month || month > 12 || !day || day > days_in_month(year, month) ||
+            hour > 23 || minute > 59 || second > 59)
+            return bad_parse;
+        const int64_t tick = int64_t(unix_epoch_tick) + days_from_civil(year, month, day) * 86400000000LL +
+                             (int64_t(hour * 60 + minute) * 60 + second) * 1000000 + micro - zone * 60000000;
+        return tick >= 0 && put_tick(c.rdi, uint64_t(tick)) ? 0 : bad_parse;
+    }
+    // GetDosTime(const dateTime*, u32* dos): seconds / 2, minutes, hours, day, month, year - 1980.
+    case S::rtc_get_dos: {
+        uint8_t wire[16];
+        if (!c.rdi || !c.rsi || !memory_.read(c.rdi, wire, sizeof(wire))) return bad_pointer;
+        const unsigned year = unsigned(get_le(wire, 2)), month = unsigned(get_le(wire + 2, 2)), day = unsigned(get_le(wire + 4, 2));
+        const unsigned hour = unsigned(get_le(wire + 6, 2)), minute = unsigned(get_le(wire + 8, 2)), second = unsigned(get_le(wire + 10, 2));
+        if (!year || year > 9999) return invalid_year;
+        if (!month || month > 12) return invalid_year + 1;
+        if (!day || day > days_in_month(year, month)) return invalid_year + 2;
+        if (hour > 23) return invalid_year + 3;
+        if (minute > 59) return invalid_year + 4;
+        if (second > 59) return invalid_year + 5;
+        if (get_le(wire + 12, 4) > 999999) return invalid_year + 6;
+        const uint32_t dos = (second / 2 & 0x1f) | (minute & 0x3f) << 5 | (hour & 0x1f) << 11 | (day & 0x1f) << 16 |
+                             (month & 0x0f) << 21 | ((year - 1980) & 0x7f) << 25;
+        uint8_t out[4]; put_le(out, 0, dos, 4);
+        return memory_.write(c.rsi, out, 4) ? 0 : bad_pointer;
+    }
+    // SetDosTime(dateTime*, u32 dos).
+    case S::rtc_set_dos: {
+        if (!c.rdi) return bad_pointer;
+        const uint32_t dos = uint32_t(c.rsi);
+        uint8_t wire[16]{};
+        put_le(wire, 0, 1980 + (dos >> 25), 2); put_le(wire, 2, dos >> 21 & 0x0f, 2); put_le(wire, 4, dos >> 16 & 0x1f, 2);
+        put_le(wire, 6, dos >> 11 & 0x1f, 2); put_le(wire, 8, dos >> 5 & 0x3f, 2); put_le(wire, 10, (dos & 0x1f) * 2, 2);
+        return memory_.write(c.rdi, wire, sizeof(wire)) ? 0 : bad_pointer;
     }
     default: return kernel_error(nosys);
     }
@@ -2100,6 +3466,13 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return gnm_.draw_indirect(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx),uint32_t(c.r8),uint32_t(c.r9),
                                   flags, service == S::gnm_draw_index_indirect);
     }
+    case S::gnm_draw_indirect_multi: case S::gnm_draw_index_indirect_multi: {
+        uint8_t stack[16]{};
+        const bool read = c.rsp && memory_.read(c.rsp + 8, stack, sizeof stack);
+        return gnm_.draw_indirect_multi(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx),uint32_t(c.r8),uint32_t(c.r9),
+                                        read ? uint32_t(get_le(stack, 4)) : 0, read ? uint32_t(get_le(stack + 8, 4)) : 0,
+                                        service == S::gnm_draw_index_indirect_multi);
+    }
     case S::gnm_dispatch_indirect: return gnm_.dispatch_indirect(c.rdi,uint32_t(c.rsi),uint32_t(c.rdx),uint32_t(c.rcx));
     case S::gnm_dispatch_init: return gnm_.dispatch_init_default_state(c.rdi,uint32_t(c.rsi));
     case S::gnm_context_init: return gnm_.init_context_state(c.rdi,uint32_t(c.rsi),0x20);
@@ -2180,6 +3553,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::process_id: return 1;
     // AttrGetschedparam(attr*, sched_param*): the default priority.
     case S::attr_getschedparam: return c.rdi && c.rsi && write(c.rsi, 700, 4) ? 0 : kernel_error(inval);
+    // GetSchedparam(thread, int* policy, sched_param*): SCHED_OTHER, priority 700.
+    case S::thread_getschedparam: return c.rsi && c.rdx && write(c.rsi, 2, 4) && write(c.rdx, 700, 4) ? 0 : kernel_error(inval);
     // MutexReltimedlockNp(mutex*, microseconds): tries until the delay runs out.
     case S::mutex_reltimedlock: {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(c.rsi);
@@ -2190,7 +3565,48 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
     }
+    // pthread_mutex_timedlock(mutex*, abstime*) and the rwlock timed locks:
+    // tried until the deadline.
+    case S::mutex_timedlock_abs: case S::rwlock_rd_abs: case S::rwlock_wr_abs: case S::rwlock_rd_us: case S::rwlock_wr_us: {
+        std::chrono::system_clock::time_point deadline;
+        if (service == S::rwlock_rd_us || service == S::rwlock_wr_us)
+            deadline = std::chrono::system_clock::now() + std::chrono::microseconds(uint32_t(c.rsi));
+        else if (const Error e = timespec_deadline(memory_, c.rsi, false, deadline))
+            return kernel_error(e);
+        const bool writer = service == S::rwlock_wr_abs || service == S::rwlock_wr_us;
+        for (;;) {
+            const Error e = service == S::mutex_timedlock_abs ? threads_.trylock(c.rdi, thread)
+                                                               : threads_.rwlock_lock(c.rdi, thread, writer, false);
+            if (e != busy) return kernel_error(e);
+            if (std::chrono::system_clock::now() >= deadline) return kernel_error(timedout);
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+    }
+    // Attributes: pthread_attr_setstack(attr, addr, size) keeps the size;
+    // getstack(attr, void** addr, size_t* size) gives no address.
+    case S::attr_setstack: return kernel_error(threads_.attr_set_stack(c.rdi, c.rdx));
+    case S::attr_getstack:
+        if (!c.rsi || !write(c.rsi, 0, 8)) return kernel_error(inval);
+        return kernel_error(threads_.attr_get_stack(c.rdi, c.rdx));
+    case S::attr_getguardsize: return c.rsi && write(c.rsi, 0x1000, 8) ? 0 : kernel_error(inval);
+    case S::attr_getpolicy: return c.rsi && write(c.rsi, 2, 4) ? 0 : kernel_error(inval);  // SCHED_OTHER
+    case S::attr_getinherit: return c.rsi && write(c.rsi, 4, 4) ? 0 : kernel_error(inval); // PTHREAD_INHERIT_SCHED
+    // Getters whose value is 0: protocol, process-shared, clock, scope, rwlock kind.
+    case S::out_zero: return c.rsi && write(c.rsi, 0, 4) ? 0 : kernel_error(inval);
     // scePthreadGetname(thread, char name[32]).
+    case S::app_content_space: return c.rsi && write(c.rsi, 4ull << 20, 8) ? 0 : kernel_error(inval);
+    case S::net_mac_address: {
+        const uint8_t mac[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
+        return c.rdi && memory_.write(c.rdi, mac, sizeof(mac)) ? 0 : kernel_error(inval);
+    }
+    case S::net_ether_ntostr: {
+        // EtherNtostr(addr, char* out, size): "xx:xx:xx:xx:xx:xx" from the address.
+        uint8_t mac[6] = {};
+        if (!c.rdi || !c.rsi || c.rdx < 18 || !memory_.read(c.rdi, mac, sizeof(mac))) return kernel_error(inval);
+        char text[18];
+        std::snprintf(text, sizeof text, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+        return memory_.write(c.rsi, text, sizeof(text)) ? 0 : kernel_error(fault);
+    }
     case S::thread_getname: {
         const uint8_t empty[32] = {};
         return c.rsi && memory_.write(c.rsi, empty, sizeof(empty)) ? 0 : kernel_error(fault);
@@ -2200,13 +3616,248 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (c.rsi) return kernel_error(notsup); // Shared between processes.
         if (c.rdx > uint64_t(INT32_MAX)) return kernel_error(inval);
         return kernel_error(threads_.sema_create(c.rdi, 0, signed32(c.rdx), INT32_MAX));
-    case S::sem_destroy: case S::sem_wait: case S::sem_post: {
+    case S::sem_destroy: case S::sem_wait: case S::sem_post:
+    case S::sem_timedwait: case S::sem_trywait: case S::sem_getvalue: case S::psem_timedwait: {
         uint8_t cell[8];
         if (!c.rdi || !memory_.read(c.rdi, cell, sizeof(cell))) return kernel_error(inval);
         const uint64_t handle = get_le(cell, 8);
         if (service == S::sem_destroy) return kernel_error(threads_.sema_delete(handle));
         if (service == S::sem_post) return kernel_error(threads_.sema_signal(handle, 1));
+        // sem_trywait: EAGAIN when the count is 0.
+        if (service == S::sem_trywait) {
+            const Error e = threads_.sema_wait(handle, 1, 0, true);
+            return kernel_error(e == busy ? again : e);
+        }
+        // sem_getvalue(sem, int*).
+        if (service == S::sem_getvalue) {
+            int32_t value = 0;
+            if (const Error e = threads_.sema_value(handle, value)) return kernel_error(e);
+            uint8_t wire[4];
+            put_le(wire, 0, uint32_t(value), 4);
+            return c.rsi && memory_.write(c.rsi, wire, 4) ? 0 : kernel_error(fault);
+        }
+        // scePthreadSemTimedwait(sem, u32 usec): relative.
+        if (service == S::psem_timedwait)
+            return kernel_error(threads_.sema_wait_until(handle, std::chrono::system_clock::now() + std::chrono::microseconds(uint32_t(c.rsi))));
+        // sem_timedwait(sem, const struct timespec* abstime): CLOCK_REALTIME.
+        if (service == S::sem_timedwait) {
+            uint8_t spec[16];
+            if (!c.rsi || !memory_.read(c.rsi, spec, sizeof(spec))) return kernel_error(fault);
+            const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+            if (nanos < 0 || nanos >= 1000000000) return kernel_error(inval);
+            // Far deadlines (a game passing INT64_MAX) are capped to a day from now.
+            const auto now = std::chrono::system_clock::now();
+            const auto cap = now + std::chrono::hours(24);
+            const int64_t capSeconds = std::chrono::duration_cast<std::chrono::seconds>(cap.time_since_epoch()).count();
+            const auto deadline = seconds < 0 ? now : seconds >= capSeconds ? cap :
+                std::chrono::system_clock::time_point(std::chrono::duration_cast<std::chrono::system_clock::duration>(
+                    std::chrono::seconds(seconds) + std::chrono::nanoseconds(nanos)));
+            return kernel_error(threads_.sema_wait_until(handle, deadline));
+        }
         return kernel_error(threads_.sema_wait(handle, 1, 0, false));
+    }
+    // sceNetGetRandom(u32*): a random word. ORBIS_NET_EINVAL without one.
+    case S::net_random: {
+        if (!c.rdi) return signed32(0x80410116U);
+        std::random_device device;
+        return write(c.rdi, uint32_t(device()), 4) ? 0 : signed32(0x80410116U);
+    }
+    // sceNetGetSystemTime(u64*): the process time in microseconds (void).
+    case S::net_system_time: {
+        const uint64_t now = monotonic_us();
+        if (c.rdi) (void)write(c.rdi, now >= started_us_ ? now - started_us_ : 0, 8);
+        return 0;
+    }
+    // sceNetUsleep(s32 microseconds): as sceKernelUsleep; negative: EINVAL.
+    case S::net_usleep:
+        if (signed32(c.rdi) < 0) return signed32(0x80410116U);
+        return kernel_error(threads_.sleep(uint32_t(c.rdi)));
+    // pthread_cleanup_push(routine, argument), and __pthread_cleanup_push_imp
+    // with the caller's buffer third (libkernel keeps the stack itself, so
+    // the buffer is left alone). A full stack drops its oldest handler.
+    case S::cleanup_push: {
+        if (!c.rdi) return 0;
+        std::lock_guard<std::mutex> guard(cleanups_lock_);
+        auto& stack = cleanups_[thread];
+        if (stack.size() >= cleanup_limit) stack.erase(stack.begin());
+        stack.emplace_back(c.rdi, c.rsi);
+        return 0;
+    }
+    // sceNpMutexInit / sceNpLwMutexInit(mutex, name, flags): bit 0 makes it
+    // recursive. sceNpCondInit(cond, name, flags).
+    case S::np_mutex_init:
+        if (!threads_.known(thread)) return kernel_error(inval);
+        return kernel_error(threads_.init_typed(c.rdi, (c.rdx & 1) ? PS4Threads::recursive : PS4Threads::error_check, c.rsi));
+    case S::np_cond_init:
+        return threads_.known(thread) ? kernel_error(threads_.cond_init(c.rdi, 0, c.rsi)) : kernel_error(inval);
+    // sceNpCondTimedwait(cond, mutex, usec): 0 waits for good; a timeout is
+    // libSceNpCommon's own error.
+    case S::np_cond_timedwait: {
+        const Error e = threads_.cond_wait(c.rdi, c.rsi, thread, uint32_t(c.rdx) != 0, uint32_t(c.rdx));
+        return e == timedout ? signed32(0x8055800BU) : kernel_error(e);
+    }
+    // SceNpId: online ID text[16], terminator, 3 padding bytes, opt[8],
+    // reserved[8]. CmpNpId(a, b): 0 or NOT_MATCH; CmpNpIdInOrder(a, b, int*
+    // order): -1, 0 or 1; CmpOnlineId(a, b). The text compares as strncmp.
+    case S::np_cmp_npid: case S::np_cmp_npid_order: case S::np_cmp_online_id: {
+        const bool order = service == S::np_cmp_npid_order;
+        const size_t size = service == S::np_cmp_online_id ? 16 : 36;
+        uint8_t a[36]{}, b[36]{};
+        if (!c.rdi || !c.rsi || (order && !c.rdx)) return signed32(0x80550003U);
+        if (!memory_.read(c.rdi, a, size) || !memory_.read(c.rsi, b, size)) return signed32(0x80550003U);
+        int compare = 0;
+        for (size_t k = 0; k < 16 && !compare; ++k) {
+            compare = int(a[k]) - int(b[k]);
+            if (!a[k]) break;
+        }
+        for (size_t k = 20; k < size && !compare; ++k) compare = int(a[k]) - int(b[k]);
+        if (!order) return compare ? signed32(0x80550609U) : 0;
+        return write(c.rdx, uint32_t(compare < 0 ? -1 : compare > 0 ? 1 : 0), 4) ? 0 : signed32(0x80550003U);
+    }
+    // sceNpGetPlatformType(npid): from opt[4..7], "ps3", "psp2" or "ps4" (1-3),
+    // 0 for none.
+    case S::np_platform_type: {
+        uint8_t opt[4]{};
+        if (!c.rdi || !memory_.read(c.rdi + 24, opt, sizeof opt)) return signed32(0x80550003U);
+        if (!opt[0]) return 0;
+        const uint32_t tag = uint32_t(get_le(opt, 4));
+        return tag == 0x00337370 ? 1 : tag == 0x32707370 ? 2 : tag == 0x00347370 ? 3 : signed32(0x80550004U);
+    }
+    // sceNpGetSdkVersion(char[8]): the system version, "9.00".
+    case S::np_sdk_version: {
+        static const char text[] = "9.00";
+        return c.rdi && memory_.write(c.rdi, text, sizeof text) ? 0 : kernel_error(fault);
+    }
+    // sceNpGetSystemClockUsec(int64*): the monotonic clock.
+    case S::np_clock_usec:
+        return write(c.rdi, monotonic_us(), 8) ? 0 : kernel_error(fault);
+    // sceNpIntIsValidOnlineId(id): 3 to 16 letters, digits, '-' or '_',
+    // starting with a letter or digit, terminated. 1 or 0.
+    case S::np_valid_online_id: {
+        uint8_t id[17]{};
+        if (!c.rdi || !memory_.read(c.rdi, id, sizeof id) || id[16]) return 0;
+        size_t length = 0;
+        while (length < 16 && id[length]) ++length;
+        if (length < 3 || !std::isalnum(id[0])) return 0;
+        for (size_t k = 1; k < length; ++k)
+            if (!std::isalnum(id[k]) && id[k] != '_' && id[k] != '-') return 0;
+        return 1;
+    }
+    // libSceFont (maxps4_ps4_font.h). Float arguments: c.xmm, in order.
+    case S::font_memory_init: {
+        uint8_t seventh[8]{};
+        if (c.rsp) (void)memory_.read(c.rsp + 8, seventh, sizeof seventh);
+        return font_.memory_init(c.rdi, c.rsi, c.rdx, c.rcx, c.r8, c.r9, get_le(seventh, 8));
+    }
+    case S::font_memory_term: return font_.memory_term(c.rdi);
+    case S::font_select_library: return int64_t(font_.select(0));
+    case S::font_select_renderer: return int64_t(font_.select(1));
+    case S::font_select_glyphs: return int64_t(font_.select(2));
+    case S::font_create_library: return font_.create_library(c.rdi, c.rdx);
+    case S::font_create_library_edition: return font_.create_library(c.rdi, c.rcx);
+    case S::font_create_renderer: return font_.create_renderer(c.rdi, c.rdx);
+    case S::font_create_renderer_edition: return font_.create_renderer(c.rdi, c.rcx);
+    case S::font_destroy_library: return font_.destroy_library(c.rdi);
+    case S::font_destroy_renderer: return font_.destroy_renderer(c.rdi);
+    case S::font_library_call: return font_.library_call(c.rdi);
+    case S::font_open_set: return font_.open_set(c.rdi, uint32_t(c.rsi), c.r8);
+    case S::font_open_file: return font_.open_file(c.rdi, c.rsi, c.r8);
+    case S::font_open_memory: return font_.open_memory(c.rdi, c.rsi, uint32_t(c.rdx), c.r8);
+    case S::font_open_instance: return font_.open_instance(c.rdi, c.rsi, c.rdx);
+    case S::font_close: return font_.close(c.rdi);
+    case S::font_get_library: return font_.get_library(c.rdi, c.rsi);
+    case S::font_set_scale_pixel: case S::font_set_scale_point:
+    case S::font_render_scale_pixel: case S::font_render_scale_point:
+        return font_.set_scale(c.rdi, c.xmm[0], c.xmm[1], service == S::font_set_scale_point || service == S::font_render_scale_point,
+                               service == S::font_render_scale_pixel || service == S::font_render_scale_point);
+    case S::font_get_scale_pixel: case S::font_get_scale_point:
+    case S::font_get_render_scale_pixel: case S::font_get_render_scale_point:
+        return font_.get_scale(c.rdi, c.rsi, c.rdx, service == S::font_get_scale_point || service == S::font_get_render_scale_point,
+                               service == S::font_get_render_scale_pixel || service == S::font_get_render_scale_point);
+    case S::font_set_dpi: return font_.set_dpi(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx));
+    case S::font_set_slant: case S::font_render_slant: return font_.set_slant(c.rdi, c.xmm[0], service == S::font_render_slant);
+    case S::font_get_slant: case S::font_get_render_slant: return font_.get_slant(c.rdi, c.rsi, service == S::font_get_render_slant);
+    case S::font_set_weight: case S::font_render_weight:
+        return font_.set_weight(c.rdi, c.xmm[0], c.xmm[1], uint32_t(c.rsi), service == S::font_render_weight);
+    case S::font_get_weight: case S::font_get_render_weight:
+        return font_.get_weight(c.rdi, c.rsi, c.rdx, c.rcx, service == S::font_get_render_weight);
+    case S::font_bind: return font_.bind(c.rdi, c.rsi);
+    case S::font_unbind: return font_.unbind(c.rdi);
+    case S::font_call: return font_.font_call(c.rdi);
+    case S::font_horizontal_layout: case S::font_vertical_layout:
+        return font_.layout(c.rdi, c.rsi, service == S::font_vertical_layout);
+    case S::font_glyph_metrics: case S::font_render_glyph_metrics:
+        return font_.glyph_metrics(c.rdi, uint32_t(c.rsi), c.rdx, service == S::font_render_glyph_metrics);
+    case S::font_kerning: return font_.kerning(c.rdi, c.rcx);
+    case S::font_surface_init:
+        font_.surface_init(c.rdi, c.rsi, int32_t(c.rdx), int32_t(c.rcx), int32_t(c.r8), int32_t(c.r9));
+        return 0;
+    case S::font_surface_scissor:
+        font_.surface_scissor(c.rdi, int32_t(c.rsi), int32_t(c.rdx), int32_t(c.rcx), int32_t(c.r8));
+        return 0;
+    case S::font_surface_style: return font_.surface_style(c.rdi, c.rsi);
+    case S::font_render_glyph: return font_.render(c.rdi, uint32_t(c.rsi), c.rdx, c.xmm[0], c.xmm[1], c.rcx, c.r8);
+    case S::font_style_init: return font_.style_init(c.rdi);
+    case S::font_style_scale_pixel: case S::font_style_scale_point:
+        return font_.style_scale(c.rdi, c.xmm[0], c.xmm[1], service == S::font_style_scale_point);
+    case S::font_style_unset_scale: return font_.style_unset(c.rdi, 1);
+    case S::font_style_unset_slant: return font_.style_unset(c.rdi, 2);
+    case S::font_style_unset_weight: return font_.style_unset(c.rdi, 4);
+    case S::font_style_dpi: return font_.style_dpi(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx));
+    case S::font_style_slant: return font_.style_slant(c.rdi, c.xmm[0]);
+    case S::font_style_weight: return font_.style_weight(c.rdi, c.xmm[0], c.xmm[1], uint32_t(c.rsi));
+    case S::font_style_get_scale_pixel: return font_.style_get_scale(c.rdi, c.rsi, c.rdx);
+    // sceAudio3dGetSpeakerArrayMemorySize(speakers, is 3D): shadPS4's sizes.
+    case S::audio3d_speaker_size: return int64_t(32 + uint64_t(uint32_t(c.rdi)) * ((c.rsi & 0xff) ? 64 : 32));
+    // CreateSpeakerArray(Handle*, {positions*, u32 count (1-16), bool 3D,
+    // buffer*, size}*), DeleteSpeakerArray(handle).
+    case S::audio3d_speaker_create: {
+        uint8_t parameters[32]{};
+        if (!c.rdi || !c.rsi || !memory_.read(c.rsi, parameters, sizeof parameters)) return signed32(0x80EA0004U);
+        const uint32_t speakers = uint32_t(get_le(parameters + 8, 4));
+        if (!get_le(parameters, 8) || !speakers || speakers > 16) return signed32(0x80EA0004U);
+        std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+        const uint64_t handle = 0x5350000000ull + ++speaker_array_next_;
+        if (!write(c.rdi, handle, 8)) return signed32(0x80EA0004U);
+        speaker_arrays_[handle] = speakers;
+        return 0;
+    }
+    case S::audio3d_speaker_delete: {
+        std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+        return speaker_arrays_.erase(c.rdi) ? 0 : signed32(0x80EA0004U);
+    }
+    // GetSpeakerArrayMixCoefficients(handle, position (XMM0-1), spread (XMM2),
+    // float* out, count = the array's speakers): 1/sqrt(count) each.
+    case S::audio3d_speaker_mix: {
+        uint32_t speakers = 0;
+        {
+            std::lock_guard<std::mutex> guard(speaker_arrays_lock_);
+            const auto found = speaker_arrays_.find(c.rdi);
+            if (found != speaker_arrays_.end()) speakers = found->second;
+        }
+        if (!c.rsi || !speakers || uint32_t(c.rdx) != speakers) return signed32(0x80EA0004U);
+        const float gain = 1.f / std::sqrt(float(speakers));
+        uint8_t out[16 * 4]{};
+        for (uint32_t k = 0; k < speakers; ++k) std::memcpy(out + 4 * k, &gain, 4);
+        return memory_.write(c.rsi, out, 4 * size_t(speakers)) ? 0 : signed32(0x80EA0004U);
+    }
+    case S::gnm_debug_failure: return signed32(0x8EEE00FFU);
+    case S::http_uri_parse: case S::http_uri_build: case S::http_uri_copy: case S::http_uri_merge:
+    case S::http_uri_escape: case S::http_uri_unescape: case S::http_uri_sweep: case S::http_parse_status:
+    case S::http_parse_header:
+        return http(service, c);
+    case S::ime_param_init: {
+        if (!c.rdi) return 0;
+        uint8_t param[96]{};
+        put_le(param, 0, 0xffffffffu, 4);
+        return memory_.write(c.rdi, param, sizeof param) ? 0 : kernel_error(fault);
+    }
+    // pthread_mutexattr_getkind_np(attr): the attribute object itself (not a
+    // pointer to it), its type returned.
+    case S::mutexattr_kind: {
+        uint32_t type = 0;
+        const Error e = threads_.mutexattr_kind(c.rdi, type);
+        return e ? kernel_error(e) : int64_t(type);
     }
     // sceKernelUuidCreate(SceKernelUuid*): a random version 4 UUID.
     case S::uuid_create: {
@@ -2250,6 +3901,45 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::sched_param_get:
         return (!c.rsi || write(c.rsi, 1, 4)) && (!c.rdx || write(c.rdx, 700, 4)) ? 0 : kernel_error(fault);
     case S::net_unavailable: return kernel_error(notsup);
+    // libSceNet epoll. No socket ever opens, so a wait has nothing to report:
+    // it sleeps the time asked (a negative one: until EpollAbort or the run
+    // stops) instead of returning at once to a thread that would spin on it.
+    // Errors are libSceNet's: 0x80410100 | errno.
+    case S::net_epoll_create: {
+        if (c.rsi) return signed32(0x80410116U); // EINVAL: no flag exists
+        std::lock_guard<std::mutex> guard(epoll_lock_);
+        if (epolls_.size() >= 256) return signed32(0x80410118U); // EMFILE
+        int32_t id;
+        do id = 0x4000 + (next_epoll_++ & 0x3fff); while (epolls_.count(id));
+        epolls_[id] = false;
+        return id;
+    }
+    case S::net_epoll_control: case S::net_epoll_destroy: case S::net_epoll_abort: {
+        std::lock_guard<std::mutex> guard(epoll_lock_);
+        auto found = epolls_.find(signed32(c.rdi));
+        if (found == epolls_.end()) return signed32(0x80410109U); // EBADF
+        if (service == S::net_epoll_destroy) epolls_.erase(found);
+        else if (service == S::net_epoll_abort) found->second = true;
+        return 0;
+    }
+    // EpollWait(id, events*, count, timeout in microseconds): 0 events, or EINTR once aborted.
+    case S::net_epoll_wait: {
+        const int32_t id = signed32(c.rdi), timeout = signed32(c.rcx);
+        uint64_t left = timeout < 0 ? UINT64_MAX : uint64_t(timeout);
+        for (bool first = true;; first = false) {
+            {
+                std::lock_guard<std::mutex> guard(epoll_lock_);
+                auto found = epolls_.find(id);
+                if (found == epolls_.end()) return signed32(0x80410109U); // EBADF
+                if (first && (!c.rsi || signed32(c.rdx) <= 0)) return signed32(0x80410116U); // EINVAL
+                if (found->second) { found->second = false; return signed32(0x80410104U); } // EINTR
+            }
+            if (!left) return 0;
+            const uint64_t step = std::min<uint64_t>(left, 100000);
+            if (threads_.sleep(step) != ok) return signed32(0x80410104U);
+            if (left != UINT64_MAX) left -= step;
+        }
+    }
     // No PRT aperture is set: index, void** address, size_t* size.
     case S::prt_aperture: return (!c.rsi || write(c.rsi, 0, 8)) && (!c.rdx || write(c.rdx, 0, 8)) ? 0 : kernel_error(fault);
     // DiscMap: the game files are all installed, so there is no disc bitmap;
@@ -2266,16 +3956,126 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return valid(uint32_t(c.rdi)) && valid(uint32_t(c.rsi)) ? 0 : 0x08000000;
     }
     case S::pad_open: return pad_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), c.rcx);
+    case S::pad_open_ext: return pad_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), 0); // OpenExt's parameter: a different structure
     case S::pad_close: return pad_.close(signed32(c.rdi));
     case S::pad_handle: return pad_.get_handle(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx));
     case S::pad_read: return pad_.read(signed32(c.rdi), c.rsi, signed32(c.rdx), false);
     case S::pad_read_state: return pad_.read(signed32(c.rdi), c.rsi, 1, true);
     case S::pad_information: return pad_.information(signed32(c.rdi), c.rsi);
+    case S::pad_class_information: return pad_.class_information(signed32(c.rdi), c.rsi);
+    case S::pad_ext_information: return pad_.ext_information(signed32(c.rdi), c.rsi);
+    case S::pad_info: return pad_.info(c.rdi);
+    // sceNgs2SystemGetUserData(system, uintptr_t*): none set (SetUserData keeps nothing).
+    case S::ngs2_user_data:
+        if (!c.rdi) return signed32(0x804A0230U);
+        return !c.rsi || write(c.rsi, 0, 8) ? 0 : signed32(0x804A0230U);
+    // RemoteplayGetConnectionStatus(user, s32* status): no Remote Play session (0, disconnected).
+    case S::remoteplay_status: if (c.rsi) write(c.rsi, 0, 4); return 0;
     case S::audio_init: return audio_.initialize();
     case S::audio_open:
         return audio_.open(signed32(c.rdi), signed32(c.rsi), signed32(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9));
     case S::audio_close: return audio_.close(signed32(c.rdi));
     case S::audio_output: return audio_.output(signed32(c.rdi), c.rsi);
+    // GetLastOutputTime(handle, u64*): the process time (microseconds, as
+    // sceKernelGetProcessTime) at which the last buffer began to play; 0 before any.
+    case S::audio_last_time: {
+        int64_t age = 0;
+        bool played = false;
+        if (const int64_t e = audio_.last_output(signed32(c.rdi), age, played)) return e;
+        if (!c.rsi) return signed32(0x80260004U); // invalid pointer
+        const uint64_t now = monotonic_us(), process = now >= started_us_ ? now - started_us_ : 0;
+        const uint64_t at = !played ? 0 : age >= 0 ? (uint64_t(age) < process ? process - uint64_t(age) : 0) : process + uint64_t(-age);
+        return write(c.rsi, at, 8) ? 0 : signed32(0x80260004U);
+    }
+    // sceMouseOpen(user, type 0, index 0 or 1, {u8 flags (1 merged), ...}*): the
+    // handle is the index, as shadPS4 gives it.
+    case S::mouse_open: {
+        const uint32_t index = uint32_t(c.rdx);
+        if (signed32(c.rdi) < 0 || signed32(c.rsi) != 0 || index > 1) return int32_t(0x80DF0001U); // invalid argument
+        uint8_t flags = 0;
+        if (c.rcx && !memory_.read(c.rcx, &flags, 1)) return int32_t(0x80DF0001U);
+        const uint32_t bit = 1u << index;
+        if ((flags & 1) && index != 0) return int32_t(0x80DF0004U); // merged: index 0 only
+        if (mice_open_.fetch_or(bit) & bit) return int32_t(0x80DF0004U); // already opened
+        return int64_t(index);
+    }
+    // sceMouseRead(handle, data*, count 1..64): one entry, no mouse connected
+    // ({u64 time, bool connected, u32 buttons, s32 x, y, wheel, tilt, u8[8]}).
+    case S::mouse_read: case S::mouse_close: {
+        const int32_t handle = signed32(c.rdi);
+        if (service == S::mouse_read && (!c.rsi || signed32(c.rdx) < 1 || signed32(c.rdx) > 64)) return int32_t(0x80DF0001U);
+        if (handle < 0 || handle > 1 || !(mice_open_.load() & (1u << handle))) return int32_t(0x80DF0003U); // invalid handle
+        if (service == S::mouse_close) { mice_open_.fetch_and(~(1u << handle)); return 0; }
+        uint8_t data[40]{};
+        const uint64_t now = monotonic_us();
+        put_le(data, 0, now >= started_us_ ? now - started_us_ : 0, 8);
+        return memory_.write(c.rsi, data, sizeof(data)) ? 1 : int32_t(0x80DF0001U);
+    }
+    // sceKeyboardOpen: handle 1; ReadState(1, {s64 time, u8[8], u32 1, u32 keys, locks,
+    // modifiers, u16 codes[32]}*): no key down.
+    case S::keyboard_open: return 1;
+    case S::answer_true: return 1;
+    case S::main_soc_id: return 0x710f10;
+    // GetAppInfo(pid, OrbisKernelAppInfo*): 72 bytes; a param.sfo (has_param_sfo
+    // at 44), no title workaround bits.
+    case S::app_info: {
+        if (!c.rsi) return 0;
+        uint8_t info[72] = {};
+        info[44] = 1;
+        return memory_.write(c.rsi, info, sizeof info) ? 0 : kernel_error(fault);
+    }
+    // TitleWorkaroundIsEnabled(OrbisKernelTitleWorkaround* {version, align,
+    // u64 ids[2]}, bit, s32* result): the bit, below 0x3a.
+    case S::title_workaround: {
+        if (!c.rdi || !c.rdx) return kernel_error(fault);
+        const int32_t bit = signed32(c.rsi);
+        if (bit < 0 || bit >= 0x3a) return kernel_error(inval);
+        uint8_t ids[8];
+        if (!memory_.read(c.rdi + 8, ids, sizeof ids)) return kernel_error(fault);
+        return write(c.rdx, (get_le(ids, 8) >> bit) & 1, 4) ? 0 : kernel_error(fault);
+    }
+    // MemoryPoolGetBlockStats(stats*, size): four zero block counts (the pools are not used).
+    case S::pool_block_stats: {
+        if (!c.rdi || !c.rsi) return 0;
+        const uint8_t zeros[16] = {};
+        return memory_.write(c.rdi, zeros, std::min<uint64_t>(c.rsi, sizeof zeros)) ? 0 : kernel_error(fault);
+    }
+    // DebugOutText(unknown, text): debug output, as the game's standard output.
+    case S::debug_text: {
+        char text[1024];
+        if (!c.rsi || !memory_.read_cstring(c.rsi, text, sizeof text)) return 0;
+        const size_t length = std::strlen(text);
+        std::fwrite(text, 1, length, stderr);
+        std::lock_guard<std::mutex> guard(lock_);
+        console_.insert(console_.end(), text, text + length);
+        if (console_.size() > console_limit) console_.erase(console_.begin(), console_.end() - std::ptrdiff_t(console_limit));
+        return 0;
+    }
+    // Pool statistics: nothing allocated (the pools are not used).
+    case S::pool_stats:
+        if (!c.rsi) return 0;
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rsi + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    case S::np_party_members: return int32_t(0x80552506U); // not in a party
+    case S::np_party_state: return !c.rdi || write(c.rdi, 2, 2) ? 0 : int32_t(0x80552506U); // NotInParty
+    case S::mutex_isowned: return threads_.mutex_owned(c.rdi, thread) ? 1 : 0;
+    // GetUserColor(user, color*): players 1 to 4 blue, red, green, pink.
+    case S::user_color:
+        if (!c.rsi) return int32_t(0x80960005U); // invalid argument
+        return write(c.rsi, uint32_t(signed32(c.rdi) - 1) & 3, 4) ? 0 : int32_t(0x80960005U);
+    case S::keyboard_read: {
+        if (signed32(c.rdi) != 1) return int32_t(0x80DA0003U); // invalid handle
+        uint8_t data[96]{};
+        const uint64_t now = monotonic_us();
+        put_le(data, 0, now >= started_us_ ? now - started_us_ : 0, 8);
+        put_le(data, 16, 1, 4);
+        return c.rsi && memory_.write(c.rsi, data, sizeof(data)) ? 0 : int32_t(0x80DA0001U);
+    }
+    // GetSystemState({float loudness, u8[4], u64[3]}*): all zero, as shadPS4.
+    case S::audio_system_state:
+        if (!c.rdi) return signed32(0x80260004U);
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rdi + at, 0, 8)) return signed32(0x80260004U);
+        return 0;
     case S::user_terminate: return user_service_.terminate();
     case S::user_initial: return user_service_.initial_user(c.rdi);
     // Local multiplayer: users 2..4 exist once their controller was reported.
@@ -2289,7 +4089,34 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (!c.rsp || c.rsp > UINT64_MAX - 8 || !memory_.read(c.rsp + 8, pitch, 8)) return PS4VideoOut::error(2);
         return videoout_.set_attribute(c.rdi, uint32_t(c.rsi), uint32_t(c.rdx), uint32_t(c.rcx), uint32_t(c.r8), uint32_t(c.r9), uint32_t(get_le(pitch, 8)));
     }
-    case S::video_register: return videoout_.register_buffers(c.rdi, signed32(c.rsi), c.rdx, signed32(c.rcx), c.r8);
+    case S::video_change_attribute: return videoout_.change_attribute(c.rdi, signed32(c.rsi), c.rdx);
+    case S::video_register: {
+        const int64_t result = videoout_.register_buffers(c.rdi, signed32(c.rsi), c.rdx, signed32(c.rcx), c.r8);
+        // A refused buffer address (0x80290013): which one and how much of it
+        // is mapped readable, in the stop report (games quit on this error).
+        if (result == int32_t(0x80290013)) {
+            auto hex = [](uint64_t value) { char text[20]; std::snprintf(text, sizeof text, "%llx", (unsigned long long)value); return std::string(text); };
+            uint8_t attribute[24] = {};
+            (void)memory_.read(c.r8, attribute, sizeof(attribute));
+            const uint64_t pitch = get_le(attribute + 20, 4), height = get_le(attribute + 16, 4), bytes = pitch * height * 4;
+            std::string line = "[MaxPS4] sceVideoOutRegisterBuffers refusé : format 0x" + hex(get_le(attribute, 4)) +
+                " tiling " + std::to_string(get_le(attribute + 4, 4)) + " " + std::to_string(get_le(attribute + 12, 4)) + "x" +
+                std::to_string(height) + " pitch " + std::to_string(pitch) + " (" + std::to_string(bytes >> 10) + " Kio)";
+            for (int32_t i = 0; i < signed32(c.rcx) && i < 16; ++i) {
+                uint8_t wire[8] = {};
+                const uint64_t address = memory_.read(c.rdx + uint64_t(i) * 8, wire, 8) ? get_le(wire, 8) : 0;
+                const size_t readable = address ? std::max(memory_.contiguous(address, size_t(bytes), 4),
+                                                           dynamic_ ? dynamic_->contiguous(address, size_t(bytes), 4) : 0) : 0;
+                line += " · image " + std::to_string(i) + " 0x" + hex(address) + " lisible " + std::to_string(readable >> 10) + " Kio";
+            }
+            line += "\n";
+            std::lock_guard<std::mutex> guard(lock_);
+            for (const auto& entry : batch_log_) line += "[MaxPS4]   BatchMap " + entry + "\n";
+            console_.insert(console_.end(), line.begin(), line.end());
+            if (console_.size() > console_limit) console_.erase(console_.begin(), console_.end() - std::ptrdiff_t(console_limit));
+        }
+        return result;
+    }
     case S::video_unregister: return videoout_.unregister_buffers(c.rdi, signed32(c.rsi));
     case S::video_submit: videoout_.pace(); return videoout_.submit(c.rdi, signed32(c.rsi), signed32(c.rdx), c.rcx);
     case S::video_pending: return videoout_.pending(c.rdi);
@@ -2316,8 +4143,32 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     }
     case S::counter_frequency: return 1000000000;
     case S::kernel_sleep: return kernel_error(threads_.sleep(uint64_t(uint32_t(c.rdi)) * 1000000));
+    // sysconf(name), FreeBSD numbering: the values a PS4 game asks for, others invalid.
+    case S::sysconf:
+        switch (signed32(c.rdi)) {
+        case 1: return 262144;   // ARG_MAX
+        case 3: return 128;      // CLK_TCK
+        case 4: return 1023;     // NGROUPS_MAX
+        case 5: return 1024;     // OPEN_MAX
+        case 47: return 16384;   // PAGESIZE
+        case 57: return 8;       // NPROCESSORS_CONF
+        case 58: return 7;       // NPROCESSORS_ONLN: the cores a game runs on
+        default: return kernel_error(inval);
+        }
     case S::np_state: return c.rsi && write(c.rsi, 1, 4) ? 0 : signed32(0x80550003U); // 1: signed out.
     case S::np_signed_out: return signed32(0x80550006U);
+    case S::camera_not_connected: return signed32(0x802E0010U);
+    case S::move_open: return 0x30b0100;
+    case S::hmd_disconnected: return signed32(0x81110004U);
+    // OrbisHmdDeviceInformation (32 bytes): status NOT_DETECTED (2), the rest 0.
+    case S::hmd_device_info: {
+        if (!c.rdi) return signed32(0x81110008U);
+        uint8_t info[32]{};
+        info[0] = 2;
+        return memory_.write(c.rdi, info, sizeof info) ? 0 : signed32(0x81110008U);
+    }
+    case S::save_transfer_mount: return c.rdi && c.rsi ? signed32(0x809F0008U) : signed32(0x809F0000U);
+    case S::entitlement_key: return c.rsi && c.rdx ? signed32(0x80D90007U) : signed32(0x80D90002U);
     case S::np_create_request: return next_np_request_++;
     // sceAppContentInitialize(initParam, bootParam*): bootParam.attr 0 (normal boot).
     case S::app_init: return !c.rsi || write(c.rsi, 0, 4) ? 0 : signed32(0x80D90002U);
@@ -2333,8 +4184,15 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         if (c.rdi > 4 || !c.rsi) return signed32(0x80D90002U);
         return write(c.rsi, c.rdi == 0 ? 3 : 0, 4) ? 0 : signed32(0x80D90002U);
     case S::app_temp_mount: return temp_mount(c.rsi);
+    case S::app_temp_mount1: return temp_mount(c.rdi); // TemporaryDataMount(mountPoint*), before Mount2's option
     case S::rtc_current_tick: case S::rtc_current_clock: case S::rtc_current_local:
     case S::rtc_get_tick: case S::rtc_set_tick: case S::rtc_resolution: case S::rtc_utc_to_local: case S::rtc_time_t:
+    case S::rtc_add_micro: case S::rtc_add_seconds: case S::rtc_add_minutes: case S::rtc_add_hours:
+    case S::rtc_add_days: case S::rtc_add_weeks: case S::rtc_add_months: case S::rtc_add_years:
+    case S::rtc_compare: case S::rtc_check_valid: case S::rtc_day_of_week: case S::rtc_days_in_month:
+    case S::rtc_leap_year: case S::rtc_local_to_utc: case S::rtc_set_time_t: case S::rtc_get_filetime:
+    case S::rtc_set_filetime: case S::rtc_format_3339: case S::rtc_format_3339_local: case S::rtc_format_2822:
+    case S::rtc_format_2822_local: case S::rtc_get_dos: case S::rtc_set_dos: case S::rtc_parse_3339: case S::rtc_parse_any:
         return rtc(service, c);
     // GetGameInfo(context, handle, details*, data*), GetGroupInfo and
     // GetTrophyInfo(context, handle, id, details*, data*): each structure
@@ -2352,6 +4210,8 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         const bool game = service == S::trophy_game_info;
         return zero_sized(game ? c.rdx : c.rcx) && zero_sized(game ? c.rcx : c.r8) ? 0 : signed32(0x80551604U);
     }
+    // Get{Game,Group,Trophy}Icon(context, handle, [id,] buffer, u64* size): ICON_FILE_NOT_FOUND.
+    case S::trophy_no_icon: return signed32(0x80551614U);
     // GetTrophyUnlockState(context, handle, flag array* (128 bits), u32* count).
     case S::trophy_unlock_state: {
         const uint8_t none[16] = {};
@@ -2365,9 +4225,87 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::trophy_unlock: return !c.rcx || write(c.rcx, uint32_t(-1), 4) ? 0 : signed32(0x80551604U);
     case S::save_init: return 0;
     case S::save_mount1: case S::save_umount2: case S::save_search: case S::save_set_param: case S::save_get_param:
-    case S::save_save_icon: case S::save_load_icon: case S::save_delete: case S::save_mount_info: case S::save_event:
+    case S::save_save_icon: case S::save_load_icon: case S::save_delete: case S::save_mount_info: case S::save_event: case S::save_no_backup:
     case S::save_progress: case S::save_memory_setup: case S::save_memory_get: case S::save_memory_set:
+    case S::save_memory_setup2: case S::save_memory_get2: case S::save_memory_set2:
         return save_service(service, c);
+    // libSceAjm (MP3 and AT9, maxps4_ps4_ajm.h). The Ra job helpers take their last
+    // arguments on the stack (7th at RSP+8) and return the batch's new end.
+    case S::ajm_initialize: return ajm_.initialize(c.rsi);
+    case S::ajm_finalize: ajm_.reset(); return 0;
+    case S::ajm_module_register: case S::ajm_module_unregister: return 0;
+    case S::ajm_instance_create: return ajm_.instance_create(uint32_t(c.rsi), c.rdx, c.rcx);
+    case S::ajm_instance_destroy: return ajm_.instance_destroy(uint32_t(c.rsi));
+    case S::ajm_job_control: case S::ajm_job_run: {
+        uint64_t stack[4] = {};
+        const size_t words = service == S::ajm_job_run ? 4 : 2;
+        if (!c.rsp || !memory_.read(c.rsp + 8, stack, words * 8)) return 0;
+        if (service == S::ajm_job_control)
+            return int64_t(ajm_.job_control(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0]));
+        return int64_t(ajm_.job_run(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
+    }
+    // RunSplitBufferRa(batch, instance, flags, AjmBuffer* inputs, count, AjmBuffer*
+    // outputs, then on the stack: count, sideband, sideband size, return address).
+    case S::ajm_job_split: {
+        uint64_t stack[3] = {};
+        if (!c.rsp || !memory_.read(c.rsp + 8, stack, sizeof stack)) return 0;
+        return int64_t(ajm_.job_run_split(c.rdi, uint32_t(c.rsi), c.rdx, c.rcx, c.r8, c.r9, stack[0], stack[1], stack[2]));
+    }
+    case S::ajm_job_inline: return int64_t(ajm_.job_inline(c.rdi, c.rsi, c.rdx, c.rcx));
+    case S::ajm_mp3_parse: return ajm_.parse_mp3_frame(c.rdi, uint32_t(c.rsi), signed32(c.rdx), c.rcx);
+    // InstanceCodecType(instance): the codec in an instance id's bits 14-18.
+    case S::ajm_codec_type: return int64_t((c.rdi >> 14) & 0x1f);
+    case S::ajm_batch_start: return ajm_.batch_start(c.rsi, c.rdx, c.r9);
+    // libSceAudio3d (maxps4_ps4_audio3d.h).
+    // libSceFiber (maxps4_ps4_fiber.h). _sceFiberInitializeImpl(fiber, name,
+    // entry, argOnInitialize, addrContext, sizeContext, optParam, buildVersion)
+    // and the internal-option form (optParam, flags, buildVersion): seventh
+    // and later on the stack, past the return address.
+    case S::fiber_initialize:
+    case S::fiber_initialize_option: {
+        uint64_t stack[2] = {};
+        if (!c.rsp || c.rsp > UINT64_MAX - 24 || !memory_.read(c.rsp + 8, stack, sizeof stack)) return PS4Fibers::error_null;
+        const uint32_t flags = service == S::fiber_initialize_option ? uint32_t(stack[1]) : 0u;
+        return fibers_.initialize(c.rdi, c.rsi, c.rdx, c.rcx, c.r8, c.r9, stack[0], flags);
+    }
+    case S::fiber_option_initialize: return fibers_.option_initialize(c.rdi);
+    case S::fiber_finalize: return fibers_.finalize(c.rdi);
+    case S::fiber_get_info: return fibers_.get_info(c.rdi, c.rsi);
+    case S::fiber_rename: return fibers_.rename(c.rdi, c.rsi);
+    case S::fiber_size_check_start: return fibers_.start_size_check(uint32_t(c.rdi));
+    case S::fiber_size_check_stop: return fibers_.stop_size_check();
+    case S::fiber_get_self: return fibers_.get_self(thread, c.rdi);
+    case S::fiber_frame_pointer: return fibers_.frame_pointer(thread, c.rdi);
+    // Context switches need the caller's registers: only through fiber().
+    case S::fiber_run: case S::fiber_attach_run: case S::fiber_switch: case S::fiber_attach_switch: case S::fiber_return:
+        return kernel_error(nosys);
+    case S::audio3d_initialize: return audio3d_.initialize(int64_t(c.rdi));
+    case S::audio3d_terminate: return audio3d_.terminate();
+    case S::audio3d_default_parameters: return audio3d_.default_parameters(c.rdi);
+    case S::audio3d_port_open: return audio3d_.port_open(signed32(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_port_create: return audio3d_.port_create(uint32_t(c.rdi), uint32_t(c.rsi), int64_t(c.rdx), c.rcx);
+    case S::audio3d_port_close: return audio3d_.port_close(uint32_t(c.rdi));
+    case S::audio3d_object_reserve: return audio3d_.object_reserve(uint32_t(c.rdi), c.rsi);
+    case S::audio3d_object_unreserve: return audio3d_.object_unreserve(uint32_t(c.rdi), uint32_t(c.rsi));
+    case S::audio3d_object_attribute: return audio3d_.object_attribute(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, c.r8);
+    case S::audio3d_object_attributes: return audio3d_.object_attributes(uint32_t(c.rdi), uint32_t(c.rsi), c.rdx, c.rcx);
+    case S::audio3d_bed_write: return audio3d_.bed_write(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, uint32_t(c.r8), 0);
+    case S::audio3d_bed_write2: return audio3d_.bed_write(uint32_t(c.rdi), uint32_t(c.rsi), uint32_t(c.rdx), c.rcx, uint32_t(c.r8), uint32_t(c.r9));
+    case S::audio3d_advance: return audio3d_.advance(uint32_t(c.rdi));
+    case S::audio3d_push: return audio3d_.push(uint32_t(c.rdi), uint32_t(c.rsi));
+    case S::audio3d_flush: return audio3d_.flush(uint32_t(c.rdi));
+    case S::audio3d_queue_level: return audio3d_.queue_level(uint32_t(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_attributes_supported: return audio3d_.attributes_supported(uint32_t(c.rdi), c.rsi, c.rdx);
+    case S::audio3d_out_open: {
+        // AudioOutOpen(port, user, type, index, length, frequency, param): param on the stack.
+        uint64_t param = 0;
+        if (!c.rsp || !memory_.read(c.rsp + 8, &param, 8)) return PS4Audio3d::error_invalid_parameter;
+        return audio3d_.audio_out_open(uint32_t(c.rdi), signed32(c.rsi), signed32(c.rdx), signed32(c.rcx), uint32_t(c.r8), uint32_t(c.r9), uint32_t(param));
+    }
+    case S::audio3d_out_output: return audio3d_.audio_out_output(signed32(c.rdi), c.rsi);
+    case S::audio3d_out_outputs: return audio3d_.audio_out_outputs(c.rdi, uint32_t(c.rsi));
+    case S::audio3d_out_close: return audio3d_.audio_out_close(signed32(c.rdi));
+    case S::ajm_batch_wait: return 0;
     case S::save_term: save_umount(0); return 0;
     case S::save_mount2: return save_mount(c.rdi, c.rsi);
     case S::save_umount: return save_umount(c.rdi);
@@ -2389,6 +4327,42 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return c.rdi && write(c.rdi + 4, 0, 4) && write(c.rdi + 8, 1, 4) ? 0 : signed32(0x80B80004U);
     case S::msg_close: if (msg_dialog_status_) msg_dialog_status_ = 3; return 0;
     case S::msg_term: msg_dialog_status_ = 0; return 0;
+    // sceImeDialogInit(OrbisImeDialogParam*, extended*): finished at once, OK,
+    // with the text the game put in its input buffer (u16 at +40, its length
+    // limit at +36). An empty one gets the placeholder (+64), or "Player": a
+    // name left empty may only bring the keyboard back.
+    case S::ime_dialog_init: {
+        if (ime_dialog_status_) return signed32(0x80BC0001U);
+        if (!c.rdi) return signed32(0x80BC0031U);
+        uint8_t param[96];
+        if (!memory_.read(c.rdi, param, sizeof param)) return signed32(0x80BC0031U);
+        const uint64_t buffer = get_le(param + 40, 8), placeholder = get_le(param + 64, 8);
+        const uint32_t limit = uint32_t(get_le(param + 36, 4));
+        uint16_t first = 0;
+        if (buffer && limit && memory_.read(buffer, &first, 2) && !first) {
+            std::vector<uint16_t> text;
+            for (uint16_t ch = 0; placeholder && text.size() < limit && memory_.read(placeholder + 2 * text.size(), &ch, 2) && ch;)
+                text.push_back(ch);
+            if (text.empty()) for (const char* p = "Player"; *p && text.size() < limit; ++p) text.push_back(uint16_t(*p));
+            text.push_back(0);
+            if (!memory_.write(buffer, text.data(), 2 * text.size())) return signed32(0x80BC0031U);
+        }
+        ime_dialog_status_ = 2; ime_dialog_end_ = 0;
+        return 0;
+    }
+    case S::ime_dialog_status: return ime_dialog_status_;
+    // OrbisImeDialogResult: endstatus@0, 12 reserved bytes.
+    case S::ime_dialog_result:
+        if (!ime_dialog_status_) return signed32(0x80BC0107U);
+        return c.rdi && write(c.rdi, ime_dialog_end_, 4) ? 0 : signed32(0x80BC0031U);
+    case S::ime_dialog_term:
+        if (!ime_dialog_status_) return signed32(0x80BC0107U);
+        ime_dialog_status_ = ime_dialog_end_ = 0;
+        return 0;
+    case S::ime_dialog_abort:
+        if (!ime_dialog_status_) return signed32(0x80BC0105U);
+        ime_dialog_status_ = 2; ime_dialog_end_ = 2;
+        return 0;
     case S::error_init: error_dialog_status_ = 1; return 0;
     case S::error_open: error_dialog_status_ = 3; return 0;
     case S::error_status: return error_dialog_status_;
@@ -2444,15 +4418,20 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return int64_t(page);
     }
     // Outputs(OrbisAudioOutOutputParam* {s32 handle; u32; const void* samples}, count).
+    // Outputs(OrbisAudioOutOutputParam* (handle, samples*), count): the
+    // buffers in order; the frames per buffer, as shadPS4.
     case S::audio_outputs: {
         if (!c.rdi || !c.rsi || c.rsi > 25) return signed32(0x8026000AU);
-        int64_t result = 0;
-        for (uint64_t i = 0; i < c.rsi && !result; ++i) {
+        int64_t frames = 0;
+        for (uint64_t i = 0; i < c.rsi; ++i) {
             uint8_t entry[16];
             if (!memory_.read(c.rdi + 16 * i, entry, sizeof(entry))) return signed32(0x80260005U);
-            result = audio_.output(signed32(get_le(entry, 4)), get_le(entry + 8, 8));
+            const int32_t handle = signed32(get_le(entry, 4));
+            const int64_t result = audio_.output(handle, get_le(entry + 8, 8));
+            if (result < 0) return result;
+            if (i == 0) frames = audio_.frames(handle);
         }
-        return result;
+        return frames;
     }
     // GetPortState(handle, state*): the main output, stereo, full volume.
     case S::audio_port_state: {
@@ -2477,6 +4456,64 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::user_event_add: case S::user_event_add_edge:
         return kernel_error(threads_.user_event_add(c.rdi, signed32(c.rsi), service == S::user_event_add_edge));
     case S::user_event_delete: return kernel_error(threads_.user_event_delete(c.rdi, signed32(c.rsi)));
+    // kqueue(): the queue's handle is the descriptor.
+    case S::posix_kqueue: {
+        uint64_t handle = 0;
+        const Error e = threads_.equeue_open(handle);
+        return e ? kernel_error(e) : int64_t(handle);
+    }
+    // kevent(kq, changelist, nchanges, eventlist, nevents, timeout): each
+    // change (32 bytes: u64 ident, s16 filter, u16 flags, u32 fflags, s64
+    // data, u64 udata) first, as shadPS4 applies them: EVFILT_USER (-11)
+    // added (EV_ADD 1, EV_CLEAR 0x20 edge), deleted (EV_DELETE 2) or
+    // triggered (NOTE_TRIGGER 0x1000000, udata kept); EVFILT_TIMER (-7) added
+    // every `data` ms or deleted; other filters left alone. Then up to
+    // nevents events, waiting until timeout (null: no limit). The count.
+    case S::posix_kevent: {
+        const int64_t changes = int64_t(c.rdx), wanted = int64_t(c.r8);
+        if (changes < 0 || wanted < 0 || (changes && !c.rsi)) return kernel_error(inval);
+        for (int64_t k = 0; k < changes; ++k) {
+            uint8_t e[32];
+            if (c.rsi > UINT64_MAX - uint64_t(k) * 32 - 31 || !memory_.read(c.rsi + uint64_t(k) * 32, e, sizeof e))
+                return kernel_error(fault);
+            const uint64_t ident = get_le(e, 8), data = get_le(e + 16, 8), udata = get_le(e + 24, 8);
+            const int16_t filter = int16_t(get_le(e + 8, 2));
+            const uint32_t flags = uint32_t(get_le(e + 10, 2)), fflags = uint32_t(get_le(e + 12, 4));
+            Error result = ok;
+            if (filter == -11) {
+                if (flags & 1) result = threads_.user_event_add(c.rdi, int32_t(ident), (flags & 0x20) != 0);
+                if (result == ok && (flags & 2)) result = threads_.user_event_delete(c.rdi, int32_t(ident));
+                if (result == ok && (fflags & 0x1000000)) result = threads_.user_event_trigger(c.rdi, int32_t(ident), udata);
+            } else if (filter == -7) {
+                if (flags & 1) result = threads_.timer_event_add(c.rdi, int32_t(ident), std::max<uint64_t>(data, 1) * 1000000, udata, false);
+                if (result == ok && (flags & 2)) result = threads_.timer_event_delete(c.rdi, int32_t(ident), false);
+            }
+            if (result != ok) return kernel_error(result);
+        }
+        if (!wanted) return 0;
+        int64_t micros = -1;
+        if (c.r9) {
+            uint8_t spec[16];
+            if (!memory_.read(c.r9, spec, sizeof spec)) return kernel_error(fault);
+            const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+            if (seconds < 0 || nanos < 0 || nanos >= 1000000000) return kernel_error(inval);
+            micros = std::min<int64_t>(seconds, 86400 * 365) * 1000000 + nanos / 1000;
+        }
+        int32_t returned = 0;
+        const Error e = threads_.kevent_wait(c.rdi, c.rcx, int32_t(std::min<int64_t>(wanted, INT32_MAX)), micros, returned);
+        return e ? kernel_error(e) : returned;
+    }
+    // AddTimerEvent(queue, id, usec, udata); AddHRTimerEvent(queue, id, const timespec*, udata).
+    case S::timer_event_add: return kernel_error(threads_.timer_event_add(c.rdi, signed32(c.rsi), uint64_t(uint32_t(c.rdx)) * 1000, c.rcx, false));
+    case S::hrtimer_event_add: {
+        uint8_t spec[16];
+        if (!c.rdx || !memory_.read(c.rdx, spec, sizeof(spec))) return kernel_error(fault);
+        const int64_t seconds = int64_t(get_le(spec, 8)), nanos = int64_t(get_le(spec + 8, 8));
+        if (seconds < 0 || nanos < 0 || nanos >= 1000000000 || seconds > 86400 * 365) return kernel_error(inval);
+        return kernel_error(threads_.timer_event_add(c.rdi, signed32(c.rsi), uint64_t(seconds) * 1000000000 + uint64_t(nanos), c.rcx, true));
+    }
+    case S::timer_event_delete: case S::hrtimer_event_delete:
+        return kernel_error(threads_.timer_event_delete(c.rdi, signed32(c.rsi), service == S::hrtimer_event_delete));
     case S::user_event_trigger: return kernel_error(threads_.user_event_trigger(c.rdi, signed32(c.rsi), c.rdx));
     case S::event_id: case S::event_filter: case S::event_data: case S::event_fflags:
     case S::event_error: case S::event_user_data: {
@@ -2533,6 +4570,243 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::sigfillset: // sigset_t: 128 bits.
         return write(c.rdi, UINT64_MAX, 8) && write(c.rdi + 8, UINT64_MAX, 8) ? 0 : kernel_error(fault);
     case S::signal: return 0; // SIG_DFL: signals are never delivered.
+    // sigset_t: 128 bits; signal numbers 1 to 128.
+    case S::sigset_empty: return write(c.rdi, 0, 8) && write(c.rdi + 8, 0, 8) ? 0 : kernel_error(fault);
+    case S::sigset_add: case S::sigset_del: case S::sigset_member: {
+        const int32_t number = signed32(c.rsi);
+        if (number < 1 || number > 128) return kernel_error(inval);
+        uint8_t set[16];
+        if (!c.rdi || !memory_.read(c.rdi, set, sizeof(set))) return kernel_error(fault);
+        const unsigned bit = unsigned(number - 1);
+        if (service == S::sigset_member) return (set[bit / 8] >> (bit % 8)) & 1;
+        if (service == S::sigset_add) set[bit / 8] = uint8_t(set[bit / 8] | (1u << (bit % 8)));
+        else set[bit / 8] = uint8_t(set[bit / 8] & ~(1u << (bit % 8)));
+        return memory_.write(c.rdi, set, sizeof(set)) ? 0 : kernel_error(fault);
+    }
+    // pthread_sigmask/sigprocmask(how, set*, old*): nothing is blocked.
+    case S::sig_mask: {
+        const int32_t how = signed32(c.rdi);
+        if (c.rsi && (how < 1 || how > 3)) return kernel_error(inval); // SIG_BLOCK, UNBLOCK, SETMASK
+        return !c.rdx || (write(c.rdx, 0, 8) && write(c.rdx + 8, 0, 8)) ? 0 : kernel_error(fault);
+    }
+    // sigaction(signal, act*, old*): the old action is the default one (32 zero bytes).
+    case S::sig_action: {
+        const int32_t number = signed32(c.rdi);
+        if (number < 1 || number > 128 || number == 9 || number == 17 || number == 32) return kernel_error(inval); // KILL, STOP, THR
+        if (!c.rdx) return 0;
+        for (uint64_t at = 0; at < 32; at += 8) if (!write(c.rdx + at, 0, 8)) return kernel_error(fault);
+        return 0;
+    }
+    // sigaltstack(stack*, old*): {sp, size, flags}, none set up (SS_DISABLE).
+    case S::sig_altstack:
+        if (!c.rsi) return 0;
+        return write(c.rsi, 0, 8) && write(c.rsi + 8, 0, 8) && write(c.rsi + 16, 4, 8) ? 0 : kernel_error(fault);
+    // pthread_setcancelstate/type(new, old*): the old one is ENABLE / DEFERRED (0).
+    case S::optional_zero: return !c.rsi || write(c.rsi, 0, 4) ? 0 : kernel_error(fault);
+    // pthread_getaffinity_np(thread, size, set*), pthread_attr_getaffinity_np(attr, size, set*):
+    // the 7 cores a game may use.
+    case S::affinity_np: {
+        const uint64_t bytes = std::min<uint64_t>(c.rsi, 128);
+        if (!c.rdx || !bytes) return kernel_error(inval);
+        for (uint64_t at = 0; at < bytes; ++at) if (!write(c.rdx + at, at ? 0 : 0x7f, 1)) return kernel_error(fault);
+        return 0;
+    }
+    // sceKernelError(errno): the Orbis code of a POSIX error.
+    case S::kernel_error_code: {
+        const int32_t posix_error = signed32(c.rdi);
+        return posix_error ? signed32(0x80020000U + uint32_t(posix_error)) : 0;
+    }
+    case S::kernel_timezone: return !c.rdi || write(c.rdi, 0, 8) ? 0 : kernel_error(fault); // {minuteswest, dsttime}
+    case S::open_psid: {
+        static constexpr uint8_t psid[16] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        return c.rdi && memory_.write(c.rdi, psid, sizeof(psid)) ? 0 : kernel_error(inval);
+    }
+    // The highest SDK version the system (9.00) accepts.
+    case S::allowed_sdk: return c.rdi && write(c.rdi, 0x09008fff, 4) ? 0 : kernel_error(inval);
+    // libSceZlib. Initialize(buffer, size) (the work buffer is not needed), Finalize().
+    case S::zlib_init: case S::zlib_finalize: {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (service == S::zlib_init && zlib_ready_) return signed32(0x81120033U);      // already initialized
+        if (service == S::zlib_finalize && !zlib_ready_) return signed32(0x81120032U); // not initialized
+        zlib_ready_ = service == S::zlib_init;
+        zlib_finished_.clear();
+        zlib_results_.clear();
+        zlib_next_ = 1;
+        ++zlib_epoch_;
+        zlib_finished_cv_.notify_all();
+        return 0;
+    }
+    // Inflate(src, u32 srcLength, dst, u32 dstLength, u64* requestId): a zlib stream
+    // into at most 64 KiB (a multiple of 2 KiB), finished before it returns.
+    case S::zlib_inflate: {
+        const uint32_t source_length = uint32_t(c.rsi), room = uint32_t(c.rcx);
+        {
+            std::lock_guard<std::mutex> guard(zlib_lock_);
+            if (!zlib_ready_) return signed32(0x81120032U);
+        }
+        if (!c.rdi || !source_length || !c.rdx || !room || !c.r8 || room > 0x10000 || room % 0x800)
+            return signed32(0x81120016U); // invalid
+        // The stream as far as it is mapped: a game may pass the rest of its buffer.
+        std::vector<uint8_t> source(std::min<uint32_t>(source_length, 0x40000));
+        size_t have = 0;
+        while (have < source.size()) {
+            const size_t piece = std::min<size_t>(source.size() - have, 0x1000 - ((c.rdi + have) & 0xfff));
+            if (!memory_.read(c.rdi + have, source.data() + have, piece)) break;
+            have += piece;
+        }
+        std::vector<uint8_t> out(room);
+        size_t written = 0;
+        const InflateStatus inflated = zlib_uncompress(source.data(), have, out.data(), out.size(), written);
+        if (written && !memory_.write(c.rdx, out.data(), written)) return signed32(0x8112000EU); // fault
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        const uint64_t id = zlib_next_++;
+        if (!write(c.r8, id, 8)) return signed32(0x8112000EU);
+        const int32_t status = inflated == InflateStatus::ok ? 0
+                             : inflated == InflateStatus::no_space ? signed32(0x8112001CU)  // no space
+                                                                   : signed32(0x811200FFU); // fatal
+        zlib_results_[id] = {uint32_t(written), status};
+        while (zlib_results_.size() > 4096) zlib_results_.erase(zlib_results_.begin());
+        zlib_finished_.push_back(id);
+        zlib_finished_cv_.notify_all();
+        return 0;
+    }
+    // WaitForDone(u64* requestId, const u32* timeoutMs): the next finished request,
+    // no timeout without one.
+    case S::zlib_wait: {
+        if (!c.rdi) return signed32(0x81120016U);
+        uint32_t timeout_ms = 0;
+        if (c.rsi) {
+            uint8_t wire[4];
+            if (!memory_.read(c.rsi, wire, sizeof(wire))) return signed32(0x8112000EU);
+            timeout_ms = uint32_t(get_le(wire, 4));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        std::unique_lock<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        const uint64_t epoch = zlib_epoch_;
+        while (zlib_finished_.empty()) {
+            if (c.rsi && std::chrono::steady_clock::now() >= deadline) return signed32(0x81120027U); // timed out
+            const auto slice = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+            zlib_finished_cv_.wait_until(guard, c.rsi ? std::min(deadline, slice) : slice);
+            if (zlib_epoch_ != epoch || !zlib_ready_) return signed32(0x81120032U); // finalized meanwhile
+        }
+        const uint64_t id = zlib_finished_.front();
+        zlib_finished_.pop_front();
+        guard.unlock();
+        return write(c.rdi, id, 8) ? 0 : signed32(0x8112000EU);
+    }
+    // libScePngDec. QueryMemorySize/Create({u32 size, u32 attribute, u32 maxImageWidth}*...):
+    // the work memory is not used; the handle is its address.
+    case S::png_query: case S::png_create: {
+        constexpr int64_t invalid_addr = int32_t(0x80690001U), invalid_size = int32_t(0x80690002U), invalid_param = int32_t(0x80690003U);
+        uint8_t param[12];
+        if (!c.rdi || !memory_.read(c.rdi, param, sizeof(param))) return invalid_param;
+        const uint32_t attribute = uint32_t(get_le(param + 4, 4)), max_width = uint32_t(get_le(param + 8, 4));
+        if (attribute > 1) return service == S::png_query ? invalid_addr : invalid_param; // as shadPS4
+        if (max_width - 1 > 1000000) return invalid_size;
+        if (service == S::png_query) return 16;
+        if (!c.rsi || !c.rcx) return invalid_addr;
+        return write(c.rcx, c.rsi, 8) ? 0 : invalid_addr;
+    }
+    case S::png_delete: return c.rdi ? 0 : int32_t(0x80690004U);
+    // ParseHeader({png*, u32 size}*, info*) and Decode(handle, {png*, image*, u32 pngSize,
+    // u32 imageSize, u16 format (0 RGBA, 1 BGRA), u16 alpha, u32 pitch}*, info*).
+    // info: u32 width, height, u16 color space, bit depth, u32 flags (1 Adam7, 2 tRNS).
+    case S::png_parse_header: case S::png_decode: {
+        constexpr int64_t invalid_addr = int32_t(0x80690001U), invalid_size = int32_t(0x80690002U), invalid_param = int32_t(0x80690003U),
+                          invalid_data = int32_t(0x80690010U), decode_error = int32_t(0x80690012U);
+        const bool decoding = service == S::png_decode;
+        if (decoding && !c.rdi) return int32_t(0x80690004U); // invalid handle
+        const uint64_t param_at = decoding ? c.rsi : c.rdi, info_at = decoding ? c.rdx : c.rsi;
+        uint8_t param[32]{};
+        if (!param_at || !memory_.read(param_at, param, decoding ? 32 : 16)) return invalid_param;
+        const uint64_t png = get_le(param, 8), image = decoding ? get_le(param + 8, 8) : 0;
+        const uint32_t png_size = uint32_t(get_le(param + (decoding ? 16 : 8), 4));
+        if (!png || (decoding && !image)) return invalid_addr;
+        const uint32_t image_size = uint32_t(get_le(param + 20, 4)), format = uint32_t(get_le(param + 24, 2));
+        const uint8_t alpha = uint8_t(get_le(param + 26, 2)); // the low byte, as libpng's filler
+        uint32_t pitch = uint32_t(get_le(param + 28, 4));
+        if (decoding && format > 1) return invalid_param;
+        // The file as far as it is mapped.
+        std::vector<uint8_t> file(std::min<uint32_t>(png_size, 64u << 20));
+        size_t have = 0;
+        while (have < file.size()) {
+            const size_t piece = std::min<size_t>(file.size() - have, 0x1000 - ((png + have) & 0xfff));
+            if (!memory_.read(png + have, file.data() + have, piece)) break;
+            have += piece;
+        }
+        PngInfo info;
+        if (png_read_info(file.data(), have, info) != PngStatus::ok) return invalid_data;
+        auto put_info = [&]() {
+            static constexpr uint8_t space[7] = {2, 0, 3, 4, 18, 0, 19}; // gray, RGB, CLUT, gray+alpha, RGBA
+            uint8_t wire[16]{};
+            put_le(wire, 0, info.width, 4); put_le(wire, 4, info.height, 4);
+            put_le(wire, 8, space[info.color_type], 2); put_le(wire, 10, info.bit_depth, 2);
+            put_le(wire, 12, (info.interlace ? 1u : 0u) | (info.trns ? 2u : 0u), 4);
+            return memory_.write(info_at, wire, sizeof(wire));
+        };
+        if (!decoding) return info_at && put_info() ? 0 : invalid_addr;
+        if (!pitch) pitch = info.width * 4;
+        const uint64_t needed = (uint64_t(info.height) - 1) * pitch + uint64_t(info.width) * 4;
+        if (pitch < uint64_t(info.width) * 4 || needed > image_size || needed > (1u << 30)) return invalid_size;
+        std::vector<uint8_t> pixels(static_cast<size_t>(needed));
+        const PngStatus decoded = maxps4::png_decode(file.data(), have, pixels.data(), pixels.size(), pitch, format == 1, alpha, info);
+        if (decoded != PngStatus::ok) return decoded == PngStatus::unsupported ? invalid_size : decode_error;
+        // Each row's pixels; the padding past them is the game's.
+        for (uint64_t y = 0; y < info.height; ++y)
+            if (!memory_.write(image + y * pitch, pixels.data() + y * pitch, size_t(info.width) * 4)) return invalid_addr;
+        if (info_at && !put_info()) return invalid_addr;
+        return info.width > 32767 || info.height > 32767 ? 0 : int64_t(info.width << 16 | info.height);
+    }
+    // libSceAudioIn. Open(user, type, index, u32 samples, u32 rate, u32 format):
+    // 1 to 2048 samples, 16 or 48 kHz, S16 mono (0) or stereo (2); the handle
+    // is 0x30000000 | type << 16 | port, as shadPS4 makes it.
+    case S::audioin_open: {
+        const uint32_t type = uint32_t(c.rsi), samples = uint32_t(c.rcx), rate = uint32_t(c.r8), format = uint32_t(c.r9);
+        if (!samples || samples > 2048) return int32_t(0x80260102U);  // invalid size
+        if (format != 0 && format != 2) return int32_t(0x80260106U);  // invalid parameter
+        if (rate != 16000 && rate != 48000) return int32_t(0x80260103U); // invalid rate
+        std::lock_guard<std::mutex> guard(audio_in_lock_);
+        for (size_t port = 0; port < audio_in_ports_.size(); ++port) {
+            AudioInPort& p = audio_in_ports_[port];
+            if (p.open) continue;
+            p = AudioInPort{true, samples, format == 2 ? 2u : 1u, rate, {}};
+            return int64_t(0x30000000U | (type & 0xff) << 16 | uint32_t(port));
+        }
+        return int32_t(0x80260107U); // port full
+    }
+    // Input(handle, s16* buffer), Close(handle), GetSilentState(handle).
+    case S::audioin_input: case S::audioin_close: case S::audioin_silent: {
+        const uint32_t handle = uint32_t(c.rdi), port = handle & 0xff;
+        if ((handle & 0x7f000000U) != 0x30000000U || port >= audio_in_ports_.size()) return int32_t(0x80260101U); // invalid handle
+        std::unique_lock<std::mutex> guard(audio_in_lock_);
+        AudioInPort& p = audio_in_ports_[port];
+        if (!p.open) return int32_t(0x80260109U); // not opened
+        if (service == S::audioin_close) { p.open = false; return 0; }
+        if (service == S::audioin_silent) return 1; // DEVICE_NONE
+        if (!c.rsi) return int32_t(0x80260105U); // invalid pointer
+        // The next block is ready one block's duration after the last one.
+        const auto block = std::chrono::microseconds(uint64_t(p.samples) * 1000000 / p.rate);
+        const auto now = std::chrono::steady_clock::now();
+        if (p.next + block < now) p.next = now; // first block, or the game fell behind
+        p.next += block;
+        const auto ready = p.next;
+        const uint32_t samples = p.samples, bytes = p.samples * p.channels * 2;
+        guard.unlock();
+        std::this_thread::sleep_until(ready);
+        const std::vector<uint8_t> silence(bytes, 0);
+        return memory_.write(c.rsi, silence.data(), silence.size()) ? int64_t(samples) : int32_t(0x80260105U);
+    }
+    // GetResult(u64 requestId, u32* dstLength, s32* status).
+    case S::zlib_result: {
+        std::lock_guard<std::mutex> guard(zlib_lock_);
+        if (!zlib_ready_) return signed32(0x81120032U);
+        if (!c.rsi || !c.rdx) return signed32(0x81120016U);
+        const auto found = zlib_results_.find(c.rdi);
+        if (found == zlib_results_.end()) return signed32(0x81120002U); // not found
+        return write(c.rsi, found->second.length, 4) && write(c.rdx, uint32_t(found->second.status), 4) ? 0 : signed32(0x8112000EU);
+    }
     // sceKernelConvertUtcToLocaltime(time, time_t* local, Timesec* st, u64* dst):
     // the local time zone is UTC.
     case S::utc_to_local:
@@ -2557,9 +4831,16 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::direct_map: case S::flexible_map: case S::posix_mmap:
     case S::direct_available: case S::direct_allocate_main: case S::flexible_map_unnamed: case S::flexible_release:
     case S::virtual_query: case S::query_protection: case S::sdk_version: case S::system_version:
-    case S::reserve_range: case S::mtype_protect: case S::direct_query:
+    case S::reserve_range: case S::mtype_protect: case S::direct_query: case S::direct_type:
     case S::flexible_available: case S::pool_reserve: case S::pool_commit: case S::pool_decommit:
         return memory_service(service, c);
+    // MapDirectMemory2(void** addr, len, type, prot, flags, physical, alignment):
+    // MapDirectMemory with a memory type (not kept), the alignment on the stack.
+    case S::direct_map2: {
+        uint8_t alignment[8];
+        if (!c.rsp || c.rsp > UINT64_MAX - 16 || !memory_.read(c.rsp + 8, alignment, 8)) return kernel_error(fault);
+        return memory_service(S::direct_map, {c.rdi, c.rsi, c.rcx, c.r8, c.r9, get_le(alignment, 8)});
+    }
     // MemoryPoolExpand(start, end, length, alignment, s64* physical): direct memory for the pool.
     case S::pool_expand: return memory_service(S::direct_allocate, {c.rdi, c.rsi, c.rdx, c.rcx, 0, c.r8});
     // Getdents(fd, buffer, size): Getdirentries without the position.
@@ -2573,8 +4854,10 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // once, as shadPS4. Request (40 bytes): s64 offset, s64 size, void* buffer,
     // result* {s64 value, u32 state: completed 3, aborted 4}, s32 fd. Every
     // submission shares id 1, always complete for AioWaitRequest.
-    case S::aio_read: case S::aio_write: {
+    case S::aio_read: case S::aio_write: case S::aio_read_multiple: case S::aio_write_multiple: {
         if (!c.rdi || !c.rcx) return kernel_error(fault);
+        const bool multiple = service == S::aio_read_multiple || service == S::aio_write_multiple;
+        const bool reading = service == S::aio_read || service == S::aio_read_multiple;
         const int32_t count = signed32(c.rsi);
         if (count < 0) return kernel_error(inval);
         std::lock_guard<std::mutex> guard(lock_);
@@ -2584,13 +4867,24 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             if (!memory_.read(c.rdi + uint64_t(i) * 40, r, sizeof(r))) return kernel_error(fault);
             int64_t done;
             try {
-                done = file_service(service == S::aio_read ? S::pread : S::pwrite,
+                done = file_service(reading ? S::pread : S::pwrite,
                                     {uint64_t(signed32(uint32_t(get_le(r + 32, 4)))), get_le(r + 16, 8), get_le(r + 8, 8), get_le(r, 8)});
             } catch (const std::bad_alloc&) { done = kernel_error(nomem); }
             const uint64_t result = get_le(r + 24, 8);
             if (result && (!write(result, uint64_t(done), 8) || !write(result + 8, done < 0 ? 4 : 3, 4))) return kernel_error(fault);
+            // SubmitReadCommandsMultiple(requests, count, priority, ids[]): an id per request.
+            if (multiple && !write(c.rcx + 4ull * uint64_t(i), uint64_t(i) + 1, 4)) return kernel_error(fault);
         }
-        return write(c.rcx, 1, 4) ? 0 : kernel_error(fault);
+        return multiple || write(c.rcx, 1, 4) ? 0 : kernel_error(fault);
+    }
+    // PollRequests / WaitRequests / CancelRequests(ids[], count, s32 states[]): all done (3).
+    case S::aio_states: {
+        if (!c.rdx) return kernel_error(fault);
+        const int32_t count = signed32(c.rsi);
+        if (count < 0) return kernel_error(inval);
+        for (int32_t i = 0; i < count; ++i)
+            if (!write(c.rdx + 4ull * uint64_t(i), 3, 4)) return kernel_error(fault);
+        return 0;
     }
     // AioWaitRequest(id, s32* state, u32* usec).
     case S::aio_wait: return write(c.rsi, 3, 4) ? 0 : kernel_error(fault);
@@ -2620,6 +4914,41 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
             case 3: result = memory_service(S::flexible_map_unnamed, {entry, length, protection, flags}); break;
             default: result = kernel_error(inval); break;
             }
+            {
+                // The last entries, for the stop report.
+                char line[160];
+                std::snprintf(line, sizeof line, "op %d 0x%llx +0x%llx phys 0x%llx prot 0x%llx type %u -> %lld",
+                              signed32(uint32_t(get_le(e + 28, 4))), (unsigned long long)start, (unsigned long long)length,
+                              (unsigned long long)offset, (unsigned long long)protection, unsigned(e[25]), (long long)result);
+                std::lock_guard<std::mutex> guard(lock_);
+                batch_log_.push_back(line);
+                if (batch_log_.size() > 12) batch_log_.erase(batch_log_.begin());
+            }
+            if (result) break;
+        }
+        if (c.rdx && !write(c.rdx, uint32_t(done), 4)) return kernel_error(fault);
+        return result;
+    }
+    // sceKernelMemoryPoolBatch(entries, count, s32* processed, flags): entry
+    // (32 bytes): u32 opcode, u32 flags, void* address, u64 length, u8
+    // protection, u8 type. Commit 1, decommit 2, protect 3, type protect 4;
+    // move (5) and others refused. Stops at the first error.
+    case S::pool_batch: {
+        const int32_t count = signed32(c.rsi);
+        if (!c.rdi || count < 0) return kernel_error(inval);
+        int64_t result = 0;
+        int32_t done = 0;
+        for (; done < count; ++done) {
+            if (c.rdi > UINT64_MAX - uint64_t(done) * 32 - 31) { result = kernel_error(fault); break; }
+            uint8_t e[32];
+            if (!memory_.read(c.rdi + uint64_t(done) * 32, e, sizeof(e))) { result = kernel_error(fault); break; }
+            const uint64_t flags = get_le(e + 4, 4), start = get_le(e + 8, 8), length = get_le(e + 16, 8);
+            switch (get_le(e, 4)) {
+            case 1: result = memory_service(S::pool_commit, {start, length, e[25], e[24], flags}); break;
+            case 2: result = memory_service(S::pool_decommit, {start, length, flags}); break;
+            case 3: case 4: result = memory_service(S::mtype_protect, {start, length, e[25], e[24]}); break;
+            default: result = kernel_error(inval); break;
+            }
             if (result) break;
         }
         if (c.rdx && !write(c.rdx, uint32_t(done), 4)) return kernel_error(fault);
@@ -2629,6 +4958,21 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     // sceLibcHeapGetTraceInfo(info{u64 size; u32 flag, get_segment_info;
     // u64* mspace_atomic_id_mask; u64* mstate_table}), as shadPS4: no segment
     // info, a zero mask and a zeroed 64-entry table that libc's heap updates.
+    // sceVideoOutGetBufferLabelAddress(handle, uintptr_t* labels): the 16
+    // buffer labels a game may poll before drawing into a buffer again. Flips
+    // here present a copy at once: every label stays 0, every buffer free.
+    // Returns the label count, 16.
+    case S::video_label_address: {
+        if (!c.rsi) return signed32(0x80290002U);
+        if (!videoout_.is_port(c.rdi)) return signed32(0x8029000BU);
+        std::lock_guard<std::mutex> guard(lock_);
+        if (!video_labels_ && (!dynamic_ ||
+                dynamic_->place(0, PS4VirtualMemory::page_size, 0, 3, false, video_labels_))) {
+            video_labels_ = 0;
+            return kernel_error(nomem);
+        }
+        return write(c.rsi, video_labels_, 8) ? 16 : signed32(0x80290002U);
+    }
     case S::heap_trace_info: {
         uint8_t size[8];
         if (!c.rdi || !memory_.read(c.rdi, size, 8)) return kernel_error(fault);
@@ -2664,6 +5008,105 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         return memory_.write(c.rdi, status, sizeof(status)) ? 0 : kernel_error(fault);
     }
     case S::system_event: return int32_t(0x80A10004); // No event.
+    // Barrier(barrier_t*, attr, count[, name]): a handle in the barrier_t.
+    case S::barrier_init: {
+        if (!c.rdi || !c.rdx || c.rdx > UINT32_MAX) return kernel_error(inval);
+        auto barrier = std::make_shared<Barrier>();
+        barrier->count = uint32_t(c.rdx);
+        uint64_t handle;
+        { std::lock_guard<std::mutex> guard(barriers_lock_); handle = 0xBA00000000ull + next_barrier_++; barriers_[handle] = barrier; }
+        return write(c.rdi, handle, 8) ? 0 : kernel_error(fault);
+    }
+    // The last of `count` threads to arrive is the serial one (-1,
+    // PTHREAD_BARRIER_SERIAL_THREAD) and wakes the others (0).
+    case S::barrier_wait: case S::barrier_destroy: {
+        uint8_t cell[8];
+        if (!c.rdi || !memory_.read(c.rdi, cell, sizeof(cell))) return kernel_error(inval);
+        std::shared_ptr<Barrier> barrier;
+        {
+            std::lock_guard<std::mutex> guard(barriers_lock_);
+            const auto found = barriers_.find(get_le(cell, 8));
+            if (found == barriers_.end()) return kernel_error(inval);
+            barrier = found->second;
+            if (service == S::barrier_destroy) {
+                std::lock_guard<std::mutex> held(barrier->lock);
+                if (barrier->arrived) return kernel_error(busy);
+                barriers_.erase(found);
+                return write(c.rdi, 0, 8) ? 0 : kernel_error(fault);
+            }
+        }
+        std::unique_lock<std::mutex> held(barrier->lock);
+        if (++barrier->arrived == barrier->count) {
+            barrier->arrived = 0;
+            ++barrier->generation;
+            barrier->woken.notify_all();
+            return -1;
+        }
+        const uint64_t generation = barrier->generation, epoch = barrier_epoch_.load();
+        while (barrier->generation == generation && barrier_epoch_.load() == epoch)
+            barrier->woken.wait_for(held, std::chrono::milliseconds(100));
+        return 0;
+    }
+    case S::barrierattr_init: return write(c.rdi, 1, 8) ? 0 : kernel_error(inval);
+    case S::system_param_string: {
+        static const char name[] = "MaxPS4";
+        if (!c.rsi || !c.rdx) return int32_t(0x80A10003);
+        const size_t n = std::min<size_t>(sizeof(name), size_t(c.rdx));
+        char text[sizeof(name)] = {};
+        std::memcpy(text, name, n - 1);
+        return memory_.write(c.rsi, text, n) ? 0 : kernel_error(fault);
+    }
+    // sceAvPlayerInit(init data) returns the player itself; InitEx(init data,
+    // SceAvPlayerHandle*) writes it. No video is ever decoded (see avplayer_init).
+    case S::avplayer_init: return int64_t(0x4156500000ull + media_handles_.fetch_add(1) + 1);
+    case S::avplayer_init_ex:
+        if (!c.rsi) return int32_t(0x806A0001);
+        return write(c.rsi, 0x4156500000ull + media_handles_.fetch_add(1) + 1, 8) ? 0 : int32_t(0x806A0001);
+    // Ngs2: SystemCreate(WithAllocator)(option, buffer or allocator, Handle*),
+    // RackCreate(WithAllocator)(system, rack id, option, buffer or allocator,
+    // Handle*), RackGetVoiceHandle(rack, voice index, Handle*).
+    case S::ngs2_system_create: case S::ngs2_rack_create: case S::ngs2_voice_handle: {
+        const uint64_t out = service == S::ngs2_rack_create ? c.r8 : c.rdx;
+        if (!out) return int32_t(0x804A0230);
+        return write(out, 0x4E47530000ull + media_handles_.fetch_add(1) + 1, 8) ? 0 : int32_t(0x804A0230);
+    }
+    // SystemQueryBufferSize(option, ContextBufferInfo*), RackQueryBufferSize(rack
+    // id, option, ContextBufferInfo*): a 64 KiB host buffer (hostBufferSize at +8).
+    // SystemResetOption(OrbisNgs2SystemOption*): the defaults (shadPS4): 64
+    // bytes, no name or flags, 512 grain samples at most, 256, 48 kHz.
+    case S::ngs2_reset_option: {
+        if (!c.rdi) return int32_t(0x804A0080);
+        uint8_t option[64]{};
+        put_le(option, 0, sizeof option, 8);
+        put_le(option, 28, 512, 4); put_le(option, 32, 256, 4); put_le(option, 36, 48000, 4);
+        return memory_.write(c.rdi, option, sizeof option) ? 0 : int32_t(0x804A0080);
+    }
+    case S::ngs2_system_query: case S::ngs2_rack_query: {
+        const uint64_t info = service == S::ngs2_system_query ? c.rsi : c.rdx;
+        if (!info) return int32_t(0x804A0230);
+        return write(info + 8, 0x10000, 8) ? 0 : int32_t(0x804A0230);
+    }
+    // SystemRender(system, RenderBufferInfo[{buffer, size, waveform, channels}], count): silence.
+    case S::ngs2_render: {
+        if (!c.rsi && c.rdx) return int32_t(0x804A0230);
+        static const uint8_t zeros[4096] = {};
+        for (uint32_t k = 0; k < uint32_t(c.rdx) && k < 16; ++k) {
+            uint8_t info[16];
+            if (!memory_.read(c.rsi + 24ull * k, info, sizeof(info))) return int32_t(0x804A0230);
+            const uint64_t buffer = get_le(info, 8), size = std::min<uint64_t>(get_le(info + 8, 8), 1u << 20);
+            for (uint64_t done = 0; buffer && done < size; done += sizeof(zeros))
+                if (!memory_.write(buffer + done, zeros, size_t(std::min<uint64_t>(sizeof(zeros), size - done)))) break;
+        }
+        return 0;
+    }
+    // VoiceGetState(voice, state*, size), SystemGetInfo / RackGetInfo(handle,
+    // info*, size): zeros (an idle voice, nothing playing).
+    case S::ngs2_info: {
+        if (!c.rsi) return int32_t(0x804A0230);
+        static const uint8_t zeros[256] = {};
+        return memory_.write(c.rsi, zeros, size_t(std::min<uint64_t>(c.rdx, sizeof(zeros)))) ? 0 : int32_t(0x804A0230);
+    }
+    case S::ngs2_state_flags: return c.rsi && write(c.rsi, 0, 4) ? 0 : int32_t(0x804A0230);
     case S::module_info_from_addr: return kernel_error(srch);
     case S::succeed: return 0;
     default: handled = false; return 0;
@@ -2842,6 +5285,16 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
         put_le(info, 0, it->first, 8); put_le(info, 8, it->first + it->second, 8);
         return memory_.write(c.rdx, info, sizeof(info)) ? 0 : kernel_error(fault);
     }
+    // GetDirectMemoryType(physical, s32* type, void** start, void** end): the
+    // allocated range holding it; memory types are not kept (0, write-back onion).
+    case S::direct_type: {
+        auto it = direct_.upper_bound(c.rdi);
+        if (it == direct_.begin() || std::prev(it)->first + std::prev(it)->second <= c.rdi) return kernel_error(noent);
+        --it;
+        if ((c.rsi && !put(c.rsi, 0, 4)) || (c.rdx && !write_pointer(c.rdx, it->first)) ||
+            (c.rcx && !write_pointer(c.rcx, it->first + it->second))) return kernel_error(fault);
+        return 0;
+    }
     // QueryMemoryProtection(address, void** start, void** end, s32* protection).
     case S::query_protection: {
         uint64_t start = 0, end = 0;
@@ -2854,9 +5307,19 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
     // sceKernelReleaseDirectMemory(start, length): whole allocations in the range.
     case S::direct_release: {
         if (!aligned(c.rdi) || !c.rsi || !aligned(c.rsi)) return kernel_error(inval);
+        // Only [low, high) is released: the parts of a block outside it stay
+        // allocated (CoD gives back 4 MiB of a 2 GiB block and maps the rest).
+        if (c.rsi > UINT64_MAX - c.rdi) return kernel_error(inval);
+        const uint64_t low = c.rdi, high = c.rdi + c.rsi;
         bool released = false;
-        for (auto it = direct_.lower_bound(c.rdi); it != direct_.end() && it->first < c.rdi + c.rsi;) {
+        auto it = direct_.upper_bound(low);
+        if (it != direct_.begin()) --it;
+        while (it != direct_.end() && it->first < high) {
+            const uint64_t start = it->first, end = start + it->second;
+            if (end <= low) { ++it; continue; }
             it = direct_.erase(it);
+            if (start < low) direct_[start] = low - start;
+            if (end > high) it = direct_.emplace(high, end - high).first;
             released = true;
         }
         return released ? 0 : kernel_error(noent);
@@ -2868,12 +5331,19 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
         uint32_t protection = 0;
         if (!read_pointer(c.rdi, hint)) return kernel_error(fault);
         if (!c.rsi || !aligned(c.rsi) || !aligned(c.r8) || !cpu(c.rdx, protection)) return kernel_error(inval);
+        // Every byte of [physical, physical + length) is allocated, possibly
+        // by several adjacent allocations (CoD maps runs of its pool's pages).
+        if (c.rsi > UINT64_MAX - c.r8) return kernel_error(inval);
         auto owner = direct_.upper_bound(c.r8);
         if (owner == direct_.begin()) return kernel_error(inval);
         --owner;
         const uint64_t offset = c.r8 - owner->first;
-        if (offset >= owner->second || c.rsi > owner->second - offset)
-            return kernel_error(inval);
+        if (offset >= owner->second) return kernel_error(inval);
+        auto next = owner;
+        for (uint64_t covered = owner->first + owner->second; covered < c.r8 + c.rsi;) {
+            if (++next == direct_.end() || next->first != covered) return kernel_error(inval);
+            covered += next->second;
+        }
         uint64_t mapped = 0;
         const Error e = dynamic_->place(hint, c.rsi, std::max<uint64_t>(c.r9, page), protection, (c.rcx & 0x10) != 0, mapped);
         if (e) {
@@ -2922,6 +5392,42 @@ int64_t PS4Libkernel::memory_service(PS4KernelService service, const PS4KernelCa
     default: return kernel_error(nosys);
     }
 }
+int64_t PS4Libkernel::change_registers(PS4KernelService service, const PS4KernelCall& c, uint64_t thread,
+                                       PS4FiberRegisters& registers, uint64_t exit, bool& switched) {
+    using S = PS4KernelService;
+    switched = false;
+    switch (service) {
+    // pthread_cleanup_pop(execute): the last handler comes off; to run it,
+    // the thunk's RET goes to the routine (pushed below the caller's return
+    // address, where RSP is) with the argument in RDI, and the routine's own
+    // RET goes back to the caller. Nothing to pop: nothing happens.
+    case S::cleanup_pop: {
+        std::pair<uint64_t, uint64_t> handler{};
+        {
+            std::lock_guard<std::mutex> guard(cleanups_lock_);
+            auto found = cleanups_.find(thread);
+            if (found == cleanups_.end() || found->second.empty()) return 0;
+            handler = found->second.back();
+            found->second.pop_back();
+            if (found->second.empty()) cleanups_.erase(found);
+        }
+        if (!uint32_t(c.rdi) || !handler.first || registers.rsp < 8) return 0;
+        uint8_t wire[8];
+        put_le(wire, 0, handler.first, 8);
+        if (!memory_.write(registers.rsp - 8, wire, sizeof wire)) return 0;
+        registers.rsp -= 8;
+        registers.rdi = handler.second;
+        switched = true;
+        return 0;
+    }
+    case S::fiber_run: return fibers_.run(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);
+    case S::fiber_attach_run: return fibers_.run(thread, c.rdi, c.rsi, c.rdx, c.rcx, c.r8, registers, exit, switched);
+    case S::fiber_switch: return fibers_.switch_to(thread, c.rdi, 0, 0, c.rsi, c.rdx, registers, exit, switched);
+    case S::fiber_attach_switch: return fibers_.switch_to(thread, c.rdi, c.rsi, c.rdx, c.rcx, c.r8, registers, exit, switched);
+    case S::fiber_return: return fibers_.return_to_thread(thread, c.rdi, c.rsi, registers, switched);
+    default: return kernel_error(nosys);
+    }
+}
 bool PS4Libkernel::initialize_data(PS4KernelService service, uint64_t address, uint64_t size) {
     switch (service) {
     case PS4KernelService::stack_chk_guard: {
@@ -2965,6 +5471,7 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
     case PS4KernelService::cond_wait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, false, 0));
     // scePthreadCondTimedwait(cond, mutex, usec): a relative timeout.
     case PS4KernelService::cond_timedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
+    case PS4KernelService::cond_reltimedwait: return kernel_error(threads_.cond_wait(c.rdi, c.rsi, thread, true, c.rdx));
     case PS4KernelService::cond_signal:
     case PS4KernelService::cond_broadcast:
         return threads_.known(thread) ?
@@ -2989,6 +5496,31 @@ int64_t PS4Libkernel::invoke_service(PS4KernelService service, const PS4KernelCa
         switch (service) {
         case PS4KernelService::open: return open(c);
         case PS4KernelService::read: return read(c);
+        // readv/writev: each buffer in turn, until one is short; an error
+        // after some bytes moved returns those bytes.
+        // preadv/pwritev: the same at an offset that moves past each buffer.
+        case PS4KernelService::readv: case PS4KernelService::writev:
+        case PS4KernelService::preadv: case PS4KernelService::pwritev: {
+            if (c.rdx > 1024) return kernel_error(inval);
+            const bool positioned = service == PS4KernelService::preadv || service == PS4KernelService::pwritev;
+            if (positioned && signed64(c.rcx) < 0) return kernel_error(inval);
+            int64_t total = 0;
+            for (uint64_t i = 0; i < c.rdx; ++i) {
+                uint8_t vec[16];
+                if (!memory_.read(c.rsi + 16 * i, vec, sizeof(vec))) return total ? total : kernel_error(fault);
+                PS4KernelCall one = c;
+                one.rsi = get_le(vec, 8); one.rdx = get_le(vec + 8, 8);
+                one.rcx = c.rcx + uint64_t(total);
+                if (!one.rdx) continue;
+                const int64_t moved = service == PS4KernelService::readv ? read(one)
+                    : service == PS4KernelService::writev ? file_service(PS4KernelService::write, one)
+                    : file_service(service == PS4KernelService::preadv ? PS4KernelService::pread : PS4KernelService::pwrite, one);
+                if (moved < 0) return total ? total : moved;
+                total += moved;
+                if (uint64_t(moved) < one.rdx) break;
+            }
+            return total;
+        }
         case PS4KernelService::close: return close(signed32(c.rdi));
         case PS4KernelService::lseek: return lseek(c);
         case PS4KernelService::stat: return stat(c, false);
