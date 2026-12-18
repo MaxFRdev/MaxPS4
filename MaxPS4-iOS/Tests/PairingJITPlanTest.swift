@@ -20,27 +20,28 @@ struct PairingJITPlanTest {
         let nonceWrite = "M100008000,8:0df0fecaefbeadde"
         func isPageWrite(_ payload: String) -> Bool { payload.hasPrefix("M") && payload.hasSuffix(",1:69") }
 
-        // 16 MiB code cache: 1 + 1024 + 1 page writes, in two rounds of at most 1024.
+        // 32 MiB code cache: 1 + 2048 + 1 page writes, in two rounds of at most 2048.
         let mib16: UInt64 = 16 * 1024 * 1024
-        let small: [UInt64] = [16384, mib16, 16384]
+        let mib32: UInt64 = 32 * 1024 * 1024
+        let small: [UInt64] = [16384, mib32, 16384]
         guard let plan = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce,
                                              regions: regions, sizes: small, hostPageSize: 16384) else {
             preconditionFailure("valid plan refused")
         }
-        precondition(MaxPS4PairingJITPlan.pagesPerRound == 1024)
+        precondition(MaxPS4PairingJITPlan.pagesPerRound == 2048)
         precondition(plan.rounds.count == 2, "\(plan.rounds.count)")
-        precondition(plan.pageWrites == 1026, "\(plan.pageWrites)")
+        precondition(plan.pageWrites == 2050, "\(plan.pageWrites)")
         let first = plan.rounds[0].payloads
-        precondition(first.count == 1 + 1024 + 1, "\(first.count)")
+        precondition(first.count == 1 + 2048 + 1, "\(first.count)")
         precondition(first.first == "vAttach;1a2b" && first.last == "D")
         precondition(first[1] == "M200000000,1:69")
         precondition(first[2] == "M300000000,1:69")
         precondition(first[3] == "M300004000,1:69")
-        precondition(first[1024] == "M300ff8000,1:69")
+        precondition(first[2048] == "M301ff8000,1:69")
         precondition(!first.contains(mailboxWrite) && !first.contains(nonceWrite)) // Never published early.
-        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M300ffc000,1:69", "M400000000,1:69",
+        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M301ffc000,1:69", "M400000000,1:69",
                                                  mailboxWrite, nonceWrite, "D"], "\(plan.rounds[1].payloads)")
-        precondition(plan.expectedReplies == 1026 + 6)
+        precondition(plan.expectedReplies == 2050 + 6)
         for round in plan.rounds {
             // Each round is sent before the stop: it must fit easily in one TCP window.
             let stream = String(decoding: round.stream, as: UTF8.self)
@@ -50,7 +51,7 @@ struct PairingJITPlanTest {
             precondition(round.expectedReplies == round.payloads.count)
         }
 
-        // The real 512 MiB code cache: 32,770 page writes in 33 rounds, every
+        // The real 512 MiB code cache: 32,770 page writes in 17 rounds, every
         // page exactly once and in address order, the mailbox in the last one.
         let full: [UInt64] = [16384, 512 * 1024 * 1024, 16384]
         let fullRegions: [UInt64] = [0x2_0000_0000, 0x3_0000_0000, 0x5_0000_0000]
@@ -59,7 +60,7 @@ struct PairingJITPlanTest {
             preconditionFailure("512 MiB plan refused")
         }
         precondition(large.pageWrites == 32770, "\(large.pageWrites)")
-        precondition(large.rounds.count == 33, "\(large.rounds.count)")
+        precondition(large.rounds.count == 17, "\(large.rounds.count)")
         var expected: [String] = ["M200000000,1:69"]
         for pageIndex in 0..<UInt64(32768) { expected.append("M" + String(0x3_0000_0000 + pageIndex * 16384, radix: 16) + ",1:69") }
         expected.append("M500000000,1:69")
@@ -77,7 +78,7 @@ struct PairingJITPlanTest {
         // 4 KiB host pages: the canary region still gets one write.
         let paged = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce,
                                          regions: [0x2_0000_0000, 0x3_0000_0000, 0x4_0000_1000],
-                                         sizes: [16384, mib16, 4096], hostPageSize: 4096)!
+                                         sizes: [16384, mib32, 4096], hostPageSize: 4096)!
         precondition(paged.rounds[1].payloads[2] == "M400001000,1:69")
 
         // Invalid requests are refused before anything is sent.
@@ -100,7 +101,7 @@ struct PairingJITPlanTest {
         // Overlap: canary inside the code cache.
         precondition(refused(7, mailbox, nonce, [regions[0], regions[1], regions[1] + 0x4000], small, 16384))
         // Overlap only visible with the real code-cache size.
-        precondition(!refused(7, mailbox, nonce, [regions[0], regions[1], regions[1] + 0x100_0000], small, 16384))
+        precondition(!refused(7, mailbox, nonce, [regions[0], regions[1], regions[1] + 0x100_0000], [16384, mib16, 16384], 16384))
         precondition(refused(7, mailbox, nonce, [regions[0], regions[1], regions[1] + 0x100_0000], full, 16384))
 
         // Reply evaluation, per round.
@@ -123,7 +124,7 @@ struct PairingJITPlanTest {
         precondition(publishing.evaluate(publication) == .writeRefused(index: 4, reply: "E09"))
 
         // A launch after an unfinished activation or check explains it.
-        precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/33").contains("manche 3/33"))
+        precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/17").contains("manche 3/17"))
         precondition(MaxPS4PairingJITMessage.interruptedCheck().contains("Vérifier l’activation"))
 
         // Messages for each connection stage.

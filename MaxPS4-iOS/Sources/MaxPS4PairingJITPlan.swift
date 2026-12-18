@@ -37,9 +37,12 @@ struct MaxPS4PairingJITPlan: Equatable {
     static let remotePairingFallbackPort: UInt16 = 49152 // When Bonjour finds nothing.
     static let preparationStride: UInt64 = 16384
     static let preparationByte = "69"
-    /// Page writes per session: about 21 KB out and 6 KB of replies, the size
-    /// the single-session design was built for.
-    static let pagesPerRound = 1024
+    /// Page writes per session. Each session costs a debugserver launch, an
+    /// attach and a detach, so fewer, larger rounds are faster; but a round
+    /// must leave MaxPS4 before vAttach stops it. 1,024 (33 rounds, ~20 KB)
+    /// worked on iPhone in 15-60 s; 2,048 is ~40 KB, still under a 64 KB
+    /// TCP window, for 17 rounds.
+    static let pagesPerRound = 2048
 
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {

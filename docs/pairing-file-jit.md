@@ -69,9 +69,11 @@ So MaxPS4 decides everything **before** attaching:
    unrelated MaxPS4 memory: the app crashed on the JIT screen.
 3. `MaxPS4PairingJITPlan` builds the packets: one `M<page>,1:69` per 16 KiB
    page, that is 32,770 writes. That is far too much to send before the stop,
-   so the writes are split into **rounds** of at most 1,024 (33 rounds). Each
+   so the writes are split into **rounds** of at most 2,048 (17 rounds). Each
    round is its own debugserver session: `vAttach`, its writes, then `D`,
-   about 20 KB. Only the last round writes the mailbox metadata and the nonce
+   about 40 KB, under a 64 KB TCP window. Each session also costs a
+   debugserver launch, an attach and a detach: the first iPhone test, with 33
+   rounds of 1,024, took 15 to 60 s and worked. Only the last round writes the mailbox metadata and the nonce
    last, so a partial preparation is never published.
 4. The native bridge (`MaxPS4PairingJITBridge.cpp`) opens the tunnel once
    (`maxps4_pairing_session_open`). For each round
@@ -88,7 +90,8 @@ So MaxPS4 decides everything **before** attaching:
    probe), exactly as after StikDebug.
 
 The app freezes briefly during each round, and the JIT screen shows the round
-in progress between them.
+in progress between them. After the check, the detail text gives the timings:
+tunnel, all rounds (average and slowest) and the JIT check.
 
 ## Using it
 

@@ -70,6 +70,11 @@ enum MaxPS4PairingActivation {
             _ = maxps4_jit_self_abort(nonce, EINVAL)
             return Result(succeeded: false, message: String(localized: "Demande JIT invalide : activation refusée.", bundle: .maxps4), detail: "")
         }
+        // Timings go in the detail, to see where an activation spends its time.
+        let started = DispatchTime.now().uptimeNanoseconds
+        func seconds(since start: UInt64) -> String {
+            String(format: "%.2f s", Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9)
+        }
         var output = [CChar](repeating: 0, count: 131072)
         var stage: Int32 = 0
         var opened: OpaquePointer?
@@ -84,13 +89,17 @@ enum MaxPS4PairingActivation {
             let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
             _ = maxps4_jit_self_abort(nonce, openStatus < 0 ? -openStatus : EIO)
             return Result(succeeded: false, message: MaxPS4PairingJITMessage.connection(stage: stage, detail: text),
-                          detail: "\(route)\nÉtape \(stage), statut \(openStatus)")
+                          detail: "\(route)\nÉtape \(stage), statut \(openStatus), après \(seconds(since: started))")
         }
         defer { maxps4_pairing_session_close(session) }
+        let tunnel = seconds(since: started)
+        let roundsStarted = DispatchTime.now().uptimeNanoseconds
+        var slowest: UInt64 = 0
         // One debugserver session per round; only the last publishes the mailbox.
         for (index, round) in plan.rounds.enumerated() {
             progress?(index + 1, plan.rounds.count)
             let position = "Manche \(index + 1)/\(plan.rounds.count)"
+            let roundStarted = DispatchTime.now().uptimeNanoseconds
             let stream = round.stream
             let status: Int32 = stream.withUnsafeBytes { streamBytes in
                 output.withUnsafeMutableBufferPointer { out in
@@ -100,10 +109,11 @@ enum MaxPS4PairingActivation {
                 }
             }
             let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            slowest = max(slowest, DispatchTime.now().uptimeNanoseconds - roundStarted)
             guard status == 0 else {
                 _ = maxps4_jit_self_abort(nonce, status < 0 ? -status : EIO)
                 return Result(succeeded: false, message: MaxPS4PairingJITMessage.connection(stage: stage, detail: text),
-                              detail: "\(route)\n\(position) · étape \(stage), statut \(status)")
+                              detail: "\(route)\n\(position) · étape \(stage), statut \(status), après \(seconds(since: started))")
             }
             var replies = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
             if replies.last == "" { replies.removeLast() }
@@ -113,12 +123,16 @@ enum MaxPS4PairingActivation {
                 let published = index == plan.rounds.count - 1
                 if case .detachFailed = outcome, published {} else { _ = maxps4_jit_self_abort(nonce, EACCES) }
                 return Result(succeeded: false, message: failure,
-                              detail: "\(route)\n\(position)\nRéponse d’attachement : \(replies.first ?? "")")
+                              detail: "\(route)\n\(position), après \(seconds(since: started))\nRéponse d’attachement : \(replies.first ?? "")")
             }
         }
+        let roundsTotal = Double(DispatchTime.now().uptimeNanoseconds - roundsStarted) / 1e9
+        let average = roundsTotal / Double(plan.rounds.count)
+        let timing = String(format: "manches %.2f s (%.2f s en moyenne, %.2f s au plus)", roundsTotal, average, Double(slowest) / 1e9)
+        let total = seconds(since: started)
         return Result(succeeded: true,
                       message: String(localized: "Mémoire JIT préparée par debugserver. Vérification du JIT…", bundle: .maxps4),
-                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver, \(plan.pageWrites) pages préparées, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).")
+                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver, \(plan.pageWrites) pages préparées, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).\nDurée \(total) : tunnel \(tunnel), \(timing).")
 #else
         return Result(succeeded: false, message: String(localized: "Cette configuration ne contient pas le fournisseur FEXCore.", bundle: .maxps4), detail: "")
 #endif

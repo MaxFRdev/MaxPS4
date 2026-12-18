@@ -237,6 +237,7 @@ struct MaxPS4JITSetupView: View {
         checking = true
         // The check runs JIT code: if it closes MaxPS4, the next launch knows.
         MaxPS4JITInterruption.begin(MaxPS4JITInterruption.checkKey, "vérification")
+        let checkStarted = DispatchTime.now().uptimeNanoseconds
         Task {
             let result = await withCheckedContinuation { continuation in
                 MaxPS4FEXMetalExecution.queue.async {
@@ -245,7 +246,12 @@ struct MaxPS4JITSetupView: View {
                     continuation.resume(returning: result)
                 }
             }
-            ready = result.ready; detail = result.detail; checking = false
+            ready = result.ready; checking = false
+            // Keep the pairing activation's detail (rounds, timings) under the check's.
+            let checkTime = String(format: "Vérification du JIT : %.2f s", Double(DispatchTime.now().uptimeNanoseconds - checkStarted) / 1e9)
+            var lines = [result.detail, checkTime]
+            if let activation = auto.lastResult, activation.succeeded { lines.append(activation.detail) }
+            detail = lines.filter { !$0.isEmpty }.joined(separator: "\n")
 #if MAXPS4_FEX_APP
             // A missing in-process request explains -13 with memory state 0.
             // PID comparison is diagnostic, not proof of a particular user action.
