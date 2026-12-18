@@ -102,7 +102,7 @@ MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, 
 3. In MaxPS4, tap **JIT** → **Import the pairing file…** and pick one of these files. MaxPS4 keeps a private copy, not visible in Files.
    - **Recommended on recent iOS:** StikDebug's **RPPairing** file, `pairingFile.plist` in **On My iPhone › StikDebug** (older versions: `rp_pairing_file.plist`).
    - Or SideStore's lockdown file, `ALTPairingFile.mobiledevicepairing`.
-4. Tap **Enable with the pairing file**. MaxPS4 freezes for about a second, then shows **JIT ready**.
+4. Tap **Enable with the pairing file**. MaxPS4 freezes briefly several times while it prepares the JIT memory (the screen shows the progress), then shows **JIT ready**.
 
 The pairing file is imported **once**: MaxPS4 keeps it. Importing it starts the activation right away. After that, MaxPS4 enables the JIT **by itself at every launch** (turn the VPN on first). The **Enable automatically at launch** switch on the JIT screen turns this off.
 

@@ -61,20 +61,34 @@ So MaxPS4 decides everything **before** attaching:
 2. `maxps4_jit_reserve_self()` reserves the three RX regions **in MaxPS4**
    (`vm_allocate` + `vm_protect(RX)`, never writable). StikDebug's
    `universal.js` already supports app-supplied regions this way (`x0 != 0`).
-3. `MaxPS4PairingJITPlan` builds the whole packet stream: `vAttach`, one
-   `M<page>,1:69` per 16 KiB page (1,026 writes for 16 KiB + 16 MiB + one
-   page), the mailbox metadata, the nonce last, then `D`. That is about 23 KB.
-4. The native bridge (`MaxPS4PairingJITBridge.cpp`) connects as above, sets
-   no-ack mode, then sends the whole stream in **one write**. idevice's TCP
-   stack (jktcp) sends up to the peer window without waiting for ACKs (1 MiB
-   cap), so the stream is on its way before debugserver even reads `vAttach`.
-   debugserver runs the packets in order, and `D` resumes MaxPS4.
-5. MaxPS4 reads the replies: a stop packet, then `OK` for every write and for
-   `D`. Any other reply releases the regions (`maxps4_jit_self_abort`), even if
-   the mailbox was written. Then the usual check runs (`maxps4_jit_prepare` +
-   FEX probe), exactly as after StikDebug.
+   Their sizes come from `maxps4_jit_region_sizes()`: 16 KiB (dispatcher),
+   512 MiB (FEX code cache, FEX's `INITIAL_CODE_SIZE`) and one host page
+   (canary). `maxps4_jit_prepare` checks and releases exactly these sizes. Before
+   that single definition, a 16 MiB reservation checked as 512 MiB failed the
+   RX check, and the rollback freed 512 MiB from the region's start, including
+   unrelated MaxPS4 memory: the app crashed on the JIT screen.
+3. `MaxPS4PairingJITPlan` builds the packets: one `M<page>,1:69` per 16 KiB
+   page, that is 32,770 writes. That is far too much to send before the stop,
+   so the writes are split into **rounds** of at most 1,024 (33 rounds). Each
+   round is its own debugserver session: `vAttach`, its writes, then `D`,
+   about 20 KB. Only the last round writes the mailbox metadata and the nonce
+   last, so a partial preparation is never published.
+4. The native bridge (`MaxPS4PairingJITBridge.cpp`) opens the tunnel once
+   (`maxps4_pairing_session_open`). For each round
+   (`maxps4_pairing_session_round`), it opens a new debugserver connection over
+   that tunnel, sets no-ack mode, then sends the round's stream in **one
+   write**. idevice's TCP stack (jktcp) sends up to the peer window without
+   waiting for ACKs (1 MiB cap), so the stream is on its way before debugserver
+   even reads `vAttach`. debugserver runs the packets in order, and `D` resumes
+   MaxPS4.
+5. MaxPS4 reads each round's replies: a stop packet, then `OK` for every write
+   and for `D`. Any other reply stops the activation and releases the regions
+   (`maxps4_jit_self_abort`), except a failed `D` in the last round, after the
+   mailbox was written. Then the usual check runs (`maxps4_jit_prepare` + FEX
+   probe), exactly as after StikDebug.
 
-The app looks frozen for about a second during step 4.
+The app freezes briefly during each round, and the JIT screen shows the round
+in progress between them.
 
 ## Using it
 
@@ -104,6 +118,12 @@ The JIT screen shows the result, and verifies the JIT when the memory was
 published. With the VPN off, the launch attempt fails quietly after the 3-second
 connection check.
 
+An activation or a JIT check that never returns (MaxPS4 crashed, froze or was
+killed) leaves a mark in UserDefaults (`maxps4.jit.pairingInProgress` with the
+round, `maxps4.jit.checkInProgress`). At the next launch MaxPS4 does not retry
+that step by itself, so it cannot crash at every launch: the JIT screen explains
+what was interrupted, and the buttons retry it.
+
 ## Error messages
 
 | Situation | What MaxPS4 says |
@@ -131,11 +151,13 @@ upstream CI. `scripts/build-fexcore-app.sh` links it when present
 - `Tests/PairingFileTest.swift`: XML and binary lockdown and RPPairing files,
   junk and invalid RPPairing refused, missing keys listed, private store.
 - `Tests/PairingJITPlanTest.swift`: GDB framing and checksums, the exact
-  stream (attach, page writes, mailbox, nonce, detach), invalid requests,
-  reply evaluation, messages.
-- `Tests/FEXJITMemoryTest.cpp` (macOS, real Mach VM): self-reserved regions
-  released after an abort, a debugger refusal or a publication followed by
-  cancel.
+  rounds (attach, page writes, detach; mailbox and nonce only in the last),
+  every page of the 512 MiB cache written once and in order, each round under
+  48 KiB, invalid requests, per-round reply evaluation, messages.
+- `Tests/FEXJITMemoryTest.cpp` (macOS, real Mach VM): `maxps4_jit_region_sizes`,
+  self-reserved regions mapped at those sizes and never refused by the size
+  checks, released after an abort, a debugger refusal or a publication
+  followed by cancel.
 - `Tests/FEXJITUnsupportedHostTest.cpp`: the new ABI returns `-ENOTSUP` off iOS.
 
 ## What still needs an iPhone

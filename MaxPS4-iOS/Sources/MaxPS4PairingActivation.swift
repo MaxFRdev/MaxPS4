@@ -21,8 +21,10 @@ enum MaxPS4PairingActivation {
     }
 
     /// Blocking: run off the main thread. This whole process is stopped by
-    /// debugserver for the duration of the page preparation (about a second).
-    static func run(store: MaxPS4PairingFileStore = .standard) -> Result {
+    /// debugserver during each round's page preparation (a fraction of a
+    /// second each). `progress(done, total)` is called before each round.
+    static func run(store: MaxPS4PairingFileStore = .standard,
+                    progress: ((Int, Int) -> Void)? = nil) -> Result {
 #if MAXPS4_FEX_APP
         guard isAvailable else {
             return Result(succeeded: false, message: String(localized: "Cette version de MaxPS4 n’inclut pas l’activation par pairing file. Utilise StikDebug.", bundle: .maxps4), detail: "")
@@ -44,6 +46,13 @@ enum MaxPS4PairingActivation {
         guard probe == 0 else {
             return Result(succeeded: false, message: MaxPS4PairingJITMessage.vpnUnreachable(status: probe, port: port), detail: route)
         }
+        // The sizes come from the JIT pool itself, so the regions reserved and
+        // prepared here are exactly the ones maxps4_jit_prepare checks.
+        var sizes: [UInt64] = [0, 0, 0]
+        let sized = sizes.withUnsafeMutableBufferPointer { maxps4_jit_region_sizes($0.baseAddress) }
+        guard sized == 0 else {
+            return Result(succeeded: false, message: String(localized: "iOS refuse de réserver la mémoire JIT (\(sized)).", bundle: .maxps4), detail: "")
+        }
         var mailbox: UInt64 = 0, nonce: UInt64 = 0, page: UInt64 = 0
         let begun = maxps4_jit_begin(&mailbox, &nonce, &page)
         guard begun == 0 else {
@@ -57,40 +66,59 @@ enum MaxPS4PairingActivation {
             return Result(succeeded: false, message: String(localized: "iOS refuse de réserver la mémoire JIT (\(reservation)).", bundle: .maxps4), detail: "")
         }
         guard let plan = MaxPS4PairingJITPlan(pid: getpid(), mailbox: mailbox, nonce: nonce,
-                                             regions: reserved, hostPageSize: page) else {
+                                             regions: reserved, sizes: sizes, hostPageSize: page) else {
             _ = maxps4_jit_self_abort(nonce, EINVAL)
             return Result(succeeded: false, message: String(localized: "Demande JIT invalide : activation refusée.", bundle: .maxps4), detail: "")
         }
-        let stream = plan.stream
-        var output = [CChar](repeating: 0, count: 65536)
+        var output = [CChar](repeating: 0, count: 131072)
         var stage: Int32 = 0
-        let status: Int32 = pairing.data.withUnsafeBytes { pairingBytes in
-            stream.withUnsafeBytes { streamBytes in
-                output.withUnsafeMutableBufferPointer { out in
-                    maxps4_pairing_jit_run(
-                        pairing.kind.rawValue, pairingBytes.bindMemory(to: UInt8.self).baseAddress, pairingBytes.count,
-                        host, port,
-                        streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
-                        UInt32(plan.expectedReplies), out.baseAddress, out.count, &stage)
-                }
+        var opened: OpaquePointer?
+        let openStatus: Int32 = pairing.data.withUnsafeBytes { pairingBytes in
+            output.withUnsafeMutableBufferPointer { out in
+                maxps4_pairing_session_open(
+                    pairing.kind.rawValue, pairingBytes.bindMemory(to: UInt8.self).baseAddress, pairingBytes.count,
+                    host, port, &opened, out.baseAddress, out.count, &stage)
             }
         }
-        let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-        guard status == 0 else {
-            _ = maxps4_jit_self_abort(nonce, status < 0 ? -status : EIO)
+        guard openStatus == 0, let session = opened else {
+            let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            _ = maxps4_jit_self_abort(nonce, openStatus < 0 ? -openStatus : EIO)
             return Result(succeeded: false, message: MaxPS4PairingJITMessage.connection(stage: stage, detail: text),
-                          detail: "\(route)\nÉtape \(stage), statut \(status)")
+                          detail: "\(route)\nÉtape \(stage), statut \(openStatus)")
         }
-        var replies = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        if replies.last == "" { replies.removeLast() }
-        let outcome = plan.evaluate(replies)
-        if let failure = MaxPS4PairingJITMessage.outcome(outcome) {
-            if case .detachFailed = outcome {} else { _ = maxps4_jit_self_abort(nonce, EACCES) }
-            return Result(succeeded: false, message: failure, detail: "\(route)\nRéponse d’attachement : \(replies.first ?? "")")
+        defer { maxps4_pairing_session_close(session) }
+        // One debugserver session per round; only the last publishes the mailbox.
+        for (index, round) in plan.rounds.enumerated() {
+            progress?(index + 1, plan.rounds.count)
+            let position = "Manche \(index + 1)/\(plan.rounds.count)"
+            let stream = round.stream
+            let status: Int32 = stream.withUnsafeBytes { streamBytes in
+                output.withUnsafeMutableBufferPointer { out in
+                    maxps4_pairing_session_round(
+                        session, streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
+                        UInt32(round.expectedReplies), out.baseAddress, out.count, &stage)
+                }
+            }
+            let text = output.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            guard status == 0 else {
+                _ = maxps4_jit_self_abort(nonce, status < 0 ? -status : EIO)
+                return Result(succeeded: false, message: MaxPS4PairingJITMessage.connection(stage: stage, detail: text),
+                              detail: "\(route)\n\(position) · étape \(stage), statut \(status)")
+            }
+            var replies = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+            if replies.last == "" { replies.removeLast() }
+            let outcome = round.evaluate(replies)
+            if let failure = MaxPS4PairingJITMessage.outcome(outcome) {
+                // Only the last round's detach comes after the mailbox publication.
+                let published = index == plan.rounds.count - 1
+                if case .detachFailed = outcome, published {} else { _ = maxps4_jit_self_abort(nonce, EACCES) }
+                return Result(succeeded: false, message: failure,
+                              detail: "\(route)\n\(position)\nRéponse d’attachement : \(replies.first ?? "")")
+            }
         }
         return Result(succeeded: true,
                       message: String(localized: "Mémoire JIT préparée par debugserver. Vérification du JIT…", bundle: .maxps4),
-                      detail: "\(route)\n\(plan.expectedReplies) commandes debugserver acceptées (processus \(getpid())).")
+                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver, \(plan.pageWrites) pages préparées, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).")
 #else
         return Result(succeeded: false, message: String(localized: "Cette configuration ne contient pas le fournisseur FEXCore.", bundle: .maxps4), detail: "")
 #endif

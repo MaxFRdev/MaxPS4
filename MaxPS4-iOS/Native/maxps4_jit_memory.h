@@ -13,9 +13,14 @@ int32_t maxps4_jit_prepare(void);
 int32_t maxps4_jit_confirmation(void); // 0 pending/idle, 1 published, 2 script failure
 // Only call after UIApplication reports that the activation URL was NOT opened.
 int32_t maxps4_jit_launch_failed(uint64_t nonce);
+// Sizes of the three RX regions, in mailbox order (dispatcher 16 KiB, FEX code
+// cache 512 MiB, canary host page): the ONLY sizes maxps4_jit_prepare accepts,
+// reserves for a pairing-file session and releases on rollback.
+// 0, -EINVAL (null), or -ENOTSUP (no iOS pool or unusable host page size).
+int32_t maxps4_jit_region_sizes(uint64_t sizes[3]);
 // Pairing-file activation (MaxPS4 is its own debugger client): after begin,
-// reserve the three RX regions (16 KiB, 16 MiB, one host page) that the
-// in-process debugserver session prepares and publishes through the mailbox.
+// reserve the three RX regions (maxps4_jit_region_sizes) that the in-process
+// debugserver session prepares and publishes through the mailbox.
 int32_t maxps4_jit_reserve_self(uint64_t nonce, uint64_t rx[3]);
 // That session failed and its connection is closed: release and mark failed.
 int32_t maxps4_jit_self_abort(uint64_t nonce, int32_t error);

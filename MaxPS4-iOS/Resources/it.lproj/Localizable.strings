@@ -212,7 +212,8 @@
 "Pairing file importé. Il reste privé dans MaxPS4." = "File di abbinamento importato. Resta privato in MaxPS4.";
 "Lecture du fichier impossible : %@" = "Impossibile leggere il file: %@";
 "Import annulé : %@" = "Importazione annullata: %@";
-"Connexion à debugserver… MaxPS4 se fige environ une seconde pendant l’activation." = "Connessione a debugserver… MaxPS4 si blocca per circa un secondo durante l’attivazione.";
+"Connexion à debugserver… MaxPS4 se fige par moments pendant l’activation." = "Connessione a debugserver… MaxPS4 si blocca a tratti durante l’attivazione.";
+"Préparation de la mémoire JIT : %lld/%lld" = "Preparazione della memoria JIT: %lld/%lld";
 "Cette version de MaxPS4 n’inclut pas l’activation par pairing file. Utilise StikDebug." = "Questa versione di MaxPS4 non include l’attivazione con file di abbinamento. Usa StikDebug.";
 "Une activation JIT est déjà en cours ou prête (%d). Vérifie l’activation, ou réinitialise le JIT." = "Un’attivazione JIT è già in corso o pronta (%d). Verifica l’attivazione o reimposta il JIT.";
 "iOS refuse de réserver la mémoire JIT (%d)." = "iOS rifiuta di riservare la memoria JIT (%d).";

@@ -73,7 +73,13 @@ struct MaxPS4JITSetupView: View {
                             .padding(.top, 8)
                         }
                         .tint(.cyan)
-                        if activating { ProgressView("Activation par pairing file…").tint(.cyan) }
+                        if activating {
+                            ProgressView("Activation par pairing file…").tint(.cyan)
+                            if let progress = auto.progress {
+                                Text("Préparation de la mémoire JIT : \(progress.done)/\(progress.total)")
+                                    .font(.footnote).monospacedDigit().foregroundStyle(.white.opacity(0.70))
+                            }
+                        }
                         if checking { ProgressView("Vérification de l’activation…").tint(.cyan) }
                         Button {
                             requested = true
@@ -123,8 +129,14 @@ struct MaxPS4JITSetupView: View {
                 message = String(localized: "Activation automatique en cours…", bundle: .maxps4)
             }
 #if MAXPS4_FEX_APP
-            // Ready, or prepared by the activation at launch: check it now.
-            if maxps4_jit_state() == 2 || (maxps4_jit_state() == 1 && maxps4_jit_confirmation() == 1) {
+            // The previous launch's check closed MaxPS4: explain it, and leave
+            // the next check to the button instead of starting it by itself.
+            if auto.interruptedCheck != nil {
+                message = MaxPS4PairingJITMessage.interruptedCheck()
+                detail = message
+                auto.clearInterruptedCheck()
+            } else if maxps4_jit_state() == 2 || (maxps4_jit_state() == 1 && maxps4_jit_confirmation() == 1) {
+                // Ready, or prepared by the activation at launch: check it now.
                 verify()
             } else if !auto.running, let result = auto.lastResult, !result.succeeded {
                 message = result.message
@@ -217,15 +229,21 @@ struct MaxPS4JITSetupView: View {
     }
     private func activateWithPairingFile() {
         guard !activating, !checking else { return }
-        message = String(localized: "Connexion à debugserver… MaxPS4 se fige environ une seconde pendant l’activation.", bundle: .maxps4)
+        message = String(localized: "Connexion à debugserver… MaxPS4 se fige par moments pendant l’activation.", bundle: .maxps4)
         auto.run()
     }
     private func verify() {
         guard !checking else { return }
         checking = true
+        // The check runs JIT code: if it closes MaxPS4, the next launch knows.
+        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.checkKey, "vérification")
         Task {
             let result = await withCheckedContinuation { continuation in
-                MaxPS4FEXMetalExecution.queue.async { continuation.resume(returning: MaxPS4JITReadiness.check()) }
+                MaxPS4FEXMetalExecution.queue.async {
+                    let result = MaxPS4JITReadiness.check()
+                    MaxPS4JITInterruption.end(MaxPS4JITInterruption.checkKey)
+                    continuation.resume(returning: result)
+                }
             }
             ready = result.ready; detail = result.detail; checking = false
 #if MAXPS4_FEX_APP

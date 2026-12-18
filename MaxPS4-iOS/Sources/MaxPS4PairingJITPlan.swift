@@ -22,56 +22,102 @@ enum MaxPS4GDBPacket {
 
 /// Everything MaxPS4 sends to debugserver to activate its own JIT, built in
 /// advance: once `vAttach` stops this process, the client can no longer react,
-/// so attach, page preparation, mailbox publication and detach go out together.
+/// so each session's attach, page preparation and detach go out together.
 /// The steps mirror Resources/JIT/maxps4-stik.js and StikDebug's
 /// prepare_memory_region (one-byte debugger write per 16 KiB page).
+///
+/// The FEX code cache is 512 MiB (32,768 pages), far too much to send before
+/// the stop, so the pages are split into rounds: each round is its own
+/// debugserver session (vAttach, at most `pagesPerRound` writes, D), sent in
+/// one write while MaxPS4 still runs. Only the last round publishes the
+/// mailbox, nonce last, so a partial preparation is never published.
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078
     static let remotePairingFallbackPort: UInt16 = 49152 // When Bonjour finds nothing.
     static let preparationStride: UInt64 = 16384
     static let preparationByte = "69"
+    /// Page writes per session: about 21 KB out and 6 KB of replies, the size
+    /// the single-session design was built for.
+    static let pagesPerRound = 1024
 
-    let payloads: [String]
+    /// One debugserver session, sent in one write; replies come one per payload.
+    struct Round: Equatable {
+        let payloads: [String]
 
-    /// Region sizes, in mailbox order: dispatcher, code cache, canary page.
-    static func regionSizes(hostPageSize: UInt64) -> [UInt64] {
-        [16384, 16 * 1024 * 1024, hostPageSize]
+        var stream: Data {
+            Data(payloads.compactMap(MaxPS4GDBPacket.encode).joined().utf8)
+        }
+
+        var expectedReplies: Int { payloads.count }
+
+        /// Any refusal means the mailbox must not be trusted, even if its own
+        /// writes said OK.
+        func evaluate(_ replies: [String]) -> Outcome {
+            guard replies.count == payloads.count else {
+                return .replyCount(expected: payloads.count, received: replies.count)
+            }
+            let attach = replies[0]
+            guard attach.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil else {
+                return .attachRefused(attach)
+            }
+            for index in 1..<(replies.count - 1) where replies[index] != "OK" {
+                return .writeRefused(index: index, reply: replies[index])
+            }
+            guard replies[replies.count - 1] == "OK" else { return .detachFailed(replies[replies.count - 1]) }
+            return .activated
+        }
     }
 
-    init?(pid: Int32, mailbox: UInt64, nonce: UInt64, regions: [UInt64], hostPageSize: UInt64) {
+    let rounds: [Round]
+
+    /// `sizes`: the region sizes from maxps4_jit_region_sizes, in mailbox order
+    /// (dispatcher, code cache, canary page).
+    init?(pid: Int32, mailbox: UInt64, nonce: UInt64, regions: [UInt64], sizes: [UInt64], hostPageSize: UInt64) {
         guard pid > 0, mailbox != 0, mailbox % 8 == 0, mailbox <= UInt64.max - 40, nonce > 2,
               hostPageSize > 0, hostPageSize <= 16384, 16384 % hostPageSize == 0,
-              regions.count == 3 else { return nil }
-        let sizes = Self.regionSizes(hostPageSize: hostPageSize)
+              regions.count == 3, sizes.count == 3 else { return nil }
         for (index, address) in regions.enumerated() {
-            guard address != 0, address % hostPageSize == 0,
-                  address <= UInt64.max - sizes[index] else { return nil }
+            let size = sizes[index]
+            guard size > 0, size % hostPageSize == 0, size <= UInt64(1) << 32,
+                  address != 0, address % hostPageSize == 0,
+                  address <= UInt64.max - size else { return nil }
             for other in regions.indices where other < index {
-                if address < regions[other] + sizes[other] && regions[other] < address + sizes[index] { return nil }
+                if address < regions[other] + sizes[other] && regions[other] < address + size { return nil }
             }
         }
-        var payloads = ["vAttach;" + String(UInt32(pid), radix: 16)]
+        var writes: [String] = []
         for (index, address) in regions.enumerated() {
             var offset: UInt64 = 0
             while offset < sizes[index] {
-                payloads.append("M" + String(address + offset, radix: 16) + ",1:" + Self.preparationByte)
+                writes.append("M" + String(address + offset, radix: 16) + ",1:" + Self.preparationByte)
                 offset += Self.preparationStride
             }
         }
-        // Metadata first, the per-request nonce last (maxps4_jit_prepare reads it first).
-        payloads.append("M" + String(mailbox + 8, radix: 16) + ",20:" +
-                        MaxPS4GDBPacket.le64(1) + regions.map(MaxPS4GDBPacket.le64).joined())
-        payloads.append("M" + String(mailbox, radix: 16) + ",8:" + MaxPS4GDBPacket.le64(nonce))
-        payloads.append("D")
-        self.payloads = payloads
+        let attach = "vAttach;" + String(UInt32(pid), radix: 16)
+        var rounds: [Round] = []
+        var start = 0
+        while start < writes.count {
+            let end = min(start + Self.pagesPerRound, writes.count)
+            var payloads = [attach]
+            payloads.append(contentsOf: writes[start..<end])
+            if end == writes.count {
+                // Metadata first, the per-request nonce last (maxps4_jit_prepare reads it first).
+                payloads.append("M" + String(mailbox + 8, radix: 16) + ",20:" +
+                                MaxPS4GDBPacket.le64(1) + regions.map(MaxPS4GDBPacket.le64).joined())
+                payloads.append("M" + String(mailbox, radix: 16) + ",8:" + MaxPS4GDBPacket.le64(nonce))
+            }
+            payloads.append("D")
+            rounds.append(Round(payloads: payloads))
+            start = end
+        }
+        self.rounds = rounds
     }
 
-    var stream: Data {
-        Data(payloads.compactMap(MaxPS4GDBPacket.encode).joined().utf8)
-    }
+    /// One-byte page writes, all rounds together.
+    var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.count } - rounds.count * 2 - 2 }
 
-    var expectedReplies: Int { payloads.count }
+    var expectedReplies: Int { rounds.reduce(0) { $0 + $1.expectedReplies } }
 
     enum Outcome: Equatable {
         case activated
@@ -79,23 +125,6 @@ struct MaxPS4PairingJITPlan: Equatable {
         case attachRefused(String)
         case writeRefused(index: Int, reply: String)
         case detachFailed(String)
-    }
-
-    /// Replies come one per payload, in order. Any refusal means the mailbox
-    /// must not be trusted, even if its own writes said OK.
-    func evaluate(_ replies: [String]) -> Outcome {
-        guard replies.count == payloads.count else {
-            return .replyCount(expected: payloads.count, received: replies.count)
-        }
-        let attach = replies[0]
-        guard attach.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil else {
-            return .attachRefused(attach)
-        }
-        for index in 1..<(replies.count - 1) where replies[index] != "OK" {
-            return .writeRefused(index: index, reply: replies[index])
-        }
-        guard replies[replies.count - 1] == "OK" else { return .detachFailed(replies[replies.count - 1]) }
-        return .activated
     }
 }
 
@@ -122,6 +151,16 @@ enum MaxPS4PairingJITMessage {
             reason = "debugserver n’a pas répondu comme prévu."
         }
         return detail.isEmpty ? reason : reason + "\nDétail : " + detail
+    }
+
+    /// The previous launch's activation never returned (`step`: where it was).
+    static func interruptedActivation(step: String) -> String {
+        "La dernière activation par pairing file ne s’est pas terminée (\(step)) : MaxPS4 s’est fermé ou figé pendant l’activation. L’activation automatique est suspendue pour ce lancement. Appuie sur « Activer avec le pairing file » pour réessayer, ou utilise StikDebug."
+    }
+
+    /// The previous launch's JIT check never returned: MaxPS4 closed during it.
+    static func interruptedCheck() -> String {
+        "La dernière vérification du JIT a fermé MaxPS4, elle n’est donc pas relancée toute seule. Appuie sur « Vérifier l’activation » pour réessayer. Si MaxPS4 se ferme encore, envoie le rapport de plantage : Réglages › Confidentialité et sécurité › Analyse et améliorations › Données d’analyse, fichier qui commence par MaxPS4."
     }
 
     static func outcome(_ outcome: MaxPS4PairingJITPlan.Outcome) -> String? {

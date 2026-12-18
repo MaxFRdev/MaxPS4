@@ -1,6 +1,26 @@
 import Foundation
 import SwiftUI
 
+/// Marks left in UserDefaults while a JIT step that can stop or kill MaxPS4
+/// runs: the pairing activation (debugserver stops the process) and the JIT
+/// check (prepare + canary + FEX probe). A mark still present at the next
+/// launch means that step never returned, so it is not retried by itself.
+/// UserDefaults writes reach cfprefsd at once, so they survive a kill.
+enum MaxPS4JITInterruption {
+    static let activationKey = "maxps4.jit.pairingInProgress"
+    static let checkKey = "maxps4.jit.checkInProgress"
+
+    static func begin(_ key: String, _ step: String) { UserDefaults.standard.set(step, forKey: key) }
+    static func end(_ key: String) { UserDefaults.standard.removeObject(forKey: key) }
+
+    /// The step a previous launch left unfinished, once; the mark is cleared.
+    static func take(_ key: String) -> String? {
+        guard let step = UserDefaults.standard.string(forKey: key) else { return nil }
+        UserDefaults.standard.removeObject(forKey: key)
+        return step
+    }
+}
+
 /// Enables the JIT by itself when MaxPS4 launches, if a pairing file is
 /// imported and the option is on. The JIT belongs to one process, so it has
 /// to be enabled at every launch; this saves the trip to the JIT screen.
@@ -12,6 +32,10 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
 
     @Published private(set) var running = false
     @Published private(set) var lastResult: MaxPS4PairingActivation.Result?
+    /// Round in progress (done, total) while `running`.
+    @Published private(set) var progress: (done: Int, total: Int)?
+    /// The JIT check of the previous launch never returned (MaxPS4 closed).
+    @Published private(set) var interruptedCheck: String?
     private var attempted = false
 
     /// On by default; the JIT screen has the switch.
@@ -23,6 +47,15 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
     @MainActor func startAtLaunch() {
         guard !attempted else { return }
         attempted = true
+        interruptedCheck = MaxPS4JITInterruption.take(MaxPS4JITInterruption.checkKey)
+        // The previous activation never returned: MaxPS4 crashed, froze or was
+        // closed during it. Retrying by itself could do it again at every launch.
+        if let step = MaxPS4JITInterruption.take(MaxPS4JITInterruption.activationKey) {
+            lastResult = MaxPS4PairingActivation.Result(
+                succeeded: false, message: MaxPS4PairingJITMessage.interruptedActivation(step: step),
+                detail: "Activation précédente interrompue : \(step)")
+            return
+        }
         guard Self.isEnabled, MaxPS4PairingActivation.isAvailable,
               MaxPS4PairingFileStore.standard.load() != nil else { return }
 #if MAXPS4_FEX_APP
@@ -31,17 +64,28 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
         run()
     }
 
+    /// The JIT screen has shown the interrupted check: forget it.
+    @MainActor func clearInterruptedCheck() { interruptedCheck = nil }
+
     /// Shared by the launch and the JIT screen, so two activations never overlap.
     @MainActor func run(completion: ((MaxPS4PairingActivation.Result) -> Void)? = nil) {
         guard !running else { return }
         running = true
+        progress = nil
+        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey, "connexion")
         Task {
             let result = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
-                    continuation.resume(returning: MaxPS4PairingActivation.run())
+                    let result = MaxPS4PairingActivation.run { done, total in
+                        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey, "manche \(done)/\(total)")
+                        DispatchQueue.main.async { self.progress = (done, total) }
+                    }
+                    MaxPS4JITInterruption.end(MaxPS4JITInterruption.activationKey)
+                    continuation.resume(returning: result)
                 }
             }
             running = false
+            progress = nil
             lastResult = result
             completion?(result)
         }

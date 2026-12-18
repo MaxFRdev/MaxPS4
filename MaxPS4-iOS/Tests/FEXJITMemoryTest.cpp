@@ -21,6 +21,22 @@ bool unmapped(uintptr_t address) {
     if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
     return result != KERN_SUCCESS || base != address;
 }
+// Every byte of [address, address + bytes) is mapped, without a gap.
+bool mapped_span(uintptr_t address, size_t bytes) {
+    uintptr_t cursor = address;
+    while (cursor < address + bytes) {
+        vm_address_t base = cursor; vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info {};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        const auto result = vm_region_64(mach_task_self(), &base, &size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &object);
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        if (result != KERN_SUCCESS || base > cursor || size == 0) return false;
+        cursor = base + size;
+    }
+    return true;
+}
 int main() {
     uint64_t address = 99, nonce = 99, page = 99;
     CHECK(maxps4_jit_begin(nullptr, &nonce, &page) == -EINVAL);
@@ -55,9 +71,15 @@ int main() {
         uint64_t reserved[3] = {};
         CHECK(maxps4_jit_reserve_self(1, reserved) == -EBUSY); // No pending request.
         CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
+        // One definition of the sizes, shared with preparation and FEX's code buffer.
+        uint64_t sizes[3] = {7, 7, 7};
+        CHECK(maxps4_jit_region_sizes(nullptr) == -EINVAL);
+        CHECK(maxps4_jit_region_sizes(sizes) == 0);
+        CHECK(sizes[0] == 16384 && sizes[1] == uint64_t{512} * 1024 * 1024 && sizes[2] == page);
         CHECK(maxps4_jit_reserve_self(nonce ^ 1, reserved) == -EBUSY);
         CHECK(maxps4_jit_reserve_self(nonce, reserved) == 0);
         CHECK(reserved[0] && reserved[1] && reserved[2]);
+        for (size_t i = 0; i < 3; ++i) CHECK(mapped_span(reserved[i], sizes[i]));
         CHECK(maxps4_jit_reserve_self(nonce, reserved) == -EBUSY); // Once per request.
         CHECK(reserved[0] == 0);
         CHECK(maxps4_jit_self_abort(nonce ^ 1, 0) == -EBUSY);
@@ -89,10 +111,14 @@ int main() {
         for (size_t i = 0; i < 3; ++i) mailbox[i + 2] = reserved[i];
         mailbox[1] = 1; mailbox[0] = nonce;
         const int status = maxps4_jit_prepare();
-        CHECK(status == 0 || status == -EACCES || status == -EFAULT);
+        const int stage = maxps4_jit_failure_stage();
+        // The reserved sizes are the prepared sizes: never refused by the address,
+        // RX-protection or remap checks (stage 2, 4, 5). A size mismatch failed at
+        // rx-protection-check and its rollback freed memory past the region.
+        CHECK(status == 0 || ((status == -EACCES || status == -EFAULT) && stage != 2 && stage != 4 && stage != 5));
         CHECK(maxps4_jit_cancel() == 0);
         for (const auto pointer : reserved) CHECK(unmapped(pointer));
-        std::printf("PASS self-reserved RX regions: abort, rejection and publication release every mapping (prepare=%d)\n", status);
+        std::printf("PASS self-reserved RX regions: abort, rejection and publication release every mapping (prepare=%d, stage=%d)\n", status, stage);
     }
     CHECK(maxps4_jit_begin(&address, &nonce, &page) == 0);
     const std::array sizes {size_t{16384}, size_t{512 * 1024 * 1024}, static_cast<size_t>(page)};
