@@ -3,7 +3,8 @@ import UniformTypeIdentifiers
 
 // Verify preparation on the serial FEX queue, with a bounded native probe.
 // No interpreter fallback or developer test menus are part of this screen.
-private struct MaxPS4JITReadiness: Sendable {
+// Also run by the automatic test launch (MaxPS4HomeView.autoLaunch).
+struct MaxPS4JITReadiness: Sendable {
     let ready: Bool
     let detail: String
     static func check() -> Self {
