@@ -1,16 +1,17 @@
 #pragma once
 // Software execution of graphics PM4 streams through the GCN interpreter:
 // the draws PM4DrawCollector describes run their real vertex and pixel
-// programs, with viewport, scissor, culling, rasterization in 8x8 tiles of
+// programs, with viewport, scissor, culling, rasterization (triangles, rect
+// and line lists) in 8x8 tiles of
 // 2x2 quads, the depth test and writes to every colour target (the Metal
 // renderer's formats, PM4SurfaceFormat.hpp).
 // Colour and depth buffers are written linearly in guest memory (PS4 tiling
 // is not implemented), where the display and later draws that sample them
 // read them back the same way.
-// Known limits, each reported or documented rather than guessed: no
-// clipping (triangles with w <= 0 are dropped), no stencil, no depth from the
-// pixel program, and compute dispatches are counted but not run, instance 0
-// only. A reference, not a fast path.
+// Known limits, each reported or documented rather than guessed: clipping
+// to the near plane only (clipped()), no stencil, no depth from the
+// pixel program, instance 0 only. Compute dispatches run one thread group
+// after another (dispatch()). A reference, not a fast path.
 #include "PM4DrawCollector.hpp"
 #include "PM4Blend.hpp"
 #include "PM4SurfaceFormat.hpp"
@@ -31,7 +32,8 @@ public:
     Stats stats;
     // Executes one submission; register state persists across submissions.
     void execute(const std::uint32_t* words, std::size_t count) {
-        collector_.execute(words, count, [&](const PM4Draw& d) { if (render(d)) ++stats.rendered; });
+        collector_.execute(words, count, [&](const PM4Draw& d) { if (render(d)) ++stats.rendered; },
+                           [&](const PM4Dispatch& c) { if (dispatch(c)) ++stats.dispatchesRun; });
     }
     std::uint32_t context(unsigned offset) const { return collector_.context(offset); }
 
@@ -59,11 +61,86 @@ private:
 
     static float f(std::uint32_t x) { return gcn_detail::f32(x); }
 
+    // A compute dispatch, one thread group after another. A group's waves
+    // (64 threads each, x fastest, then y, then z) share one LDS and take
+    // turns: each runs to its next s_barrier, then the next wave, until all
+    // have ended. SGPRs: the user data, then the group ids COMPUTE_PGM_RSRC2
+    // enables (x, y, z) and TG_SIZE; v0-v2: the thread's x, y, z in its group.
+    // Image stores land linearly, in the target's format, and the target is
+    // read linearly from then on (surfaces_).
+    bool dispatch(const PM4Dispatch& c) {
+        const unsigned tx = std::max(1u, c.threads[0]), ty = std::max(1u, c.threads[1]), tz = std::max(1u, c.threads[2]);
+        const unsigned threads = tx * ty * tz, waves = (threads + 63) / 64;
+        if (!c.program || !c.groups[0] || !c.groups[1] || !c.groups[2]) return true;
+        if (threads > 1024) { stats.fail("CS: " + std::to_string(threads) + " threads per group"); return false; }
+        const unsigned ldsBytes = ((c.rsrc2 >> 15) & 0x1ff) * 512;
+        GCNCodeCache code;
+        GCNImageCache images;
+        std::vector<std::unique_ptr<GCNWave>> group;
+        for (unsigned w = 0; w < waves; ++w) group.push_back(std::make_unique<GCNWave>(memory_, std::min(64u, threads - 64 * w), &code));
+        std::vector<std::uint32_t> lds(16384, 0);
+        std::vector<std::uint64_t> pc(waves);
+        std::vector<bool> running(waves);
+        const auto storeTexel = [&](std::uint64_t base, unsigned pitch, unsigned dfmt, unsigned nfmt, unsigned x, unsigned y,
+                                    const std::uint32_t value[4]) {
+            const PM4SurfaceFormat format = PM4SurfaceFormat::make(dfmt, nfmt == 9 ? 6 : nfmt, 0);
+            if (!format.bytes) return 1;
+            float colour[4];
+            std::uint32_t raw[4];
+            for (unsigned k = 0; k < 4; ++k) { raw[k] = value[k]; colour[k] = f(value[k]); }
+            std::uint8_t texel[16] = {};
+            format.store(texel, colour, raw, 15);
+            surfaces_.insert(base);
+            return memory_.write(base + (std::uint64_t(y) * pitch + x) * format.bytes, texel, format.bytes) ? 0 : 2;
+        };
+        for (unsigned gz = 0; gz < c.groups[2]; ++gz)
+            for (unsigned gy = 0; gy < c.groups[1]; ++gy)
+                for (unsigned gx = 0; gx < c.groups[0]; ++gx) {
+                    for (unsigned w = 0; w < waves; ++w) {
+                        GCNWave& wave = *group[w];
+                        wave.reset();
+                        wave.images = &images;
+                        wave.linearImages = &surfaces_;
+                        wave.storeTexel = storeTexel;
+                        wave.stopAtBarrier = waves > 1;
+                        wave.ldsBytes = ldsBytes ? ldsBytes : 65536;
+                        unsigned n = std::min(16u, c.userCount);
+                        for (unsigned k = 0; k < n; ++k) wave.s[k] = c.user[k];
+                        if (c.rsrc2 & 0x80) wave.s[n++] = gx;
+                        if (c.rsrc2 & 0x100) wave.s[n++] = gy;
+                        if (c.rsrc2 & 0x200) wave.s[n++] = gz;
+                        if (c.rsrc2 & 0x400) wave.s[n++] = waves | (w << 6); // TG_SIZE: waves in the group, this wave's index
+                        for (unsigned lane = 0; lane < wave.lanes(); ++lane) {
+                            const unsigned t = 64 * w + lane;
+                            wave.v(0, lane) = t % tx; wave.v(1, lane) = t / tx % ty; wave.v(2, lane) = t / (tx * ty);
+                        }
+                        pc[w] = c.program;
+                        running[w] = true;
+                    }
+                    std::fill(lds.begin(), lds.end(), 0);
+                    for (bool any = true; any;) {
+                        any = false;
+                        for (unsigned w = 0; w < waves; ++w) {
+                            if (!running[w]) continue;
+                            GCNWave& wave = *group[w];
+                            std::swap(wave.lds, lds);
+                            const bool ok = wave.run(pc[w]);
+                            std::swap(wave.lds, lds);
+                            if (!ok) { stats.fail("CS: " + wave.error); return false; }
+                            if (wave.atBarrier) { pc[w] = wave.barrierPc; any = true; }
+                            else running[w] = false;
+                        }
+                    }
+                }
+        return true;
+    }
+
     bool runVertices(const PM4Draw& d, std::vector<Vertex>& out, GCNCodeCache& cache) {
         out.assign(d.indices.size(), Vertex{});
         for (std::size_t first = 0; first < d.indices.size(); first += 64) {
             const unsigned lanes = unsigned(std::min<std::size_t>(64, d.indices.size() - first));
             GCNWave wave(memory_, lanes, &cache);
+            wave.linearImages = &surfaces_; // a vertex program may read a target or the depth buffer drawn here
             for (unsigned k = 0; k < d.vsUserCount; ++k) wave.s[k] = d.vsUser[k];
             for (unsigned lane = 0; lane < lanes; ++lane) { wave.v(0, lane) = d.indices[first + lane]; wave.v(3, lane) = 0; }
             if (!wave.run(d.vs)) { stats.fail("VS: " + wave.error); return false; }
@@ -88,7 +165,6 @@ private:
     bool render(const PM4Draw& d) {
         // Points are not rasterized here (the Metal renderer draws them).
         if (d.primitive == 1) { stats.fail("primitive type 1"); return false; }
-        if (d.primitive == 2) { stats.fail("primitive type 2"); return false; }
         for (unsigned slot = 0; slot < 8; ++slot) {
             formats_[slot] = {};
             const PM4Draw::ColourTarget t = colour(d, slot);
@@ -130,6 +206,11 @@ private:
         failed_ = false;
         std::vector<Vertex> vertices;
         if (!runVertices(d, vertices, vsCache)) return false;
+        if (d.primitive == 2) { // line list
+            for (std::size_t k = 0; k + 1 < vertices.size(); k += 2)
+                if (!line(d, vertices[k], vertices[k + 1])) return false;
+            return true;
+        }
         std::vector<std::array<Vertex, 3>> triangles;
         if (d.primitive == 4) for (std::size_t k = 0; k + 2 < vertices.size(); k += 3) triangles.push_back({vertices[k], vertices[k + 1], vertices[k + 2]});
         else if (d.primitive == 6) for (std::size_t k = 0; k + 2 < vertices.size(); ++k) triangles.push_back({vertices[k], vertices[k + 1], vertices[k + 2]});
@@ -144,7 +225,68 @@ private:
         }
         // Every other triangle of a strip turns the other way.
         for (std::size_t k = 0; k < triangles.size(); ++k)
-            if (!rasterize(d, triangles[k], d.primitive == 6 && (k & 1))) return false;
+            if (!clipped(d, triangles[k], d.primitive == 6 && (k & 1))) return false;
+        return true;
+    }
+    // A line, one pixel wide: two triangles along it, half a pixel on each
+    // side on screen (never culled). Lines with an end behind the eye are
+    // dropped (not clipped).
+    bool line(const PM4Draw& d, const Vertex& a, const Vertex& b) {
+        if (!(a.pos[3] > 0) || !(b.pos[3] > 0)) return true;
+        const std::uint32_t vte = d.vte;
+        const bool divide = !((vte >> 8) & 1);
+        const float sx = (vte & 1) && d.viewport[0] != 0 ? d.viewport[0] : 1.0f, sy = (vte & 4) && d.viewport[2] != 0 ? d.viewport[2] : 1.0f;
+        const auto ndc = [&](const Vertex& v, unsigned c) { return divide ? v.pos[c] / v.pos[3] : v.pos[c]; };
+        const float dx = (ndc(b, 0) - ndc(a, 0)) * sx, dy = (ndc(b, 1) - ndc(a, 1)) * sy; // in pixels
+        const float length = std::sqrt(dx * dx + dy * dy);
+        if (!(length > 0) || !std::isfinite(length)) return true;
+        const float nx = -dy / length * 0.5f / sx, ny = dx / length * 0.5f / sy; // half a pixel across, before the viewport
+        Vertex q[4] = {a, a, b, b};
+        const float side[4] = {-1, 1, 1, -1};
+        for (unsigned k = 0; k < 4; ++k) {
+            const float w = divide ? q[k].pos[3] : 1.0f;
+            q[k].pos[0] += side[k] * nx * w;
+            q[k].pos[1] += side[k] * ny * w;
+        }
+        return rasterize(d, {q[0], q[1], q[2]}, false) && rasterize(d, {q[0], q[2], q[3]}, false);
+    }
+    // Clipping to the near plane (PA_CL_CLIP_CNTL: z >= 0 in DX clip space,
+    // z >= -w otherwise; none with ZCLIP_NEAR_DISABLE), then to w > 0, so that
+    // a triangle crossing the camera keeps its visible part. Positions and
+    // parameters are linear in clip space; the pieces keep the winding.
+    bool clipped(const PM4Draw& d, const std::array<Vertex, 3>& t, bool turned) {
+        if (d.primitive == 0x11) return rasterize(d, t, turned); // rect lists are on screen already
+        const std::uint32_t clip = collector_.context(0x204);
+        const bool dx = (clip >> 19) & 1, nearClip = !((clip >> 26) & 1);
+        constexpr float tiny = 1e-6f;
+        const auto inside = [&](const Vertex& v, unsigned plane) {
+            return plane == 0 ? (dx ? v.pos[2] : v.pos[2] + v.pos[3]) : v.pos[3] - tiny;
+        };
+        std::vector<Vertex> polygon(t.begin(), t.end()), next;
+        for (unsigned plane = nearClip ? 0 : 1; plane < 2; ++plane) {
+            bool all = true;
+            for (const auto& v : polygon) all = all && inside(v, plane) >= 0;
+            if (all) continue;
+            next.clear();
+            for (std::size_t a = 0; a < polygon.size(); ++a) {
+                const Vertex& p = polygon[a];
+                const Vertex& q = polygon[(a + 1) % polygon.size()];
+                const float dp = inside(p, plane), dq = inside(q, plane);
+                if (dp >= 0) next.push_back(p);
+                if ((dp >= 0) != (dq >= 0)) {
+                    const float s = dp / (dp - dq);
+                    Vertex m;
+                    for (unsigned c = 0; c < 4; ++c) m.pos[c] = p.pos[c] + s * (q.pos[c] - p.pos[c]);
+                    for (unsigned k = 0; k < 32; ++k)
+                        for (unsigned c = 0; c < 4; ++c) m.param[k][c] = p.param[k][c] + s * (q.param[k][c] - p.param[k][c]);
+                    next.push_back(m);
+                }
+            }
+            polygon.swap(next);
+            if (polygon.size() < 3) return true;
+        }
+        for (std::size_t k = 1; k + 1 < polygon.size(); ++k)
+            if (!rasterize(d, {polygon[0], polygon[k], polygon[k + 1]}, turned)) return false;
         return true;
     }
     static PM4Draw::ColourTarget colour(const PM4Draw& d, unsigned slot) {
@@ -219,7 +361,7 @@ private:
         if (area == 0 || !std::isfinite(area)) return true;
         // Positive area: clockwise on screen (y goes down).
         const bool front = ((area > 0) != turned) == d.frontClockwise;
-        if (d.primitive != 0x11 && ((d.cull >> (front ? 0 : 1)) & 1)) return true;
+        if (d.primitive != 0x11 && d.primitive != 2 && ((d.cull >> (front ? 0 : 1)) & 1)) return true;
         int minX = int(d.scissor[0]), minY = int(d.scissor[1]), maxX = int(d.scissor[2]), maxY = int(d.scissor[3]);
         minX = std::max(minX, int(std::floor(std::min({sx[0], sx[1], sx[2]}))));
         minY = std::max(minY, int(std::floor(std::min({sy[0], sy[1], sy[2]}))));
@@ -285,7 +427,7 @@ private:
                         else if (bit == 9) value[0] = py;
                         else if (bit == 10) value[0] = b0 * sz[0] + b1 * sz[1] + b2 * sz[2];
                         else if (bit == 11) value[0] = qs;
-                        else if (bit == 12) value[0] = front || d.primitive == 0x11 ? 1.0f : 0.0f;
+                        else if (bit == 12) value[0] = front || d.primitive == 0x11 || d.primitive == 2 ? 1.0f : 0.0f;
                         else if (bit == 14) { wave.v(reg, lane) = 1; ++reg; continue; }
                         for (unsigned k = 0; k < sizes[bit]; ++k) wave.v(reg + k, lane) = gcn_detail::u32(value[k]);
                         reg += sizes[bit];

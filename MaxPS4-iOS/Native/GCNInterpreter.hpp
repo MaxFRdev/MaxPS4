@@ -497,9 +497,21 @@ public:
     std::function<void(std::uint64_t base, std::uint64_t bytes, std::uint32_t stride, std::uint64_t address)> buffer;
 
     // The group's LDS: ldsBytes usable (outside: reads 0, writes nothing),
-    // allocated by the first access. One wave runs here: s_barrier waits for nothing.
+    // allocated by the first access. One wave runs here: s_barrier waits for
+    // nothing, unless stopAtBarrier: then run() returns at it (true, with
+    // atBarrier set and barrierPc the next instruction), so that a group's
+    // other waves reach it too before this one goes on from barrierPc.
     std::vector<std::uint32_t> lds;
     unsigned ldsBytes = 65536;
+    bool stopAtBarrier = false, atBarrier = false;
+    std::uint64_t barrierPc = 0;
+    // image_store, when set: stores one texel (x, y) of the T# (base, pitch in
+    // texels, data and number formats), its four components as the program
+    // gave them (`dmask`'s, the others 0), whatever the tile mode (the
+    // software renderer keeps what it stores linear). 0: stored, 1: a format
+    // it lacks, 2: memory it could not write.
+    std::function<int(std::uint64_t base, unsigned pitch, unsigned dfmt, unsigned nfmt, unsigned x, unsigned y,
+                      const std::uint32_t value[4])> storeTexel;
 
     std::uint32_t& v(unsigned reg, unsigned lane) { return v_[std::size_t(reg & 0xff) * lanes_ + lane]; }
     std::uint64_t exec() const { return std::uint64_t(s[126]) | std::uint64_t(s[127]) << 32; }
@@ -516,12 +528,14 @@ public:
         ldsBytes = 65536;
         attribute = {}; resource = {}; imageResource = {}; stored = {}; buffer = {}; images = nullptr; linearImages = nullptr; tiledReadsZero = false; scalarLoad = {};
         skips = nullptr; skipsMissed = false; resultsUnneeded_ = false; tableLoads = nullptr;
+        stopAtBarrier = false; atBarrier = false; barrierPc = 0; storeTexel = {};
         setExec(lanes_ == 64 ? ~0ull : ((1ull << lanes_) - 1));
     }
 
     // Runs from `pc` until s_endpgm. False with `error` set on anything not
     // implemented or invalid (unmapped code or data, unsupported formats).
     bool run(std::uint64_t pc, std::size_t maxInstructions = 1u << 20) {
+        atBarrier = false;
         std::string first;
         auto finish = [&] {
             if (skipped) error = "ignoré x" + std::to_string(skipped) + " : " + first;
@@ -828,8 +842,11 @@ private:
     bool sopp(const GCNInstruction& i, std::uint64_t pc, std::uint64_t& next, bool& ended) {
         const std::uint64_t target = pc + 4 + 4 * std::int64_t(std::int16_t(i.word0 & 0xffff));
         switch (i.opcode) {
-        case 0: case 10: case 12: case 13: case 14: case 15: case 16: case 17: case 19: case 20: case 21: case 22:
-            return true; // nop, barrier, waitcnt, halt, sleep, priority, messages, cache/perf hints
+        case 10: // s_barrier
+            if (stopAtBarrier) { atBarrier = true; barrierPc = next; ended = true; }
+            return true;
+        case 0: case 12: case 13: case 14: case 15: case 16: case 17: case 19: case 20: case 21: case 22:
+            return true; // nop, waitcnt, halt, sleep, priority, messages, cache/perf hints
         case 1: ended = true; return true;
         case 2: next = target; return true;
         case 4: if (!scc) next = target; return true;
@@ -1475,6 +1492,7 @@ private:
     // Image resources (T#) for the linear 2D case.
     struct Image {
         std::uint64_t base; unsigned width, height, pitch, dfmt, nfmt, tiling, type, sel[4];
+        unsigned depth = 1, slice = 0; // 3D images (TYPE 10): depth, and the slice texel() reads
     };
     static bool imageBytes(unsigned dfmt, unsigned& bytes) {
         switch (dfmt) {
@@ -1485,12 +1503,14 @@ private:
         }
     }
     static std::uint64_t imageSize(const Image& t, unsigned bytes) {
+        if (t.type == 10 && t.depth > 1 && !(t.dfmt >= 35 && t.dfmt <= 39)) return gcnVolumeBytes(t.tiling, t.pitch, t.height, t.depth, bytes);
         return (t.dfmt >= 35 && t.dfmt <= 39) ? gcnSurfaceBytes(t.tiling, (t.pitch + 3) / 4, (t.height + 3) / 4, bytes) :
                               gcnSurfaceBytes(t.tiling, t.pitch, t.height, bytes);
     }
     bool readTexel(const Image& t, unsigned x, unsigned y, void* data, unsigned bytes) {
         const std::uint64_t offset = (t.dfmt >= 35 && t.dfmt <= 39) ?
             gcnElementOffset(t.tiling, x / 4, y / 4, (t.pitch + 3) / 4, bytes) :
+            t.type == 10 && t.depth > 1 ? gcnVolumeOffset(t.tiling, x, y, t.slice, t.pitch, t.height, bytes) :
             gcnElementOffset(t.tiling, x, y, t.pitch, bytes);
         const std::vector<std::uint8_t>* surface = nullptr;
         if (images) {
@@ -1673,10 +1693,14 @@ private:
             }
             return true;
         }
-        Image t{(std::uint64_t(d[0]) | std::uint64_t(d[1] & 0xff) << 32) << 8,
+        // BASE_ADDRESS: 38 bits; word 1 bits 6-7 are MTYPE_L2, not address.
+        Image t{(std::uint64_t(d[0]) | std::uint64_t(d[1] & 0x3f) << 32) << 8,
                 (d[2] & 0x3fff) + 1, ((d[2] >> 14) & 0x3fff) + 1, ((d[4] >> 13) & 0x3fff) + 1,
                 (d[1] >> 20) & 0x3f, (d[1] >> 26) & 15, (d[3] >> 20) & 0x1f, d[3] >> 28,
                 {d[3] & 7, (d[3] >> 3) & 7, (d[3] >> 6) & 7, (d[3] >> 9) & 7}};
+        if (t.type == 10) t.depth = (d[4] & 0x1fff) + 1;
+        // A renderer's stores (storeTexel) are linear, whatever the tile mode.
+        if (storeTexel && i.opcode == 8) t.tiling = 8;
         // Depth tilings (0 to 7) too: only a renderer fills those, and this one
         // writes linearly.
         if (linearImages && (linearImages->count(t.base) || (t.tiling < 8 && t.tiling != 5))) t.tiling = 8;
@@ -1723,7 +1747,9 @@ private:
         if (i.opcode == 8 && stored) stored(t.base, 1);
         // 1D micro tiling is read like linear images, through gcnElementOffset;
         // stores stay linear only.
-        if ((!gcnTilingReadable(t.tiling) && !macro) || (i.opcode == 8 && t.tiling != 8)) {
+        // 3D images in Thick_1dThick (19) too, through gcnVolumeOffset.
+        const bool thick = linearImages && t.type == 10 && t.tiling == 19 && i.opcode != 8;
+        if ((!gcnTilingReadable(t.tiling) && !macro && !thick) || (i.opcode == 8 && t.tiling != 8)) {
             // Still named to imageResource: a tiled T# is often a colour target
             // the Metal renderer holds as a texture.
             recordImage();
@@ -1773,7 +1799,28 @@ private:
         for (unsigned lane = 0; lane < lanes_; ++lane) {
             if (!active(lane)) continue;
             float c[4] = {0, 0, 0, 0};
-            if (sampleOp) {
+            if (sampleOp && t.type == 10 && t.depth > 1) {
+                // A 3D image: the slices around the depth coordinate, blended
+                // when filtered, as gcn_sample does.
+                const std::uint32_t* sharp = &s[samp];
+                const bool un = ((w >> 12) & 1) || ((sharp[0] >> 15) & 1);
+                const bool filtered = ((sharp[2] >> 20) & 3) == 1 || ((sharp[2] >> 22) & 3) == 1;
+                const float wz = gcn_detail::f32(v(vaddr + first + 2, lane));
+                const float z = (un ? wz : wz * float(t.depth)) - (filtered ? 0.5f : 0.0f);
+                const float k = std::floor(z), blend = filtered ? z - k : 0.0f;
+                const unsigned taps = blend > 0.0f ? 2 : 1;
+                for (unsigned n = 0; n < taps; ++n) {
+                    const int slice = int(k) + int(n);
+                    Image at = t;
+                    at.slice = slice <= 0 ? 0u : unsigned(slice) >= t.depth ? t.depth - 1 : unsigned(slice);
+                    float tap[4] = {0, 0, 0, 0};
+                    if (!sample(at, sharp, (w >> 12) & 1, gcn_detail::f32(v(vaddr + first, lane)),
+                                gcn_detail::f32(v(vaddr + first + 1, lane)), tap, component, offset ? v(vaddr, lane) : 0,
+                                compare, compare ? gcn_detail::f32(v(vaddr + reference, lane)) : 0.0f)) return false;
+                    const float weight = taps == 1 ? 1.0f : n == 0 ? 1.0f - blend : blend;
+                    for (unsigned q = 0; q < 4; ++q) c[q] += weight * tap[q];
+                }
+            } else if (sampleOp) {
                 if (!sample(t, &s[samp], (w >> 12) & 1, gcn_detail::f32(v(vaddr + first, lane)),
                             gcn_detail::f32(v(vaddr + first + 1, lane)), c, component, offset ? v(vaddr, lane) : 0,
                             compare, compare ? gcn_detail::f32(v(vaddr + reference, lane)) : 0.0f)) return false;
@@ -1781,6 +1828,19 @@ private:
                 const std::uint32_t x = v(vaddr, lane), y = v(vaddr + 1, lane);
                 if (op == 1 && v(vaddr + 2, lane)) return fail("image mip level above 0");
                 if (x >= t.width || y >= t.height) { if (!store) for (unsigned n = 0, out = 0; n < 4; ++n) if ((dmask >> n) & 1) v(vdata + out++, lane) = 0; continue; }
+                if (store && storeTexel) {
+                    std::uint32_t value[4] = {0, 0, 0, 0};
+                    for (unsigned n = 0, in = 0; n < 4; ++n) if ((dmask >> n) & 1) value[n] = v(vdata + in++, lane);
+                    if (images) images->erase(t.base);
+                    if (const int refused = storeTexel(t.base, t.pitch, t.dfmt, t.nfmt, x, y, value)) {
+                        char text[200];
+                        std::snprintf(text, sizeof text, "%s %u number %u, base 0x%llx, %ux%u pitch %u, type %u, tiling %u",
+                                      refused == 1 ? "image store format" : "unwritable image store, format", t.dfmt, t.nfmt,
+                                      (unsigned long long)t.base, t.width, t.height, t.pitch, t.type, (d[3] >> 20) & 0x1f);
+                        return fail(text);
+                    }
+                    continue;
+                }
                 if (store) {
                     if (t.dfmt != 10 || t.nfmt != 0) return fail("image store format");
                     std::uint32_t packed = 0;

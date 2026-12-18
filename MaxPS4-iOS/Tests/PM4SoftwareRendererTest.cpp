@@ -210,5 +210,89 @@ int main() {
         threaded.execute(wide.words.data(), wide.words.size());
         assert(threaded.stats.rendered == 1 && threaded.stats.failed == 1);
     }
-    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips");
+    { // A line list: the rectangle's diagonal (vertices 1 and 2), one pixel
+      // wide: a thin band of pixels, never culled.
+        Arena l;
+        std::memcpy(l.at(vs), arena.at(vs), 0x200);
+        const std::uint16_t ends[] = {1, 2};
+        std::memcpy(l.at(0x10800), ends, sizeof ends);
+        Stream lines;
+        lines.words = s.words;
+        lines.words.resize(lines.words.size() - 3); // without its draw
+        lines.context(0x205, {3});                  // cull front and back: lines stay
+        lines.set(0x79, 0x242, {0x2});              // line list
+        lines.words.insert(lines.words.end(), {0xc0012600, 0x10800, 0, 0xc0033500, 2, 0, 2, 0});
+        PM4SoftwareRenderer renderer(l.memory);
+        renderer.execute(lines.words.data(), lines.words.size());
+        if (!renderer.stats.error.empty()) std::printf("%s\n", renderer.stats.error.c_str());
+        assert(renderer.stats.rendered == 1 && renderer.stats.failed == 0);
+        unsigned drawn = 0, columns = 0;
+        for (unsigned x = 0; x < 16; ++x) {
+            unsigned inColumn = 0;
+            for (unsigned y = 0; y < 8; ++y) inColumn += l.at(target + (y * 16 + x) * 4)[3] == 255;
+            drawn += inColumn; columns += inColumn > 0;
+        }
+        assert(columns >= 14 && drawn >= 14 && drawn <= 32);
+    }
+    { // A compute dispatch of two groups of 64x2 threads (two waves each): each
+      // thread writes its index to LDS, waits at s_barrier, then stores the
+      // index another wave wrote, (t + 64) % 128: only waves that take turns
+      // at the barrier see it.
+        Arena c;
+        constexpr std::uint64_t cs = 0x10000, out = 0x12000;
+        c.code(cs, {
+            0x34040286,             // v_lshlrev_b32 v2, 6, v1
+            0x4a040500,             // v_add_i32 v2, vcc, v0, v2      (t)
+            0x34060482,             // v_lshlrev_b32 v3, 2, v2
+            0xd8340000, 0x00000203, // ds_write_b32 v3, v2
+            0xbf8c007f,             // s_waitcnt lgkmcnt(0)
+            0xbf8a0000,             // s_barrier
+            0x4a0804c0,             // v_add_i32 v4, vcc, 64, v2
+            0x360808ff, 127,        // v_and_b32 v4, 127, v4
+            0x34080882,             // v_lshlrev_b32 v4, 2, v4
+            0xd8d80000, 0x05000004, // ds_read_b32 v5, v4
+            0xbf8c007f,             // s_waitcnt lgkmcnt(0)
+            0x8f058904,             // s_lshl_b32 s5, s4, 9          (group x * 512)
+            0x4a060605,             // v_add_i32 v3, vcc, s5, v3
+            0xe0701000, 0x80000503, // buffer_store_dword v5, v3, s[0:3], 0 offen
+            0xbf810000});           // s_endpgm
+        Stream d;
+        d.shader(0x20c, {std::uint32_t(cs >> 8), 0});
+        d.shader(0x207, {64, 2, 1});
+        d.shader(0x213, {(4u << 1) | 0x80 | (1u << 15)}); // 4 user SGPRs (the V#), group id x in s4, 512 bytes of LDS
+        d.shader(0x240, {std::uint32_t(out), 0, 1024, 0x24fac});
+        d.words.insert(d.words.end(), {0xc0031500U, 2, 1, 1, 1}); // DISPATCH_DIRECT 2x1x1
+        PM4SoftwareRenderer renderer(c.memory);
+        renderer.execute(d.words.data(), d.words.size());
+        if (!renderer.stats.error.empty()) std::printf("%s\n", renderer.stats.error.c_str());
+        assert(renderer.stats.dispatches == 1 && renderer.stats.dispatchesRun == 1 && renderer.stats.failed == 0);
+        for (unsigned t = 0; t < 256; ++t) {
+            std::uint32_t value;
+            std::memcpy(&value, c.at(out + 4 * t), 4);
+            assert(value == (t % 128 + 64) % 128);
+        }
+    }
+    { // image_store from a compute program to a 4x2 RGBA8 image whose T# has
+      // MTYPE_L2 set (word 1 bit 6, as Sleeping Dogs' have): the base
+      // address is 38 bits, the store lands at the image.
+        Arena c;
+        constexpr std::uint64_t cs = 0x10000, image = 0x13000;
+        c.code(cs, {
+            0x7e0402f2, 0x7e0602f2, 0x7e0802f2, 0x7e0a02f2, // v_mov_b32 v2-v5, 1.0
+            0xf0201f00, 0x00000200,                         // image_store v[2:5], v[0:1], s[0:7] dmask:0xf unorm
+            0xbf810000});                                   // s_endpgm
+        Stream d;
+        d.shader(0x20c, {std::uint32_t(cs >> 8), 0});
+        d.shader(0x207, {4, 2, 1});
+        d.shader(0x213, {8u << 1}); // 8 user SGPRs: the T#
+        d.shader(0x240, {std::uint32_t(image >> 8), 0x40u | (10u << 20), 3u | (1u << 14), 0xfacu | (8u << 20) | (9u << 28),
+                         3u << 13, 0, 0, 0});
+        d.words.insert(d.words.end(), {0xc0031500U, 1, 1, 1, 1});
+        PM4SoftwareRenderer renderer(c.memory);
+        renderer.execute(d.words.data(), d.words.size());
+        if (!renderer.stats.error.empty()) std::printf("%s\n", renderer.stats.error.c_str());
+        assert(renderer.stats.dispatchesRun == 1 && renderer.stats.failed == 0);
+        for (unsigned k = 0; k < 32; ++k) assert(*c.at(image + k) == 0xff);
+    }
+    std::puts("PASS PM4 software renderer: rect list, VS/PS programs, viewport, PS inputs, BGRA and float targets, depth, formats, scissor, skips, compute groups with LDS and barriers, image stores through a T# with MTYPE bits, line lists");
 }
