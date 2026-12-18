@@ -175,7 +175,7 @@ struct MaxPS4GameView: View {
     let directory: URL
     // The automatic test launch (MaxPS4HomeView.autoLaunch): play at once,
     // as if Jouer had been tapped.
-    var autoStart = false
+    let autoStart: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @State private var showingMenu = false
@@ -222,8 +222,9 @@ struct MaxPS4GameView: View {
     @AppStorage("maxps4.developer") private var developer = false
     private let poll = Timer.publish(every: 1.0 / 120, on: .main, in: .common).autoconnect()
 #endif
-    init(directory: URL) {
+    init(directory: URL, autoStart: Bool = false) {
         self.directory = directory // Every game reads the app-wide options (Réglages › Jeux).
+        self.autoStart = autoStart
     }
     var body: some View {
         ZStack {
