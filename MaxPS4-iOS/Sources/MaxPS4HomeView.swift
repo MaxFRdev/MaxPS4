@@ -91,6 +91,10 @@ struct MaxPS4HomeView: View {
         message = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { playingFolder = MaxPS4PlayingFolder(url: game, autoStart: true) }
     }
+    // Kept out of body: inline, the closure made body too long to type-check.
+    private func gameScreen(_ folder: MaxPS4PlayingFolder) -> some View {
+        MaxPS4GameView(directory: folder.url, autoStart: folder.autoStart)
+    }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
     // iOS 26 and later: the system's tab bar, floating in Liquid Glass and
@@ -133,7 +137,7 @@ struct MaxPS4HomeView: View {
         tabs
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingGameDirectory) { MaxPS4GameDirectoryView() }
-        .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url, autoStart: $0.autoStart) }
+        .fullScreenCover(item: $playingFolder, content: gameScreen)
         .sheet(item: $detailsFolder) { folder in
             MaxPS4GameDetailsView(url: folder.url) {
                 // Once the sheet is gone: a cover cannot open over it.
