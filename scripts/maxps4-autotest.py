@@ -100,6 +100,16 @@ def judge(title, live, final, closure, min_fps, previous, max_drop):
     return {"title": title, "verdict": verdict, "reasons": reasons, **found}
 
 
+def closure_time(name):
+    """When a closure report's run last wrote its live report (the stamp in
+    '<ID>-fermeture-YYYYmmdd-HHMMSS.txt', the iPhone's local time), as an
+    epoch; None for any other name."""
+    stamp = re.search(r"-fermeture-(\d{8}-\d{6})\.txt$", name)
+    if not stamp:
+        return None
+    return time.mktime(time.strptime(stamp.group(1), "%Y%m%d-%H%M%S"))
+
+
 # --- Driving the iPhone ---
 
 def run(*command, check=True):
@@ -159,6 +169,11 @@ async def test_game(afc, bundle, title, args, previous):
             text = await read(afc, name)
             save(args.out, name, text)
             if "-fermeture-" in name:
+                # MaxPS4 makes one at launch from a live report a previous run
+                # left (a run stopped from outside): not a closure of this run.
+                ended = closure_time(name)
+                if ended is not None and ended < started - 5:
+                    continue
                 closure = text or ""
             elif name.startswith(title):
                 final = text or ""
@@ -177,6 +192,12 @@ async def test_game(afc, bundle, title, args, previous):
     stop(bundle)
     if live is not None:
         save(args.out, f"{title}-{time.strftime('%Y%m%d-%H%M%S')}-autotest.txt", live)
+    # Kept here: left on the iPhone, MaxPS4 would turn it into a closure
+    # report at its next launch, as if this run had crashed.
+    try:
+        await afc.rm(f"{REPORTS}/{live_name}")
+    except Exception:
+        pass
     return judge(title, live, final, closure, args.min_fps, previous, args.max_drop)
 
 

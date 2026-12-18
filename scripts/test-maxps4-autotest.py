@@ -53,5 +53,14 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(autotest.judge("CUSA1", LIVE, None, None, 1, {"game_fps": 70.0}, 25)["verdict"], "PASS")
 
 
+class ClosureTime(unittest.TestCase):
+    def test_stamp(self):
+        import time
+        self.assertEqual(autotest.closure_time("CUSA01004-fermeture-20261218-175621.txt"),
+                         time.mktime(time.strptime("20261218-175621", "%Y%m%d-%H%M%S")))
+        self.assertIsNone(autotest.closure_time("CUSA01004-20261218-175621.txt"))
+        self.assertIsNone(autotest.closure_time("CUSA01004-en-cours.txt"))
+
+
 if __name__ == "__main__":
     unittest.main()

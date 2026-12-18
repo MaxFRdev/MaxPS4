@@ -63,15 +63,12 @@ struct MaxPS4HomeView: View {
             if MaxPS4PairingAutoActivation.configured {
                 let auto = MaxPS4PairingAutoActivation.shared
                 auto.startAtLaunch() // once per process: nothing if it already ran
-                if auto.running {
-                    // Goes on from .onChange(of: pairingAuto.running).
-                    message = "Lancement automatique : activation du JIT avec le pairing file…"
-                    return
-                }
+                // Goes on from .onChange(of: pairingAuto.running). No alert
+                // meanwhile: the game's cover cannot open over one.
+                if auto.running { return }
                 // Prepared by the activation: the same check as the JIT screen's.
                 if maxps4_jit_state() == 1, maxps4_jit_confirmation() == 1, !autoLaunchChecked {
                     autoLaunchChecked = true
-                    message = "Lancement automatique : vérification du JIT…"
                     MaxPS4FEXMetalExecution.queue.async {
                         MaxPS4JITInterruption.begin(MaxPS4JITInterruption.checkKey, "vérification")
                         _ = MaxPS4JITReadiness.check()
@@ -88,7 +85,11 @@ struct MaxPS4HomeView: View {
         }
 #endif
         autoLaunchTitle = nil
-        playingFolder = MaxPS4PlayingFolder(url: game)
+        // An alert up (a closure report's, StikDebug's) keeps the cover from
+        // opening and leaves the home screen stuck, Jouer included: close it,
+        // then open the game once it is gone.
+        message = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { playingFolder = MaxPS4PlayingFolder(url: game) }
     }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
