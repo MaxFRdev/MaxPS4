@@ -12,13 +12,14 @@ enum MaxPS4JITInterruption {
 
     static func begin(_ key: String, _ step: String) { UserDefaults.standard.set(step, forKey: key) }
 
-    /// Appended to the activation step while the single-connection mode runs,
-    /// so the next launch knows which mode left MaxPS4 frozen.
-    static let singleConnectionTag = " · connexion unique"
+    /// Appended to the activation step while a larger round size than the
+    /// default runs, so the next launch knows that setting left MaxPS4 frozen.
+    static let roundSizeTag = " · manches de "
 
-    /// `step`, tagged when the single-connection option is on.
+    /// `step`, tagged with the round size when it is not the default.
     static func activationStep(_ step: String) -> String {
-        UserDefaults.standard.bool(forKey: MaxPS4PairingActivation.singleConnectionKey) ? step + singleConnectionTag : step
+        let size = MaxPS4PairingActivation.writesPerRound
+        return size == MaxPS4PairingJITPlan.defaultWritesPerRound ? step : step + roundSizeTag + String(size)
     }
     static func end(_ key: String) { UserDefaults.standard.removeObject(forKey: key) }
 
@@ -68,11 +69,11 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
         // The previous activation never returned: MaxPS4 crashed, froze or was
         // closed during it. Retrying by itself could do it again at every launch.
         if let step = MaxPS4JITInterruption.take(MaxPS4JITInterruption.activationKey) {
-            // Frozen in the experimental single-connection mode: turn it off
-            // and activate at once in the normal mode, which works.
-            if step.hasSuffix(MaxPS4JITInterruption.singleConnectionTag) {
-                UserDefaults.standard.set(false, forKey: MaxPS4PairingActivation.singleConnectionKey)
-                let notice = MaxPS4PairingJITMessage.singleConnectionFallback(step: step)
+            // Frozen with a larger round size: back to the default, which
+            // works, and activate at once.
+            if step.contains(MaxPS4JITInterruption.roundSizeTag) {
+                UserDefaults.standard.removeObject(forKey: MaxPS4PairingActivation.writesPerRoundKey)
+                let notice = MaxPS4PairingJITMessage.roundSizeFallback(step: step)
                 guard Self.configured else {
                     lastResult = MaxPS4PairingActivation.Result(succeeded: false, message: notice,
                                                                 detail: "Activation précédente interrompue : \(step)")

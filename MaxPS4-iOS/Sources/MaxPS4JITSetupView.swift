@@ -49,7 +49,8 @@ struct MaxPS4JITSetupView: View {
     @State private var importing = false
     @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
     @AppStorage(MaxPS4PairingAutoActivation.enabledKey) private var autoActivation = true
-    @AppStorage(MaxPS4PairingActivation.singleConnectionKey) private var singleConnection = false
+    @AppStorage(MaxPS4PairingActivation.writesPerRoundKey) private var writesPerRound = MaxPS4PairingJITPlan.defaultWritesPerRound
+    @AppStorage("maxps4.developer") private var developer = false
     private var activating: Bool { auto.running }
 
     var body: some View {
@@ -179,9 +180,18 @@ struct MaxPS4JITSetupView: View {
                 .accessibilityIdentifier("maxps4.activateJITPairing")
                 Toggle("Activer automatiquement au lancement", isOn: $autoActivation)
                     .font(.footnote).tint(.cyan)
-                Toggle("Une seule connexion debugserver (plus rapide, expérimental)", isOn: $singleConnection)
+                if developer {
+                    // Larger rounds: fewer debugserver sessions, faster if they
+                    // get through; a freeze resets this at the next launch.
+                    Picker("Taille des manches (test)", selection: $writesPerRound) {
+                        ForEach(MaxPS4PairingJITPlan.writesPerRoundChoices, id: \.self) { size in
+                            // 16,386 writes for the 512 MiB code cache.
+                            Text(verbatim: "\(size) · \((16386 + size - 1) / size) manches")
+                        }
+                    }
                     .font(.footnote).tint(.cyan)
                     .disabled(activating)
+                }
                 DisclosureGroup("Changer de pairing file") {
                     HStack {
                         Button("Remplacer le pairing file…") { importing = true }

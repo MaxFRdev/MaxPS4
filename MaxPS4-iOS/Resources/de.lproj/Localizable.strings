@@ -223,7 +223,7 @@
 "Changer de pairing file" = "Pairing-Datei wechseln";
 "Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations." = "Importiere deine Pairing-Datei nur einmal: MaxPS4 behält sie für die nächsten Aktivierungen.";
 "Activer automatiquement au lancement" = "Beim Start automatisch aktivieren";
-"Une seule connexion debugserver (plus rapide, expérimental)" = "Eine einzige debugserver-Verbindung (schneller, experimentell)";
+"Taille des manches (test)" = "Rundengröße (Test)";
 "Activation automatique en cours…" = "Automatische Aktivierung läuft…";
 "Copier" = "Kopieren";
 "Copié" = "Kopiert";
