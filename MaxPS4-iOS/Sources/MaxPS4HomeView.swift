@@ -50,6 +50,7 @@ struct MaxPS4HomeView: View {
     // outcome (the report says why the JIT is missing).
     @State private var autoLaunchTitle: String?
     @State private var autoLaunchChecked = false
+    @State private var autoLaunchActivated = false
     @ObservedObject private var pairingAuto = MaxPS4PairingAutoActivation.shared
     private func autoLaunch(afterActivation: Bool) {
         if autoLaunchTitle == nil, !afterActivation { autoLaunchTitle = MaxPS4AutoLaunch.consume() }
@@ -63,6 +64,13 @@ struct MaxPS4HomeView: View {
             if MaxPS4PairingAutoActivation.configured {
                 let auto = MaxPS4PairingAutoActivation.shared
                 auto.startAtLaunch() // once per process: nothing if it already ran
+                // The launch activation can decline (one interrupted earlier, e.g.
+                // MaxPS4 killed during it): a test launch, asked for once, runs
+                // it itself, once, rather than starting the game without a JIT.
+                if !auto.running, maxps4_jit_state() == 0, !autoLaunchActivated {
+                    autoLaunchActivated = true
+                    auto.run()
+                }
                 // Goes on from .onChange(of: pairingAuto.running). No alert
                 // meanwhile: the game's cover cannot open over one.
                 if auto.running { return }
