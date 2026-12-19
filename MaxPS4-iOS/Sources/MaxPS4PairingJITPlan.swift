@@ -24,11 +24,14 @@ enum MaxPS4GDBPacket {
 /// advance: once `vAttach` stops this process, the client can no longer react,
 /// so each session's attach, page preparation and detach go out together.
 /// The steps mirror Resources/JIT/maxps4-stik.js and StikDebug's
-/// prepare_memory_region (one-byte debugger write per 16 KiB page).
+/// prepare_memory_region: a debugger write in every 16 KiB page. Two
+/// neighbouring pages share one 2-byte write across their boundary (last byte
+/// of one, first byte of the next): debugserver splits it per page and does the
+/// same protection change and write on each, with half the packets.
 ///
 /// The FEX code cache is 512 MiB (32,768 pages), far too much to send before
-/// the stop, so the pages are split into rounds: each round is its own
-/// debugserver session (vAttach, at most `pagesPerRound` writes, D), sent in
+/// the stop, so the writes are split into rounds: each round is its own
+/// debugserver session (vAttach, at most `writesPerRound` writes, D), sent in
 /// one write while MaxPS4 still runs. Only the last round publishes the
 /// mailbox, nonce last, so a partial preparation is never published.
 struct MaxPS4PairingJITPlan: Equatable {
@@ -37,12 +40,12 @@ struct MaxPS4PairingJITPlan: Equatable {
     static let remotePairingFallbackPort: UInt16 = 49152 // When Bonjour finds nothing.
     static let preparationStride: UInt64 = 16384
     static let preparationByte = "69"
-    /// Page writes per session. Each session costs a debugserver launch, an
-    /// attach and a detach, so fewer, larger rounds are faster; but a round
-    /// must leave MaxPS4 before vAttach stops it. 1,024 (33 rounds, ~20 KB)
-    /// worked on iPhone in 15-60 s; 2,048 is ~40 KB, still under a 64 KB
-    /// TCP window, for 17 rounds.
-    static let pagesPerRound = 2048
+    /// Writes per session. On iPhone each session costs about 0.9 s (debugserver
+    /// connection, attach, detach) and 2,048 one-page writes only about 0.25 s,
+    /// so fewer rounds is what saves time. A round must leave MaxPS4 before
+    /// vAttach stops it: 2,048 writes is the ~40 KB that worked (17 rounds of
+    /// one page per write, 19 s). With two pages per write: 9 rounds.
+    static let writesPerRound = 2048
 
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {
@@ -90,18 +93,29 @@ struct MaxPS4PairingJITPlan: Equatable {
             }
         }
         var writes: [String] = []
+        var pages = 0
         for (index, address) in regions.enumerated() {
             var offset: UInt64 = 0
             while offset < sizes[index] {
-                writes.append("M" + String(address + offset, radix: 16) + ",1:" + Self.preparationByte)
-                offset += Self.preparationStride
+                if offset + Self.preparationStride < sizes[index] {
+                    // This page and the next: one write across their boundary.
+                    writes.append("M" + String(address + offset + Self.preparationStride - 1, radix: 16) + ",2:"
+                                  + Self.preparationByte + Self.preparationByte)
+                    pages += 2
+                    offset += 2 * Self.preparationStride
+                } else {
+                    writes.append("M" + String(address + offset, radix: 16) + ",1:" + Self.preparationByte)
+                    pages += 1
+                    offset += Self.preparationStride
+                }
             }
         }
+        self.pages = pages
         let attach = "vAttach;" + String(UInt32(pid), radix: 16)
         var rounds: [Round] = []
         var start = 0
         while start < writes.count {
-            let end = min(start + Self.pagesPerRound, writes.count)
+            let end = min(start + Self.writesPerRound, writes.count)
             var payloads = [attach]
             payloads.append(contentsOf: writes[start..<end])
             if end == writes.count {
@@ -117,7 +131,10 @@ struct MaxPS4PairingJITPlan: Equatable {
         self.rounds = rounds
     }
 
-    /// One-byte page writes, all rounds together.
+    /// Pages prepared, all rounds together.
+    let pages: Int
+
+    /// Page-preparation writes (one or two pages each), all rounds together.
     var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.count } - rounds.count * 2 - 2 }
 
     var expectedReplies: Int { rounds.reduce(0) { $0 + $1.expectedReplies } }

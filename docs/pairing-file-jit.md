@@ -67,14 +67,20 @@ So MaxPS4 decides everything **before** attaching:
    that single definition, a 16 MiB reservation checked as 512 MiB failed the
    RX check, and the rollback freed 512 MiB from the region's start, including
    unrelated MaxPS4 memory: the app crashed on the JIT screen.
-3. `MaxPS4PairingJITPlan` builds the packets: one `M<page>,1:69` per 16 KiB
-   page, that is 32,770 writes. That is far too much to send before the stop,
-   so the writes are split into **rounds** of at most 2,048 (17 rounds). Each
-   round is its own debugserver session: `vAttach`, its writes, then `D`,
-   about 40 KB, under a 64 KB TCP window. Each session also costs a
-   debugserver launch, an attach and a detach: the first iPhone test, with 33
-   rounds of 1,024, took 15 to 60 s and worked. Only the last round writes the mailbox metadata and the nonce
+3. `MaxPS4PairingJITPlan` builds the packets: a debugger write in every 16 KiB
+   page, 32,770 pages. Two neighbouring pages share one 2-byte write across
+   their boundary (`M<page+16383>,2:6969`): debugserver splits it per page and
+   does the same protection change and write on each, so 16,386 writes. That is
+   far too much to send before the stop, so the writes are split into
+   **rounds** of at most 2,048 (9 rounds). Each round is its own debugserver
+   session: `vAttach`, its writes, then `D`, about 43 KB, the size that worked
+   on iPhone. Only the last round writes the mailbox metadata and the nonce
    last, so a partial preparation is never published.
+
+   Measured on iPhone (17 rounds of 2,048 one-page writes): 19.3 s in all,
+   1.13 s per round, of which about 0.9 s is the session itself (debugserver
+   connection, attach, detach) and only about 0.25 s the 2,048 writes. Fewer
+   rounds is what saves time, hence two pages per write.
 4. The native bridge (`MaxPS4PairingJITBridge.cpp`) opens the tunnel once
    (`maxps4_pairing_session_open`). For each round
    (`maxps4_pairing_session_round`), it opens a new debugserver connection over
@@ -91,7 +97,8 @@ So MaxPS4 decides everything **before** attaching:
 
 The app freezes briefly during each round, and the JIT screen shows the round
 in progress between them. After the check, the detail text gives the timings:
-tunnel, all rounds (average and slowest) and the JIT check.
+tunnel, all rounds (average and slowest), each round's average split
+(debugserver connection, attached, close) and the JIT check.
 
 ## Using it
 
@@ -155,8 +162,8 @@ upstream CI. `scripts/build-fexcore-app.sh` links it when present
   junk and invalid RPPairing refused, missing keys listed, private store.
 - `Tests/PairingJITPlanTest.swift`: GDB framing and checksums, the exact
   rounds (attach, page writes, detach; mailbox and nonce only in the last),
-  every page of the 512 MiB cache written once and in order, each round under
-  48 KiB, invalid requests, per-round reply evaluation, messages.
+  two pages per write across their boundary, every page of the 512 MiB cache
+  touched once and in order, each round under 48 KiB, invalid requests, per-round reply evaluation, messages.
 - `Tests/FEXJITMemoryTest.cpp` (macOS, real Mach VM): `maxps4_jit_region_sizes`,
   self-reserved regions mapped at those sizes and never refused by the size
   checks, released after an abort, a debugger refusal or a publication
