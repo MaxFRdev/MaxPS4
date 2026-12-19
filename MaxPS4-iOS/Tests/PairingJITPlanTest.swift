@@ -193,7 +193,7 @@ struct PairingJITPlanTest {
         precondition(fullSingle.rounds.allSatisfy { $0.stream.count < 48 * 1024 })
         // A plan that fits in one round attaches and detaches as before.
         let oneRound = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
-                                            sizes: [16384, 4 * 16384, 16384], hostPageSize: 16384, singleConnection: true)!
+                                            sizes: [16384, 65536, 16384], hostPageSize: 16384, singleConnection: true)!
         precondition(oneRound.rounds.count == 1 && !oneRound.rounds[0].interrupt && oneRound.rounds[0].payloads.last == "D")
 
         // A launch after an unfinished activation or check explains it.
