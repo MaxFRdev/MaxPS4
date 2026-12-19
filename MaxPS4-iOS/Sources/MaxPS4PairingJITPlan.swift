@@ -36,11 +36,14 @@ enum MaxPS4GDBPacket {
 /// mailbox, nonce last, so a partial preparation is never published.
 ///
 /// With `singleConnection`, the rounds share one debugserver session instead:
-/// one vAttach, then each round but the last ends with `c` (MaxPS4 runs on,
-/// still attached, and reads the replies) and each round but the first starts
-/// with an interrupt byte (0x03) that stops MaxPS4 again. Only the last round
-/// detaches. That saves the debugserver connection, attach and detach of every
-/// round but one (most of the ~0.9 s a round costs).
+/// the first round is vAttach, its writes, then `c` (MaxPS4 runs on, still
+/// attached, and reads the replies). The later rounds are sent while MaxPS4
+/// runs: their writes need no stop, so MaxPS4 reads each reply as it comes and
+/// is never stopped with packets still to send. Only the last round ends with
+/// `D`, which debugserver handles synchronously (it stops, then detaches). An
+/// earlier version stopped MaxPS4 with the interrupt byte before each round:
+/// the interrupt is asynchronous, so the round's `c` could arrive before the
+/// stop and MaxPS4 stayed stopped (seen on iPhone, Dec 19).
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078
@@ -57,22 +60,18 @@ struct MaxPS4PairingJITPlan: Equatable {
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {
         let payloads: [String]
-        /// Starts with the interrupt byte: a single-connection round after the
-        /// first, sent while MaxPS4 runs attached. Its stop reply may come
-        /// before or after the replies to the writes that follow it.
-        var interrupt = false
+        /// Sent while MaxPS4 runs, attached (a single-connection round after
+        /// the first): no vAttach and no stop reply, one reply per write.
+        var running = false
 
-        static let interruptByte = "\u{03}"
-
-        /// Ends with `c`: MaxPS4 resumes, still attached. `c` has no reply of
-        /// its own (its stop reply answers the next round's interrupt).
+        /// Ends with `c`: MaxPS4 resumes, still attached. `c` has no reply.
         var resumes: Bool { payloads.last == "c" }
 
         var stream: Data {
-            Data(((interrupt ? Self.interruptByte : "") + payloads.compactMap(MaxPS4GDBPacket.encode).joined()).utf8)
+            Data(payloads.compactMap(MaxPS4GDBPacket.encode).joined().utf8)
         }
 
-        var expectedReplies: Int { payloads.count - (resumes ? 1 : 0) + (interrupt ? 1 : 0) }
+        var expectedReplies: Int { payloads.count - (resumes ? 1 : 0) }
 
         static func isStop(_ reply: String) -> Bool {
             reply.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil
@@ -87,12 +86,7 @@ struct MaxPS4PairingJITPlan: Equatable {
             var rest = replies
             // Commands that each get one "OK", by their index in `payloads`.
             var first = 0
-            if interrupt {
-                guard let stop = rest.firstIndex(where: Self.isStop) else {
-                    return .interruptFailed(rest.first(where: { $0 != "OK" }) ?? rest.first ?? "")
-                }
-                rest.remove(at: stop)
-            } else {
+            if !running {
                 let attach = rest.removeFirst()
                 guard Self.isStop(attach) else { return .attachRefused(attach) }
                 first = 1
@@ -148,9 +142,10 @@ struct MaxPS4PairingJITPlan: Equatable {
         var start = 0
         while start < writes.count {
             let end = min(start + Self.writesPerRound, writes.count)
-            // One connection: only the first round attaches; later ones interrupt.
-            let interrupt = singleConnection && start > 0
-            var payloads = interrupt ? [] : [attach]
+            // One connection: only the first round attaches; later ones are
+            // sent while MaxPS4 runs, attached.
+            let running = singleConnection && start > 0
+            var payloads = running ? [] : [attach]
             payloads.append(contentsOf: writes[start..<end])
             if end == writes.count {
                 // Metadata first, the per-request nonce last (maxps4_jit_prepare reads it first).
@@ -158,8 +153,12 @@ struct MaxPS4PairingJITPlan: Equatable {
                                 MaxPS4GDBPacket.le64(1) + regions.map(MaxPS4GDBPacket.le64).joined())
                 payloads.append("M" + String(mailbox, radix: 16) + ",8:" + MaxPS4GDBPacket.le64(nonce))
             }
-            payloads.append(singleConnection && end < writes.count ? "c" : "D")
-            rounds.append(Round(payloads: payloads, interrupt: interrupt))
+            if end == writes.count || !singleConnection {
+                payloads.append("D")
+            } else if !running {
+                payloads.append("c") // Only after the attach: later rounds already run.
+            }
+            rounds.append(Round(payloads: payloads, running: running))
             start = end
         }
         self.rounds = rounds
@@ -186,7 +185,6 @@ struct MaxPS4PairingJITPlan: Equatable {
         case attachRefused(String)
         case writeRefused(index: Int, reply: String)
         case detachFailed(String)
-        case interruptFailed(String)
     }
 }
 
@@ -235,8 +233,6 @@ enum MaxPS4PairingJITMessage {
             return "debugserver refuse de s’attacher à MaxPS4 (réponse « \(reply) »). La signature de l’app doit contenir get-task-allow ; dans LiveContainer, c’est celle de LiveContainer qui compte."
         case .writeRefused(let index, let reply):
             return "Préparation de la mémoire JIT refusée (commande \(index), réponse « \(reply) »). Le JIT n’est pas activé."
-        case .interruptFailed(let reply):
-            return "debugserver n’a pas arrêté MaxPS4 pour la manche suivante (réponse « \(reply) »). Le JIT n’est pas activé. Désactive « Une seule connexion debugserver » et réessaie."
         case .detachFailed(let reply):
             return "Détachement de debugserver incertain (réponse « \(reply) »). Redémarre MaxPS4 avant de réessayer."
         }

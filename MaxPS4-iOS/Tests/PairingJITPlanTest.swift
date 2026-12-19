@@ -145,7 +145,8 @@ struct PairingJITPlanTest {
         precondition(publishing.evaluate(publication) == .writeRefused(index: 4, reply: "E09"))
 
         // One debugserver connection for every round: a single vAttach and D,
-        // `c` between rounds and an interrupt byte at the start of each later one.
+        // `c` after the first round only; later rounds are sent while MaxPS4
+        // runs, attached, with no interrupt byte and no stop to wait for.
         precondition(!plan.singleConnection && plan.sessions == 2)
         guard let single = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce, regions: regions,
                                                 sizes: small, hostPageSize: 16384, singleConnection: true) else {
@@ -154,17 +155,18 @@ struct PairingJITPlanTest {
         precondition(single.singleConnection && single.sessions == 1 && single.rounds.count == 2)
         precondition(single.pages == plan.pages && single.pageWrites == plan.pageWrites, "\(single.pageWrites)")
         let opening = single.rounds[0], closing = single.rounds[1]
-        precondition(!opening.interrupt && opening.resumes)
+        precondition(!opening.running && opening.resumes)
         precondition(opening.payloads.first == "vAttach;1a2b" && opening.payloads.last == "c")
         precondition(opening.payloads.filter { $0 == "D" || $0.hasPrefix("vAttach") }.count == 1)
         precondition(opening.expectedReplies == opening.payloads.count - 1)
         precondition(String(decoding: opening.stream, as: UTF8.self).hasPrefix("$vAttach;1a2b#"))
         precondition(String(decoding: opening.stream, as: UTF8.self).hasSuffix("$c#63"))
-        precondition(closing.interrupt && !closing.resumes)
+        precondition(closing.running && !closing.resumes)
         precondition(closing.payloads == ["M303ffbfff,2:6969", "M400000000,1:69", mailboxWrite, nonceWrite, "D"],
                      "\(closing.payloads)")
-        precondition(closing.stream.first == 0x03 && closing.stream.dropFirst().first == UInt8(ascii: "$"))
-        precondition(closing.expectedReplies == closing.payloads.count + 1)
+        // No interrupt byte anywhere: the stream is plain packets.
+        precondition(closing.stream.first == UInt8(ascii: "$") && !closing.stream.contains(0x03))
+        precondition(closing.expectedReplies == closing.payloads.count)
         // Every page still written exactly once, in the same order.
         precondition(single.rounds.flatMap { $0.payloads.filter(isPageWrite) } == plan.rounds.flatMap { $0.payloads.filter(isPageWrite) })
         // Replies: the attach stop, then one OK per write; `c` has none.
@@ -172,29 +174,31 @@ struct PairingJITPlanTest {
         precondition(opening.evaluate(opened) == .activated)
         var openingRefused = opened; openingRefused[opened.count - 1] = "E08"
         precondition(opening.evaluate(openingRefused) == .writeRefused(index: opening.payloads.count - 2, reply: "E08"))
-        // The interrupt's stop reply may come first or after some writes' OKs.
-        let stopFirst = ["T11thread:1a2b;"] + Array(repeating: "OK", count: closing.payloads.count)
-        precondition(closing.evaluate(stopFirst) == .activated)
-        var stopLater = Array(repeating: "OK", count: closing.payloads.count); stopLater.insert("T11", at: 2)
-        precondition(closing.evaluate(stopLater) == .activated)
-        let noStop = Array(repeating: "OK", count: closing.expectedReplies)
-        precondition(closing.evaluate(noStop) == .interruptFailed("OK"))
-        precondition(MaxPS4PairingJITMessage.outcome(.interruptFailed("E01"))!.contains("Une seule connexion debugserver"))
-        var nonceRefused = stopFirst; nonceRefused[4] = "E09"
+        // A running round: one OK per write and for D, no stop reply.
+        let closed = Array(repeating: "OK", count: closing.payloads.count)
+        precondition(closing.evaluate(closed) == .activated)
+        var withStop = closed; withStop[0] = "T11"
+        precondition(closing.evaluate(withStop) == .writeRefused(index: 0, reply: "T11"))
+        var nonceRefused = closed; nonceRefused[3] = "E09"
         precondition(closing.evaluate(nonceRefused) == .writeRefused(index: 3, reply: "E09"))
-        var lastDetach = stopFirst; lastDetach[lastDetach.count - 1] = "E10"
+        var lastDetach = closed; lastDetach[lastDetach.count - 1] = "E10"
         precondition(closing.evaluate(lastDetach) == .detachFailed("E10"))
-        precondition(closing.evaluate(Array(stopFirst.dropLast())) == .replyCount(expected: closing.expectedReplies, received: closing.expectedReplies - 1))
-        // The real 512 MiB cache: 9 rounds, still one connection.
+        precondition(closing.evaluate(Array(closed.dropLast())) == .replyCount(expected: closing.expectedReplies, received: closing.expectedReplies - 1))
+        // The real 512 MiB cache: 9 rounds, still one connection; only the
+        // first resumes with `c`, the middle ones end with their last write.
         let fullSingle = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
                                               sizes: full, hostPageSize: 16384, singleConnection: true)!
         precondition(fullSingle.rounds.count == 9 && fullSingle.sessions == 1)
-        precondition(fullSingle.rounds.dropFirst().allSatisfy { $0.interrupt } && fullSingle.rounds.dropLast().allSatisfy { $0.resumes })
+        precondition(fullSingle.rounds.dropFirst().allSatisfy { $0.running } && !fullSingle.rounds[0].running)
+        precondition(fullSingle.rounds.filter { $0.resumes }.count == 1 && fullSingle.rounds[0].resumes)
+        precondition(fullSingle.rounds.dropFirst().dropLast().allSatisfy { $0.payloads.allSatisfy(isPageWrite) })
+        precondition(fullSingle.rounds.flatMap { $0.payloads }.filter { $0 == "D" || $0 == "c" || $0.hasPrefix("vAttach") }
+                     == ["vAttach;7", "c", "D"])
         precondition(fullSingle.rounds.allSatisfy { $0.stream.count < 48 * 1024 })
         // A plan that fits in one round attaches and detaches as before.
         let oneRound = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
                                             sizes: [16384, 65536, 16384], hostPageSize: 16384, singleConnection: true)!
-        precondition(oneRound.rounds.count == 1 && !oneRound.rounds[0].interrupt && oneRound.rounds[0].payloads.last == "D")
+        precondition(oneRound.rounds.count == 1 && !oneRound.rounds[0].running && oneRound.rounds[0].payloads.last == "D")
 
         // A launch after an unfinished activation or check explains it.
         precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/9").contains("manche 3/9"))

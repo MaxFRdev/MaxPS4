@@ -110,20 +110,28 @@ share one connection and one attach:
 - the first round is `vAttach`, its writes, then `c` instead of `D`: MaxPS4
   runs on, still attached, and reads the replies (the stop and one `OK` per
   write; `c` has no reply of its own);
-- each later round starts with the interrupt byte `0x03`, which stops MaxPS4
-  again, then its writes, then `c`; its stop reply may come before or after
-  the writes' `OK`s;
-- only the last round writes the mailbox and the nonce and ends with `D`.
+- the later rounds are sent **while MaxPS4 runs**, still attached: their
+  writes need no stop, so MaxPS4 reads each `OK` as it comes and is never
+  stopped with packets left to send;
+- only the last round writes the mailbox and the nonce and ends with `D`,
+  which debugserver handles synchronously (it stops MaxPS4, then detaches).
 
 The bridge keeps the connection in the session between rounds
 (`keep_connection`) and closes it after any failure, which makes debugserver
-detach. Expected: about 0.9 s once plus 9 short rounds, instead of 9 × 1.1 s.
+detach. Expected: about 0.9 s once plus 9 rounds of writes, instead of
+9 × 1.1 s.
 
-To check on iPhone: that debugserver answers the interrupt with a stop and
-accepts the writes after it, the timings in the detail text, and that nothing
-else in MaxPS4 raises an exception while it runs attached between rounds (it
-would stop MaxPS4 with no client left to resume it). If an interrupt gets no
-stop, MaxPS4 says so and suggests turning the option off.
+**Why not interrupt between rounds:** the first version of this mode started
+each later round with the interrupt byte `0x03` and ended it with `c`. The
+interrupt is asynchronous: debugserver could handle the round's `c` before the
+stop had happened, then MaxPS4 stopped with no client left to resume it. On
+iPhone (Dec 19) the activation froze with this option and worked without it.
+
+To check on iPhone: that debugserver accepts memory writes while MaxPS4 runs
+(a refusal fails the activation with the write's reply, it does not freeze),
+the timings in the detail text, and that nothing else in MaxPS4 raises an
+exception while it runs attached between rounds (that would stop MaxPS4 with
+no client left to resume it).
 
 ## Using it
 
