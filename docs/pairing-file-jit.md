@@ -110,20 +110,34 @@ share one connection and one attach:
 - the first round is `vAttach`, its writes, then `c` instead of `D`: MaxPS4
   runs on, still attached, and reads the replies (the stop and one `OK` per
   write; `c` has no reply of its own);
-- each later round starts with the interrupt byte `0x03`, which stops MaxPS4
-  again, then its writes, then `c`; its stop reply may come before or after
-  the writes' `OK`s;
-- only the last round writes the mailbox and the nonce and ends with `D`.
+- the later rounds are sent **while MaxPS4 runs**, still attached: their
+  writes need no stop, so MaxPS4 reads each `OK` as it comes and is never
+  stopped with packets left to send;
+- only the last round writes the mailbox and the nonce and ends with `D`,
+  which debugserver handles synchronously (it stops MaxPS4, then detaches).
 
 The bridge keeps the connection in the session between rounds
 (`keep_connection`) and closes it after any failure, which makes debugserver
-detach. Expected: about 0.9 s once plus 9 short rounds, instead of 9 × 1.1 s.
+detach. Expected: about 0.9 s once plus 9 rounds of writes, instead of
+9 × 1.1 s.
 
-To check on iPhone: that debugserver answers the interrupt with a stop and
-accepts the writes after it, the timings in the detail text, and that nothing
-else in MaxPS4 raises an exception while it runs attached between rounds (it
-would stop MaxPS4 with no client left to resume it). If an interrupt gets no
-stop, MaxPS4 says so and suggests turning the option off.
+**Why not interrupt between rounds:** the first version of this mode started
+each later round with the interrupt byte `0x03` and ended it with `c`. The
+interrupt is asynchronous: debugserver could handle the round's `c` before the
+stop had happened, then MaxPS4 stopped with no client left to resume it. On
+iPhone (Dec 19) the activation froze with this option and worked without it.
+
+To check on iPhone: that debugserver accepts memory writes while MaxPS4 runs
+(a refusal fails the activation with the write's reply, it does not freeze),
+the timings in the detail text, and that nothing else in MaxPS4 raises an
+exception while it runs attached between rounds (that would stop MaxPS4 with
+no client left to resume it).
+
+**If it freezes anyway:** the activation step saved for the next launch is
+tagged ` · connexion unique` while this mode runs. When the next launch finds
+such an unfinished step, MaxPS4 turns the option off and activates at once in
+the normal mode (if automatic activation is on), with a note saying so. An
+unfinished activation in the normal mode still waits for the button, as before.
 
 ## Using it
 
@@ -134,7 +148,9 @@ stop, MaxPS4 says so and suggests turning the option off.
 3. Turn on LocalDevVPN or StosVPN.
 4. In MaxPS4: **JIT** → **Import the pairing file…** → pick the file. MaxPS4
    checks it and keeps a private copy in Application Support. That copy is not
-   visible in Files and is excluded from backups.
+   visible in Files and is excluded from backups. A second copy goes to the keychain (this device
+   only): if the app is deleted and reinstalled with a new IPA, MaxPS4 restores
+   the file from it, so it is imported only once.
 5. Tap **Enable with the pairing file**. When it succeeds, the screen shows
    **JIT ready**.
 

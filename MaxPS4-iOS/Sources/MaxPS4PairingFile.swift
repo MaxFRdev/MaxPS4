@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(Security)
+import Security
+#endif
 
 /// A pairing file MaxPS4 can connect with. Two formats:
 /// - lockdown (`.mobiledevicepairing` / `.plist`), the file SideStore uses;
@@ -90,26 +93,44 @@ struct MaxPS4PairingFile: Equatable {
 }
 
 /// The app's private copy of the pairing file: Application Support, excluded
-/// from backups and invisible in Files (unlike Documents).
+/// from backups and invisible in Files (unlike Documents). The standard store
+/// also keeps a copy in the keychain (this device only), which survives the app
+/// being deleted and reinstalled with a new IPA: the pairing file is imported
+/// once, and restored from the keychain when the file is gone.
 struct MaxPS4PairingFileStore {
     let directory: URL
+    /// Keychain service of the backup copy; nil for no keychain copy (tests).
+    var keychainService: String? = nil
 
     static var standard: MaxPS4PairingFileStore {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        return MaxPS4PairingFileStore(directory: base.appendingPathComponent("MaxPS4/Pairing", isDirectory: true))
+        return MaxPS4PairingFileStore(directory: base.appendingPathComponent("MaxPS4/Pairing", isDirectory: true),
+                                      keychainService: "MaxPS4.pairingFile")
     }
 
     var fileURL: URL { directory.appendingPathComponent("pairing.plist") }
 
     func load() -> MaxPS4PairingFile? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        return try? MaxPS4PairingFile.parse(data)
+        if let data = try? Data(contentsOf: fileURL), let file = try? MaxPS4PairingFile.parse(data) {
+            return file
+        }
+        // The file is gone (app reinstalled) or unreadable: use the keychain
+        // copy and put the file back.
+        guard let data = keychainData(), let file = try? MaxPS4PairingFile.parse(data) else { return nil }
+        try? writeFile(data)
+        return file
     }
 
     /// Validates first: an invalid file never replaces a working one.
     @discardableResult
     func save(_ data: Data) throws -> MaxPS4PairingFile {
         let file = try MaxPS4PairingFile.parse(data)
+        try writeFile(data)
+        storeInKeychain(data)
+        return file
+    }
+
+    private func writeFile(_ data: Data) throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var options: Data.WritingOptions = [.atomic]
 #if os(iOS)
@@ -120,7 +141,6 @@ struct MaxPS4PairingFileStore {
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? url.setResourceValues(values)
-        return file
     }
 
     /// Reads a file picked in Files (security-scoped URL).
@@ -139,5 +159,47 @@ struct MaxPS4PairingFileStore {
 
     func remove() {
         try? FileManager.default.removeItem(at: fileURL)
+        removeFromKeychain()
     }
+
+    // MARK: Keychain copy (generic password, this device only, after first unlock
+    // so a launch before the screen is unlocked still finds it).
+
+#if canImport(Security)
+    private func keychainQuery(_ service: String) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: service,
+         kSecAttrAccount as String: "pairing"]
+    }
+
+    private func keychainData() -> Data? {
+        guard let service = keychainService else { return nil }
+        var query = keychainQuery(service)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess else { return nil }
+        return result as? Data
+    }
+
+    /// Best effort: the file copy is enough while the app stays installed.
+    private func storeInKeychain(_ data: Data) {
+        guard let service = keychainService else { return }
+        let query = keychainQuery(service)
+        let attributes: [String: Any] = [kSecValueData as String: data,
+                                         kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]
+        if SecItemUpdate(query as CFDictionary, attributes as CFDictionary) == errSecItemNotFound {
+            SecItemAdd(query.merging(attributes) { $1 } as CFDictionary, nil)
+        }
+    }
+
+    private func removeFromKeychain() {
+        guard let service = keychainService else { return }
+        SecItemDelete(keychainQuery(service) as CFDictionary)
+    }
+#else
+    private func keychainData() -> Data? { nil }
+    private func storeInKeychain(_ data: Data) {}
+    private func removeFromKeychain() {}
+#endif
 }

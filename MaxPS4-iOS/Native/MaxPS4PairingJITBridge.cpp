@@ -214,10 +214,10 @@ extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
         if (timings_ns) timings_ns[0] = since(step);
     }
     step = Clock::now();
-    // One write: vAttach (or the interrupt byte of a kept connection) stops
-    // this whole process (this thread and the userspace TCP stack included), so
-    // every later packet of the round must already be on its way. debugserver
-    // runs them in order and D (or c) resumes us.
+    // One write: vAttach stops this whole process (this thread and the
+    // userspace TCP stack included), so every later packet of the round must
+    // already be on its way. debugserver runs them in order and D (or c)
+    // resumes us. A round on a kept connection is sent while we run, attached.
     if (auto *error = debug_proxy_send_raw(connection.debug, stream, stream_length))
         return fail(error, MAXPS4_PAIRING_STAGE_SEND, stage, out, out_length, "send");
     std::string collected;

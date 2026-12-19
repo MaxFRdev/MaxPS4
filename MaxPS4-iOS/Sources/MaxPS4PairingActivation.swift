@@ -13,7 +13,7 @@ enum MaxPS4PairingActivation {
     }
 
     /// Experimental: every round shares one debugserver connection and one
-    /// attach (interrupt and `c` between rounds) instead of a session each.
+    /// attach (MaxPS4 runs, attached, between rounds) instead of a session each.
     /// Off by default until validated on iPhone.
     static let singleConnectionKey = "maxps4.jit.pairingSingleConnection"
 
@@ -108,9 +108,9 @@ enum MaxPS4PairingActivation {
         // singleConnection; only the last round publishes the mailbox.
         let connections = plan.sessions
         for (index, round) in plan.rounds.enumerated() {
-            // A single-connection round that resumes MaxPS4 keeps the connection
+            // Single connection: every round but the last keeps the connection
             // for the next one; the bridge closes it after any failure.
-            let keep: Int32 = round.resumes ? 1 : 0
+            let keep: Int32 = plan.singleConnection && index < plan.rounds.count - 1 ? 1 : 0
             progress?(index + 1, plan.rounds.count)
             let position = "Manche \(index + 1)/\(plan.rounds.count)"
             let roundStarted = DispatchTime.now().uptimeNanoseconds
