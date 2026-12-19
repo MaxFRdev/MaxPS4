@@ -84,7 +84,9 @@ struct MaxPS4PairingSession {
     AdapterHandle *adapter = nullptr;
     ReadWriteOpaque *stream = nullptr;          // Consumed by the handshake.
     RsdHandshakeHandle *handshake = nullptr;
+    DebugProxyHandle *debug = nullptr;          // Kept between single-connection rounds.
     ~MaxPS4PairingSession() {
+        if (debug) debug_proxy_free(debug);
         if (handshake) rsd_handshake_free(handshake);
         if (adapter) adapter_free(adapter);
         if (proxy) core_device_proxy_free(proxy);
@@ -95,7 +97,8 @@ struct MaxPS4PairingSession {
 };
 
 namespace {
-// One round's debugserver connection, closed when the round ends.
+// One round's debugserver connection, closed when the round ends unless it
+// is handed back to the session (keep()).
 struct DebugConnection {
     DebugProxyHandle *debug = nullptr;
     ~DebugConnection() { if (debug) debug_proxy_free(debug); }
@@ -170,7 +173,8 @@ extern "C" int32_t maxps4_pairing_session_open(int32_t kind, const uint8_t *pair
 
 extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
                                                 const uint8_t *stream, size_t stream_length, uint32_t replies,
-                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns) {
+                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns,
+                                                int32_t keep_connection) {
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;
     if (timings_ns) for (int i = 0; i < 3; ++i) timings_ns[i] = 0;
     copy_out(out, out_length, "");
@@ -181,32 +185,39 @@ extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
     };
     auto step = Clock::now();
-    // A new debugserver connection per round: debugserver ends its session at D.
-    // The adapter and handshake are only borrowed.
+    // debugserver ends its session at D, so a round that detached needs a new
+    // connection; a single-connection round reuses the one the previous round
+    // kept (it ended with `c`). The adapter and handshake are only borrowed.
+    // Owned here from now on: any error below closes it.
     DebugConnection connection;
-    if (auto *error = debug_proxy_connect_rsd(session->adapter, session->handshake, &connection.debug))
-        return fail(error, MAXPS4_PAIRING_STAGE_DEBUGSERVER, stage, out, out_length, "debugserver");
+    connection.debug = session->debug;
+    session->debug = nullptr;
+    if (!connection.debug) {
+        if (auto *error = debug_proxy_connect_rsd(session->adapter, session->handshake, &connection.debug))
+            return fail(error, MAXPS4_PAIRING_STAGE_DEBUGSERVER, stage, out, out_length, "debugserver");
 
-    // Same opening as StikDebug: two acks, then no-ack mode so the pipelined
-    // packets need no '+' from a client that will be stopped.
-    if (auto *error = debug_proxy_send_ack(connection.debug)) idevice_error_free(error);
-    if (auto *error = debug_proxy_send_ack(connection.debug)) idevice_error_free(error);
-    {
-        auto *command = debugserver_command_new("QStartNoAckMode", nullptr, 0);
-        if (!command) return fail(nullptr, MAXPS4_PAIRING_STAGE_NOACK, stage, out, out_length, "QStartNoAckMode");
-        char *response = nullptr;
-        auto *error = debug_proxy_send_command(connection.debug, command, &response);
-        debugserver_command_free(command);
-        const bool ok = !error && response && std::strcmp(response, "OK") == 0;
-        if (response) idevice_string_free(response);
-        if (!ok) return fail(error, MAXPS4_PAIRING_STAGE_NOACK, stage, out, out_length, "QStartNoAckMode");
-        debug_proxy_set_ack_mode(connection.debug, 0);
+        // Same opening as StikDebug: two acks, then no-ack mode so the pipelined
+        // packets need no '+' from a client that will be stopped.
+        if (auto *error = debug_proxy_send_ack(connection.debug)) idevice_error_free(error);
+        if (auto *error = debug_proxy_send_ack(connection.debug)) idevice_error_free(error);
+        {
+            auto *command = debugserver_command_new("QStartNoAckMode", nullptr, 0);
+            if (!command) return fail(nullptr, MAXPS4_PAIRING_STAGE_NOACK, stage, out, out_length, "QStartNoAckMode");
+            char *response = nullptr;
+            auto *error = debug_proxy_send_command(connection.debug, command, &response);
+            debugserver_command_free(command);
+            const bool ok = !error && response && std::strcmp(response, "OK") == 0;
+            if (response) idevice_string_free(response);
+            if (!ok) return fail(error, MAXPS4_PAIRING_STAGE_NOACK, stage, out, out_length, "QStartNoAckMode");
+            debug_proxy_set_ack_mode(connection.debug, 0);
+        }
+        if (timings_ns) timings_ns[0] = since(step);
     }
-    if (timings_ns) timings_ns[0] = since(step);
     step = Clock::now();
-    // One write: vAttach stops this whole process (this thread and the
-    // userspace TCP stack included), so every later packet of the round must
-    // already be on its way. debugserver runs them in order and D resumes us.
+    // One write: vAttach (or the interrupt byte of a kept connection) stops
+    // this whole process (this thread and the userspace TCP stack included), so
+    // every later packet of the round must already be on its way. debugserver
+    // runs them in order and D (or c) resumes us.
     if (auto *error = debug_proxy_send_raw(connection.debug, stream, stream_length))
         return fail(error, MAXPS4_PAIRING_STAGE_SEND, stage, out, out_length, "send");
     std::string collected;
@@ -222,6 +233,12 @@ extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *session,
         if (response) idevice_string_free(response);
     }
     if (timings_ns) timings_ns[1] = since(step);
+    if (keep_connection) {
+        session->debug = connection.debug;
+        connection.debug = nullptr;
+        copy_out(out, out_length, collected);
+        return 0;
+    }
     step = Clock::now();
     debug_proxy_free(connection.debug);
     connection.debug = nullptr;
@@ -242,7 +259,8 @@ extern "C" int32_t maxps4_pairing_session_open(int32_t, const uint8_t *, size_t,
     return -ENOTSUP;
 }
 extern "C" int32_t maxps4_pairing_session_round(MaxPS4PairingSession *, const uint8_t *, size_t, uint32_t,
-                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns) {
+                                                char *out, size_t out_length, int32_t *stage, uint64_t *timings_ns,
+                                                int32_t) {
     if (stage) *stage = MAXPS4_PAIRING_STAGE_NONE;
     if (timings_ns) for (int i = 0; i < 3; ++i) timings_ns[i] = 0;
     copy_out(out, out_length, "idevice absent de cette version");

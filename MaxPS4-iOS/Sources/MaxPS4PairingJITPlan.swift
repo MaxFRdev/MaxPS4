@@ -34,6 +34,13 @@ enum MaxPS4GDBPacket {
 /// debugserver session (vAttach, at most `writesPerRound` writes, D), sent in
 /// one write while MaxPS4 still runs. Only the last round publishes the
 /// mailbox, nonce last, so a partial preparation is never published.
+///
+/// With `singleConnection`, the rounds share one debugserver session instead:
+/// one vAttach, then each round but the last ends with `c` (MaxPS4 runs on,
+/// still attached, and reads the replies) and each round but the first starts
+/// with an interrupt byte (0x03) that stops MaxPS4 again. Only the last round
+/// detaches. That saves the debugserver connection, attach and detach of every
+/// round but one (most of the ~0.9 s a round costs).
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078
@@ -50,27 +57,51 @@ struct MaxPS4PairingJITPlan: Equatable {
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {
         let payloads: [String]
+        /// Starts with the interrupt byte: a single-connection round after the
+        /// first, sent while MaxPS4 runs attached. Its stop reply may come
+        /// before or after the replies to the writes that follow it.
+        var interrupt = false
+
+        static let interruptByte = "\u{03}"
+
+        /// Ends with `c`: MaxPS4 resumes, still attached. `c` has no reply of
+        /// its own (its stop reply answers the next round's interrupt).
+        var resumes: Bool { payloads.last == "c" }
 
         var stream: Data {
-            Data(payloads.compactMap(MaxPS4GDBPacket.encode).joined().utf8)
+            Data(((interrupt ? Self.interruptByte : "") + payloads.compactMap(MaxPS4GDBPacket.encode).joined()).utf8)
         }
 
-        var expectedReplies: Int { payloads.count }
+        var expectedReplies: Int { payloads.count - (resumes ? 1 : 0) + (interrupt ? 1 : 0) }
+
+        static func isStop(_ reply: String) -> Bool {
+            reply.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil
+        }
 
         /// Any refusal means the mailbox must not be trusted, even if its own
         /// writes said OK.
         func evaluate(_ replies: [String]) -> Outcome {
-            guard replies.count == payloads.count else {
-                return .replyCount(expected: payloads.count, received: replies.count)
+            guard replies.count == expectedReplies else {
+                return .replyCount(expected: expectedReplies, received: replies.count)
             }
-            let attach = replies[0]
-            guard attach.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil else {
-                return .attachRefused(attach)
+            var rest = replies
+            // Commands that each get one "OK", by their index in `payloads`.
+            var first = 0
+            if interrupt {
+                guard let stop = rest.firstIndex(where: Self.isStop) else {
+                    return .interruptFailed(rest.first(where: { $0 != "OK" }) ?? rest.first ?? "")
+                }
+                rest.remove(at: stop)
+            } else {
+                let attach = rest.removeFirst()
+                guard Self.isStop(attach) else { return .attachRefused(attach) }
+                first = 1
             }
-            for index in 1..<(replies.count - 1) where replies[index] != "OK" {
-                return .writeRefused(index: index, reply: replies[index])
+            let last = payloads.count - (resumes ? 1 : 0)
+            for (offset, index) in (first..<last).enumerated() where rest[offset] != "OK" {
+                if payloads[index] == "D" { return .detachFailed(rest[offset]) }
+                return .writeRefused(index: index, reply: rest[offset])
             }
-            guard replies[replies.count - 1] == "OK" else { return .detachFailed(replies[replies.count - 1]) }
             return .activated
         }
     }
@@ -79,7 +110,8 @@ struct MaxPS4PairingJITPlan: Equatable {
 
     /// `sizes`: the region sizes from maxps4_jit_region_sizes, in mailbox order
     /// (dispatcher, code cache, canary page).
-    init?(pid: Int32, mailbox: UInt64, nonce: UInt64, regions: [UInt64], sizes: [UInt64], hostPageSize: UInt64) {
+    init?(pid: Int32, mailbox: UInt64, nonce: UInt64, regions: [UInt64], sizes: [UInt64], hostPageSize: UInt64,
+          singleConnection: Bool = false) {
         guard pid > 0, mailbox != 0, mailbox % 8 == 0, mailbox <= UInt64.max - 40, nonce > 2,
               hostPageSize > 0, hostPageSize <= 16384, 16384 % hostPageSize == 0,
               regions.count == 3, sizes.count == 3 else { return nil }
@@ -116,7 +148,9 @@ struct MaxPS4PairingJITPlan: Equatable {
         var start = 0
         while start < writes.count {
             let end = min(start + Self.writesPerRound, writes.count)
-            var payloads = [attach]
+            // One connection: only the first round attaches; later ones interrupt.
+            let interrupt = singleConnection && start > 0
+            var payloads = interrupt ? [] : [attach]
             payloads.append(contentsOf: writes[start..<end])
             if end == writes.count {
                 // Metadata first, the per-request nonce last (maxps4_jit_prepare reads it first).
@@ -124,18 +158,25 @@ struct MaxPS4PairingJITPlan: Equatable {
                                 MaxPS4GDBPacket.le64(1) + regions.map(MaxPS4GDBPacket.le64).joined())
                 payloads.append("M" + String(mailbox, radix: 16) + ",8:" + MaxPS4GDBPacket.le64(nonce))
             }
-            payloads.append("D")
-            rounds.append(Round(payloads: payloads))
+            payloads.append(singleConnection && end < writes.count ? "c" : "D")
+            rounds.append(Round(payloads: payloads, interrupt: interrupt))
             start = end
         }
         self.rounds = rounds
+        self.singleConnection = singleConnection
     }
+
+    /// All rounds share one debugserver connection (see the type's comment).
+    let singleConnection: Bool
+
+    /// debugserver connections the activation opens.
+    var sessions: Int { singleConnection ? 1 : rounds.count }
 
     /// Pages prepared, all rounds together.
     let pages: Int
 
     /// Page-preparation writes (one or two pages each), all rounds together.
-    var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.count } - rounds.count * 2 - 2 }
+    var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.filter { $0.hasPrefix("M") }.count } - 2 }
 
     var expectedReplies: Int { rounds.reduce(0) { $0 + $1.expectedReplies } }
 
@@ -145,6 +186,7 @@ struct MaxPS4PairingJITPlan: Equatable {
         case attachRefused(String)
         case writeRefused(index: Int, reply: String)
         case detachFailed(String)
+        case interruptFailed(String)
     }
 }
 
@@ -193,6 +235,8 @@ enum MaxPS4PairingJITMessage {
             return "debugserver refuse de s’attacher à MaxPS4 (réponse « \(reply) »). La signature de l’app doit contenir get-task-allow ; dans LiveContainer, c’est celle de LiveContainer qui compte."
         case .writeRefused(let index, let reply):
             return "Préparation de la mémoire JIT refusée (commande \(index), réponse « \(reply) »). Le JIT n’est pas activé."
+        case .interruptFailed(let reply):
+            return "debugserver n’a pas arrêté MaxPS4 pour la manche suivante (réponse « \(reply) »). Le JIT n’est pas activé. Désactive « Une seule connexion debugserver » et réessaie."
         case .detachFailed(let reply):
             return "Détachement de debugserver incertain (réponse « \(reply) »). Redémarre MaxPS4 avant de réessayer."
         }
