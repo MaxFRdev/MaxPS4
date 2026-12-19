@@ -87,6 +87,26 @@ struct PairingFileTest {
         precondition(store.load()?.hostID == "OTHER-HOST")
         store.remove()
         precondition(store.load() == nil)
+
+        // Keychain copy: after the file is gone (app reinstalled), load()
+        // restores it. Skipped where this test process has no usable keychain.
+        let service = "MaxPS4.pairingFile.test.\(getpid())"
+        let kept = MaxPS4PairingFileStore(directory: root.appendingPathComponent("Kept"), keychainService: service)
+        let keptFile = try! kept.save(valid)
+        try? FileManager.default.removeItem(at: kept.fileURL)
+        if let restored = kept.load() {
+            precondition(restored == keptFile && FileManager.default.fileExists(atPath: kept.fileURL.path))
+            kept.remove()
+            precondition(kept.load() == nil) // Removal clears both copies.
+            print("PASS pairing file keychain copy restored after the file was deleted")
+        } else {
+            kept.remove()
+            print("SKIP pairing file keychain copy: no keychain for this process")
+        }
+        // A store without keychain never restores a deleted file.
+        try! store.save(valid)
+        try? FileManager.default.removeItem(at: store.fileURL)
+        precondition(store.load() == nil)
         print("PASS pairing file: XML/binary lockdown and RPPairing files accepted, garbage/incomplete/invalid RPPairing refused with clear messages, private store keeps the last valid file")
     }
 }

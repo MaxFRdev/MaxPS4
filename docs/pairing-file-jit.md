@@ -148,7 +148,9 @@ unfinished activation in the normal mode still waits for the button, as before.
 3. Turn on LocalDevVPN or StosVPN.
 4. In MaxPS4: **JIT** → **Import the pairing file…** → pick the file. MaxPS4
    checks it and keeps a private copy in Application Support. That copy is not
-   visible in Files and is excluded from backups.
+   visible in Files and is excluded from backups. A second copy goes to the keychain (this device
+   only): if the app is deleted and reinstalled with a new IPA, MaxPS4 restores
+   the file from it, so it is imported only once.
 5. Tap **Enable with the pairing file**. When it succeeds, the screen shows
    **JIT ready**.
 
