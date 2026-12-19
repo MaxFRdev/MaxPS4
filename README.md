@@ -15,7 +15,7 @@
 
 **MaxPS4** is an independent PS4 emulation project for iPhone. Games' x86-64 code runs on **FEXCore** and its ARM64 JIT, whose activation on iPhone through StikDebug is still experimental; the PS4 system functions are rewritten in MaxPS4, and the PS4 GPU is translated to **Metal**. The project builds on work from **AetherPS4**, **FEXCore** and **shadPS4**.
 
-## 🚧 Development progress — November 2026
+## 🚧 Development progress — December 2026
 
 > **Experimental version:** a successful build or a game that boots does not prove its gameplay works. The features below are being validated on real devices.
 
@@ -24,7 +24,11 @@
 | FEXCore JIT on iOS with LiveContainer and StikDebug | **Merged into `main`**; activation confirmed on iPhone in a user test; some games still fail to launch | [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325) |
 | Game and PRX module compatibility | Experimental work in progress; check each game on device | [Pull requests](https://github.com/MaxFRdev/MaxPS4/pulls) |
 | Mortal Kombat Trilogy (CUSA53178) | **Playable on iPhone**: intro and menu (~56–60 FPS), PS1 game launched from the menu, fights and sound confirmed in a user test, about 55 FPS in fights | [PR #329](https://github.com/MaxFRdev/MaxPS4/pull/329) |
-| GNM/PM4 GPU to Metal | Fixes and compatibility tests in progress | [Pull requests](https://github.com/MaxFRdev/MaxPS4/pulls) |
+| Call of Duty: Modern Warfare Remastered (CUSA05379) | **Merged into `main`**: the loader recognizes the game's launcher `eboot.bin` and boots `default.elf` (single player) directly; not re-tested on iPhone. Display performance work in a draft PR | [PR #346](https://github.com/MaxFRdev/MaxPS4/pull/346), [PR #348](https://github.com/MaxFRdev/MaxPS4/pull/348) |
+| Sleeping Dogs | **Merged into `main`**: in the Linux boot probe (software GPU), the game goes from logos and intro videos to the first mission, and the city's rooftop scene is lit. **Not tested on iPhone or with the Metal renderer** | [PR #349](https://github.com/MaxFRdev/MaxPS4/pull/349), [PR #351](https://github.com/MaxFRdev/MaxPS4/pull/351) |
+| GNM/PM4 GPU to Metal | Stencil, multiple render targets (MRT), 1D micro-tiled textures and `image_sample_d` merged; packets whose effect is lost are now listed in the report | [PR #339](https://github.com/MaxFRdev/MaxPS4/pull/339), [PR #340](https://github.com/MaxFRdev/MaxPS4/pull/340), [PR #347](https://github.com/MaxFRdev/MaxPS4/pull/347) |
+| JIT with the SideStore pairing file | **Draft**: MaxPS4 enables its own JIT with the pairing file, StikDebug stays as fallback | [PR #350](https://github.com/MaxFRdev/MaxPS4/pull/350) |
+| Automatic tests on iPhone over USB | **Open**: games run by themselves from a PC, with a PASS / FAIL / REGRESSION verdict; waits for PR #350 | [PR #352](https://github.com/MaxFRdev/MaxPS4/pull/352) |
 
 ### LiveContainer and SideStore
 
@@ -49,12 +53,12 @@ Other games are not supported or not tested yet (see [Compatibility](#compatibil
 | Part | What is done |
 | --- | --- |
 | CPU | Game x86-64 code run by the FEXCore JIT on iPhone (StikDebug), several game threads in parallel, runtime built in optimized mode |
-| Loading | Complete game folder: `eboot.bin` (plaintext SELF) and `sce_module/*.prx` modules, linked together |
+| Loading | Complete game folder: `eboot.bin` (plaintext SELF) and `sce_module/*.prx` modules, linked together; a small launcher `eboot.bin` that hands over to `/app0/default.elf` (as in CoD MWR) is detected and the real game is booted directly |
 | PS4 system | Files, memory, threads, mutexes, condition variables, event queues, **semaphores**, **event flags**, precise clocks and time counters |
-| GPU | GNM/PM4 commands decoded and GCN shaders translated to Metal; native textures filtered by the iPhone GPU; depth test and face culling (tested on Mac, 3D rendering still to be validated on iPhone); 8-, 16- and 32-bit color targets (including 16-bit float). No stencil yet: most 3D games do not display correctly yet |
+| GPU | GNM/PM4 commands decoded and GCN shaders translated to Metal; native textures filtered by the iPhone GPU; depth test, face culling and **stencil**; **multiple render targets (MRT)**; 8-, 16- and 32-bit color targets (including 16-bit float); 1D micro-tiled textures. 3D rendering is still to be validated on iPhone: most 3D games do not display correctly yet |
 | Display | Up to **60 frames/s**, synced to the iPhone's screen refresh; Fit / Fill / Stretch; 1080p or 720p reported to the game |
 | Sound | Game audio output (AudioOut) played on the iPhone |
-| Controller | MFi, Xbox, DualShock 4 and DualSense controllers: all buttons, analog sticks and triggers, touchpad; adjustable touch controls (size, opacity, L1/L2/R1/R2), hidden as soon as a controller is connected |
+| Controller | MFi, Xbox, DualShock 4 and DualSense controllers: all buttons, analog sticks and triggers, touchpad; adjustable touch controls (size, opacity, L1/L2/R1/R2, Select and Start), hidden as soon as a controller is connected |
 | Saves | Real PS4 saves (`sceSaveData`) stored in **On My iPhone › MaxPS4 › Sauvegardes › <game ID>** |
 | Power | A game waiting for the screen sleeps instead of spinning |
 
@@ -68,7 +72,8 @@ Other games are not supported or not tested yet (see [Compatibility](#compatibil
 - **Per-game settings:** display, resolution and controls remembered for each game.
 - **FPS counter:** optional on-screen frames-per-second counter, from the in-game menu.
 - **6 languages:** French, English, Spanish, German, Italian, Portuguese (Brazil), following the iPhone's language or chosen in Settings.
-- **Compatibility report:** when a game stops, the app says why (missing PS4 functions, error) and saves a report in **MaxPS4 › Rapports**, ready to share.
+- **Compatibility report:** when a game stops, the app says why (missing PS4 functions, error, GPU packets not handled yet) and saves a report in **MaxPS4 › Rapports**, ready to share.
+- **iOS entitlements** (Settings): shows whether the increased memory limit and extended virtual addressing are active.
 - **Developer mode** (Settings): test options and technical reports, hidden by default.
 
 ## Compatibility
@@ -78,7 +83,8 @@ Other games are not supported or not tested yet (see [Compatibility](#compatibil
 | Sonic Mania | ✅ Playable (tested by the author on iPhone) |
 | Mortal Kombat: Legacy Kollection | ✅ Playable (tested by the author on iPhone) |
 | Mortal Kombat Trilogy | ✅ Playable (tested by the author on iPhone, about 55 FPS in fights) |
-| Call of Duty: Modern Warfare Remastered | 🔧 In progress: three `libc.prx` loading fixes merged ([PR #333](https://github.com/MaxFRdev/MaxPS4/pull/333)); not re-tested on iPhone since |
+| Call of Duty: Modern Warfare Remastered | 🔧 In progress: `libc.prx` loading fixes ([PR #333](https://github.com/MaxFRdev/MaxPS4/pull/333)) and launcher boot ([PR #346](https://github.com/MaxFRdev/MaxPS4/pull/346)) merged; single player only (multiplayer `default_mp.elf` not handled); not re-tested on iPhone since |
+| Sleeping Dogs | 🔧 In progress: reaches the first mission with the city displayed in the Linux boot probe ([PR #349](https://github.com/MaxFRdev/MaxPS4/pull/349), [PR #351](https://github.com/MaxFRdev/MaxPS4/pull/351)); not tested on iPhone |
 | Crash Bandicoot 4 | ❌ Blocked: iOS refuses the fixed memory addresses Unreal Engine 4 games need |
 | Other light 2D games and homebrews | ❓ Not tested: worth trying, with the compatibility report |
 | Large 3D games (God of War, Assassin's Creed…) | ❌ Out of reach for now (CPU, GPU and memory) |
@@ -161,6 +167,7 @@ Contributions are welcome through [Issues](https://github.com/MaxFRdev/MaxPS4/is
 ## Technical documentation
 
 - [PS4 GPU translation to Metal (Sonic Mania)](docs/sonic-gpu.md)
+- [v0.6.0 Metal compatibility report](docs/v0.6.0-metal-compatibility-report.md)
 - [VideoOut and display](docs/videoout-linear.md)
 - [PS4 system services](docs/ps4-system-services.md)
 - [Orbis runtime foundation](docs/orbis-runtime-foundation.md)
@@ -168,4 +175,4 @@ Contributions are welcome through [Issues](https://github.com/MaxFRdev/MaxPS4/is
 - [FEXCore IPA for SideStore](docs/fexcore-app-sidestore.md)
 
 ---
-*Last updated: November 19, 2026 (tracking experimental work).*
+*Last updated: December 19, 2026 (tracking experimental work).*
