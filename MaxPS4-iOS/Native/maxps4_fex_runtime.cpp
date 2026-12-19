@@ -207,6 +207,10 @@ public:
     // returned, so a stalled game shows where each of its threads waits.
     struct Activity {
         std::atomic<uint64_t> thread {0}, since {0}, returned {0}, argument {0}, caller {0}; // argument: RDI of the call; caller: its return address.
+        // At its last sceKernelUsleep: RBX, RBP, R12-R15 and RSP (logical
+        // addresses). A thread spinning on a memory value between sleeps
+        // keeps what it polls in these across the call.
+        std::array<std::atomic<uint64_t>, 7> spin_registers {};
         std::atomic<uint32_t> service {0};
         std::atomic<bool> inside {false};
         // Where the thread's time went since its first call: in HLE calls
@@ -396,6 +400,11 @@ public:
                 uint64_t back = 0;
                 if (!memory->read(logical(rsp), &back, sizeof(back))) back = 0;
                 slot->service = static_cast<uint32_t>(orbis); slot->argument = call.rdi; slot->caller = logical(back);
+                if (orbis == maxps4::PS4KernelService::usleep) {
+                    const int saved[] = {x86::REG_RBX, x86::REG_RBP, x86::REG_R12, x86::REG_R13, x86::REG_R14, x86::REG_R15};
+                    for (size_t k = 0; k < 6; ++k) slot->spin_registers[k].store(logical(r[saved[k]]), std::memory_order_relaxed);
+                    slot->spin_registers[6].store(logical(rsp), std::memory_order_relaxed);
+                }
                 slot->since = now_ns(); slot->inside = true;
                 if (!slot->first.load(std::memory_order_relaxed)) slot->first.store(slot->since.load(), std::memory_order_relaxed);
             }
@@ -3761,6 +3770,52 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
             std::snprintf(line, sizeof line, "thread %llu : code du jeu depuis %.1f s, dernier %s (%llu appels) ← 0x%llx\n",
                 (unsigned long long)thread, seconds, name, returned, (unsigned long long)a.caller.load());
         out += line;
+    }
+    // A thread that keeps calling sceKernelUsleep (a polling loop: Sleeping
+    // Dogs' render thread at a load that never ends) waits on memory: its
+    // saved registers, the code around the call and what they point to show
+    // which value it waits for.
+    if (const auto* guest = engine->probe.memory) {
+        unsigned shown = 0;
+        auto hex = [](const uint8_t* bytes, size_t n) {
+            std::string text; char item[4];
+            for (size_t i = 0; i < n; ++i) { std::snprintf(item, sizeof item, "%02x", bytes[i]); text += item; }
+            return text;
+        };
+        for (const auto& a : engine->probe.activity) {
+            const uint64_t thread = a.thread.load();
+            if (!thread || shown >= 4 || a.service.load() != uint32_t(maxps4::PS4KernelService::usleep) ||
+                a.returned.load() < 10000) continue;
+            ++shown;
+            uint64_t regs[7];
+            for (size_t k = 0; k < 7; ++k) regs[k] = a.spin_registers[k].load(std::memory_order_relaxed);
+            const uint64_t caller = a.caller.load();
+            char head[384];
+            std::snprintf(head, sizeof head,
+                "Boucle d'attente du thread %llu (sceKernelUsleep, %llu appels, retour 0x%llx) : rbx 0x%llx rbp 0x%llx r12 0x%llx r13 0x%llx r14 0x%llx r15 0x%llx rsp 0x%llx\n",
+                (unsigned long long)thread, (unsigned long long)a.returned.load(), (unsigned long long)caller,
+                (unsigned long long)regs[0], (unsigned long long)regs[1], (unsigned long long)regs[2], (unsigned long long)regs[3],
+                (unsigned long long)regs[4], (unsigned long long)regs[5], (unsigned long long)regs[6]);
+            out += head;
+            uint8_t code[128];
+            if (caller > 64 && guest->read(caller - 64, code, sizeof code)) {
+                char at[48]; std::snprintf(at, sizeof at, "  code depuis 0x%llx : ", (unsigned long long)(caller - 64));
+                out += at + hex(code, sizeof code) + "\n";
+            }
+            uint8_t stack[96];
+            if (regs[6] && guest->read(regs[6] + 8, stack, sizeof stack)) {
+                char at[48]; std::snprintf(at, sizeof at, "  pile depuis 0x%llx : ", (unsigned long long)(regs[6] + 8));
+                out += at + hex(stack, sizeof stack) + "\n";
+            }
+            static constexpr const char* names[] = {"rbx", "rbp", "r12", "r13", "r14", "r15"};
+            std::string pointed;
+            for (size_t k = 0; k < 6; ++k) {
+                uint8_t bytes[32];
+                if (regs[k] < 0x10000 || !guest->read(regs[k], bytes, sizeof bytes)) continue;
+                pointed += std::string(pointed.empty() ? "" : " · ") + names[k] + " → " + hex(bytes, sizeof bytes);
+            }
+            if (!pointed.empty()) out += "  mémoire pointée : " + pointed + "\n";
+        }
     }
     // Every live event flag: a game whose threads all wait on flags nobody
     // sets (a loading screen that never ends) shows which one and who set it last.
