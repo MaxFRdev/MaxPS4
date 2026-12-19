@@ -26,6 +26,11 @@ public:
     // Count/max of a semaphore, the events of an equeue (diagnostics).
     std::string describe_sema(uint64_t handle);
     std::string describe_equeue(uint64_t handle);
+    // An event flag's pattern, waiters, last change and last wait (by which
+    // thread, how long ago), or empty for an unknown handle; describe_flags:
+    // one such line per live flag, for a game stuck waiting on one.
+    std::string describe_flag(uint64_t handle);
+    std::string describe_flags();
     // PS4 mutex types (scePthreadMutexattrSettype). Error-checking is the default.
     enum MutexType : uint32_t { error_check = 1, recursive = 2, normal = 3, adaptive = 4 };
     static constexpr uint64_t default_stack = 1024 * 1024, minimum_stack = 16 * 1024;
@@ -135,8 +140,10 @@ public:
     ps4::Error flag_create(uint64_t output, uint64_t name, uint32_t attributes, uint64_t pattern);
     ps4::Error flag_delete(uint64_t handle);
     // `clear`: sceKernelClearEventFlag (pattern &= bits) instead of |= bits.
-    ps4::Error flag_set(uint64_t handle, uint64_t bits, bool clear);
-    ps4::Error flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint64_t result, uint64_t timeout, bool poll);
+    // `thread`: the calling guest thread, kept for describe_flag (0: unknown).
+    ps4::Error flag_set(uint64_t handle, uint64_t bits, bool clear, uint64_t thread = 0);
+    ps4::Error flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint64_t result, uint64_t timeout, bool poll,
+                         uint64_t thread = 0);
     ps4::Error flag_cancel(uint64_t handle, uint64_t pattern, uint64_t waiters);
     // An end-of-pipe interrupt: triggers every registered EOP event (id 0x40).
     void graphics_interrupt();
@@ -218,7 +225,17 @@ private:
     std::array<Equeue, equeue_limit> equeues_{};
     Equeue* find_equeue(uint64_t handle);
     struct Sema { uint64_t token = 0, generation = 0; int32_t count = 0, max = 0; uint32_t waiters = 0; };
-    struct Flag { uint64_t token = 0, generation = 0, pattern = 0; uint32_t attributes = 0, waiters = 0; };
+    struct Flag {
+        uint64_t token = 0, generation = 0, pattern = 0; uint32_t attributes = 0, waiters = 0;
+        // Diagnostics only: name at creation, last set/clear and last wait
+        // that returned (thread, bits, steady-clock ns), refused polls.
+        char name[33] = {};
+        uint64_t sets = 0, clears = 0, busy_polls = 0, taken = 0;
+        uint64_t changer = 0, changed_bits = 0, changed_at = 0;
+        uint64_t taker = 0, taken_bits = 0, taken_at = 0;
+        uint64_t wanted_bits = 0; uint32_t wanted_mode = 0;  // last wait or poll not met
+        bool changed_by_clear = false;
+    };
     std::array<Sema, sema_limit> semas_{};
     std::array<Flag, flag_limit> flags_{};
     // A readable name of at most 32 bytes (0: none).

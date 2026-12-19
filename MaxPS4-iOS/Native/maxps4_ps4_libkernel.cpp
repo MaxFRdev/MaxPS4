@@ -4234,10 +4234,10 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
     case S::sema_cancel: return kernel_error(threads_.sema_cancel(c.rdi, signed32(c.rsi), c.rdx));
     case S::flag_create: return kernel_error(threads_.flag_create(c.rdi, c.rsi, uint32_t(c.rdx), c.rcx));
     case S::flag_delete: return kernel_error(threads_.flag_delete(c.rdi));
-    case S::flag_set: case S::flag_clear: return kernel_error(threads_.flag_set(c.rdi, c.rsi, service == S::flag_clear));
+    case S::flag_set: case S::flag_clear: return kernel_error(threads_.flag_set(c.rdi, c.rsi, service == S::flag_clear, thread));
     case S::flag_wait: case S::flag_poll:
         return kernel_error(threads_.flag_wait(c.rdi, c.rsi, uint32_t(c.rdx), c.rcx,
-                                               service == S::flag_wait ? c.r8 : 0, service == S::flag_poll));
+                                               service == S::flag_wait ? c.r8 : 0, service == S::flag_poll, thread));
     case S::flag_cancel: return kernel_error(threads_.flag_cancel(c.rdi, c.rsi, c.rdx));
     case S::process_counter: {
         timespec t{};

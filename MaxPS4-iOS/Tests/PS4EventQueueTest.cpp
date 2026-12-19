@@ -4,6 +4,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <string>
 #include <thread>
 
 using namespace maxps4;
@@ -203,6 +204,23 @@ int main() {
     write(left, 10000, 4);
     assert(threads.flag_wait(flag, 0xf0, 2, result, left, false) == timedout && read(left, 4) == 0);
     assert(threads.flag_delete(flag) == ok && threads.flag_delete(flag) == srch);
+    // Diagnostics: name, pattern, waited bits, who changed it and who was served last.
+    assert(threads.flag_create(handle, name, 0, 0) == ok);
+    const uint64_t watched = read(handle);
+    std::string described = threads.describe_flag(watched);
+    assert(described.find("« queue » motif 0x0") == 0 && described.find("jamais modifié") != std::string::npos);
+    assert(threads.flag_wait(watched, 0x6, 1, 0, 0, true, 5) == busy);
+    assert(threads.flag_set(watched, 0x2, false, 7) == ok);
+    assert(threads.flag_wait(watched, 0x2, 2 | 0x20, 0, 0, true, 9) == ok);
+    described = threads.describe_flag(watched);
+    assert(described.find("attendu 0x6 (tous)") != std::string::npos);
+    assert(described.find("1 mis, 0 effacés, 1 attentes servies, 1 essais refusés") != std::string::npos);
+    assert(described.find("dernier ajout 0x2 par le thread 7") != std::string::npos);
+    assert(described.find("dernière attente servie 0x2 au thread 9") != std::string::npos);
+    assert(threads.describe_flag(watched + 1000).empty());
+    const std::string all = threads.describe_flags();
+    assert(all.find("  - 0x") == 0 && all.find("dernier ajout 0x2 par le thread 7") != std::string::npos);
+    assert(threads.flag_delete(watched) == ok && threads.describe_flags().empty());
     // Timers: a periodic one wakes a wait with no other event, its expirations
     // in data (filter -7); a high-resolution one fires once (filter -15).
     {

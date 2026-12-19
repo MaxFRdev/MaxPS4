@@ -3737,6 +3737,12 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
                 std::snprintf(where, sizeof where, " · sémaphore 0x%llx ", (unsigned long long)argument);
                 detail = where + (state.empty() ? std::string("inconnu") : state);
             }
+            if (seconds >= 2 && raw == uint32_t(maxps4::PS4KernelService::flag_wait)) {
+                const std::string state = engine->libkernel.threads().describe_flag(argument);
+                char where[64];
+                std::snprintf(where, sizeof where, " · event flag 0x%llx ", (unsigned long long)argument);
+                detail = where + (state.empty() ? std::string("inconnu") : state);
+            }
             if (seconds >= 2 && raw == uint32_t(maxps4::PS4KernelService::equeue_wait)) {
                 const std::string state = engine->libkernel.threads().describe_equeue(argument);
                 char where[64];
@@ -3756,6 +3762,10 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
                 (unsigned long long)thread, seconds, name, returned, (unsigned long long)a.caller.load());
         out += line;
     }
+    // Every live event flag: a game whose threads all wait on flags nobody
+    // sets (a loading screen that never ends) shows which one and who set it last.
+    if (const std::string flags = engine->libkernel.threads().describe_flags(); !flags.empty())
+        out += "Event flags (motif, attentes, dernière modification) :\n" + flags;
     out += thread_times(engine->probe.activity, now);
     const size_t n = std::min(capacity - 1, out.size());
     std::memcpy(text, out.data(), n);
