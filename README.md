@@ -24,15 +24,16 @@
 | FEXCore JIT on iOS with LiveContainer and StikDebug | **Merged into `main`**; activation confirmed on iPhone in a user test; some games still fail to launch | [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325) |
 | Game and PRX module compatibility | Experimental work in progress; check each game on device | [Pull requests](https://github.com/MaxFRdev/MaxPS4/pulls) |
 | Mortal Kombat Trilogy (CUSA53178) | **Playable on iPhone**: intro and menu (~56–60 FPS), PS1 game launched from the menu, fights and sound confirmed in a user test, about 55 FPS in fights | [PR #329](https://github.com/MaxFRdev/MaxPS4/pull/329) |
-| Call of Duty: Modern Warfare Remastered (CUSA05379) | **Merged into `main`**: the loader recognizes the game's launcher `eboot.bin` and boots `default.elf` (single player) directly; not re-tested on iPhone. Display performance work in a draft PR | [PR #346](https://github.com/MaxFRdev/MaxPS4/pull/346), [PR #348](https://github.com/MaxFRdev/MaxPS4/pull/348) |
+| Call of Duty: Modern Warfare Remastered (CUSA05379) | **Merged into `main`**: the loader recognizes the game's launcher `eboot.bin` and boots `default.elf` (single player) directly; not re-tested on iPhone. Lighter GPU diagnostics and a measure of the real display rate also merged, FPS not measured on iPhone yet | [PR #346](https://github.com/MaxFRdev/MaxPS4/pull/346), [PR #348](https://github.com/MaxFRdev/MaxPS4/pull/348) |
 | Sleeping Dogs | **Merged into `main`**: in the Linux boot probe (software GPU), the game goes from logos and intro videos to the first mission, and the city's rooftop scene is lit. **Not tested on iPhone or with the Metal renderer** | [PR #349](https://github.com/MaxFRdev/MaxPS4/pull/349), [PR #351](https://github.com/MaxFRdev/MaxPS4/pull/351) |
 | GNM/PM4 GPU to Metal | Stencil, multiple render targets (MRT), 1D micro-tiled textures and `image_sample_d` merged; packets whose effect is lost are now listed in the report | [PR #339](https://github.com/MaxFRdev/MaxPS4/pull/339), [PR #340](https://github.com/MaxFRdev/MaxPS4/pull/340), [PR #347](https://github.com/MaxFRdev/MaxPS4/pull/347) |
-| JIT with the SideStore pairing file | **Draft**: MaxPS4 enables its own JIT with the pairing file, StikDebug stays as fallback | [PR #350](https://github.com/MaxFRdev/MaxPS4/pull/350) |
-| Automatic tests on iPhone over USB | **Open**: games run by themselves from a PC, with a PASS / FAIL / REGRESSION verdict; waits for PR #350 | [PR #352](https://github.com/MaxFRdev/MaxPS4/pull/352) |
+| JIT with the pairing file (no StikDebug) | **Merged into `main`**: MaxPS4 enables its own JIT with StikDebug's RPPairing file or SideStore's pairing file, by itself at every launch; StikDebug stays as fallback. Reached **JIT ready** on iPhone in a test (about 19 s with the build tested then); error cases and LiveContainer not validated yet | [PR #350](https://github.com/MaxFRdev/MaxPS4/pull/350) |
+| Faster pairing-file activation | **Merged into `main`, off by default**: the **One debugserver connection** option shares one debugserver connection and one attach between all preparation rounds, to save about 0.9 s per round. **Not measured on iPhone yet** | [PR #354](https://github.com/MaxFRdev/MaxPS4/pull/354) |
+| Automatic tests on iPhone over USB | **Merged into `main`**: `scripts/maxps4-autotest.py` runs games on an iPhone plugged into a computer, with nobody touching the phone, and gives a PASS / FAIL / REGRESSION verdict | [PR #352](https://github.com/MaxFRdev/MaxPS4/pull/352), [guide](docs/iphone-autotest.md) |
 
 ### LiveContainer and SideStore
 
-- **SideStore**: installation method described below; enabling the JIT still requires the proper StikDebug permissions and setup.
+- **SideStore**: installation method described below. The JIT can be enabled with the pairing file alone ([see below](#enabling-the-jit-with-the-pairing-file-no-stikdebug-experimental)), or with StikDebug.
 - **LiveContainer**: in a test on iPhone 15 Pro Max (iOS 27.2), StikDebug opened and MaxPS4 reported the JIT as active with the build from [PR #325](https://github.com/MaxFRdev/MaxPS4/pull/325), now merged into `main`. This is a **one-off validation**, not a compatibility guarantee for every device. See [Enabling the JIT with LiveContainer](#enabling-the-jit-with-livecontainer).
 - **Mortal Kombat Trilogy (CUSA53178)**: the startup memory crashes are fixed by [PR #329](https://github.com/MaxFRdev/MaxPS4/pull/329); the game's built-in PS1 emulator runs with fights and sound. The `HW render: callback setup error` message the game prints is expected: its launcher always refuses libretro hardware rendering, on a PS4 too.
 
@@ -95,13 +96,13 @@ A game that gets stuck leaves a report in **MaxPS4 › Rapports**: share it on [
 
 1. Download the IPA built by the [MaxPS4 FEXCore SideStore IPA](https://github.com/MaxFRdev/MaxPS4/actions/workflows/fexcore-app.yml) workflow (artifact **MaxPS4-FEXCore-SideStore.ipa**; GitHub may provide a ZIP archive: extract it to get the `.ipa` file before importing it into LiveContainer or SideStore) and install it with **SideStore**.
 2. In StikDebug, import the **same PairingFile** SideStore uses, then set up the connection and VPN following the StikDebug guide. The PairingFile allows pairing; it does not enable the JIT by itself.
-3. Go back to MaxPS4 and tap **JIT** to start the StikDebug activation. See [the SideStore + StikDebug protocol](docs/fexcore-stikdebug-jit.md), or [the LiveContainer steps](#enabling-the-jit-with-livecontainer).
+3. Go back to MaxPS4 and tap **JIT** to start the StikDebug activation. See [the SideStore + StikDebug protocol](docs/fexcore-stikdebug-jit.md), or [the LiveContainer steps](#enabling-the-jit-with-livecontainer). Or skip StikDebug's activation and [enable the JIT with the pairing file](#enabling-the-jit-with-the-pairing-file-no-stikdebug-experimental).
 4. Optional but recommended for 3D games: [get more memory](#getting-more-memory).
 5. Copy your complete game folder (`eboot.bin`, `sce_module`, `sce_sys` and its data) into **On My iPhone › MaxPS4 › Jeux**, then tap **Play**.
 
 ### Enabling the JIT with the pairing file (no StikDebug, experimental)
 
-MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, without opening StikDebug. Not yet validated on iPhone: if it fails, use StikDebug (next section).
+MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, without opening StikDebug. It reached **JIT ready** in a test on iPhone; the error cases and LiveContainer are not validated yet. If it fails, use StikDebug (next section).
 
 1. Turn on **LocalDevVPN** or **StosVPN**.
 2. Mount the developer disk image once with StikDebug or SideStore (it stays mounted until the iPhone restarts).
@@ -111,6 +112,8 @@ MaxPS4 can also enable its own JIT with the **same pairing file as SideStore**, 
 4. Tap **Enable with the pairing file**. MaxPS4 freezes briefly several times while it prepares the JIT memory (the screen shows the progress), then shows **JIT ready**.
 
 The pairing file is imported **once**: MaxPS4 keeps it. Importing it starts the activation right away. After that, MaxPS4 enables the JIT **by itself at every launch** (turn the VPN on first). The **Enable automatically at launch** switch on the JIT screen turns this off.
+
+**Faster (experimental):** the **One debugserver connection (faster, experimental)** switch on the JIT screen, off by default, keeps one debugserver connection and one attach for all the preparation rounds instead of reconnecting for each of them. It should save about 0.9 s per round; if it fails, turn it off.
 
 If it fails, MaxPS4 says why: VPN off, invalid or outdated pairing file, RemotePairing refused, developer disk image not mounted, or debugging refused by the app's signature. The first time, iOS may ask to allow **local network** access: accept it, so MaxPS4 can find the pairing service. How it works: [docs/pairing-file-jit.md](docs/pairing-file-jit.md).
 
@@ -161,6 +164,16 @@ PS4 games need a lot of memory. By default iOS gives an app only part of the iPh
 
 MaxPS4 decrypts nothing: you need an already-extracted game folder from games you own. Development continues in several experimental branches and pull requests; check the progress table above for recent work.
 
+### Automatic tests from a computer (USB)
+
+With the iPhone plugged into a computer (Linux, macOS or Windows), `scripts/maxps4-autotest.py` launches MaxPS4, enables the JIT with the pairing file, runs each game for a set time and stops it, with nobody touching the phone:
+
+```
+python3 scripts/maxps4-autotest.py --title CUSA05379 CUSA53178 --seconds 180 --min-fps 20
+```
+
+Each game gets a verdict: **FAIL** (game stopped, MaxPS4 closed, no JIT, no image or too few FPS), **REGRESSION** (rate well under the game's last passing run) or **PASS**. Reports stay on the computer. Setup and options: [docs/iphone-autotest.md](docs/iphone-autotest.md).
+
 ## Compliance and responsibility
 
 - **Licenses**: MaxPS4 states the [GNU GPL v2.0](LICENSE). Every third-party source or dependency must be attributed, audited and redistributed under its own license. No complete compliance audit is claimed.
@@ -188,6 +201,7 @@ Contributions are welcome through [Issues](https://github.com/MaxFRdev/MaxPS4/is
 - [Orbis runtime foundation](docs/orbis-runtime-foundation.md)
 - [Orbis/SCE ELF and PRX analysis](docs/orbis-sce-prx-analysis.md)
 - [FEXCore IPA for SideStore](docs/fexcore-app-sidestore.md)
+- [Enabling the JIT with the pairing file](docs/pairing-file-jit.md)
 - [Automatic tests on iPhone, from a computer over USB](docs/iphone-autotest.md)
 
 ---
