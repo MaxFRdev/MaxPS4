@@ -48,6 +48,7 @@ struct MaxPS4JITSetupView: View {
     @State private var importing = false
     @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
     @AppStorage(MaxPS4PairingAutoActivation.enabledKey) private var autoActivation = true
+    @AppStorage(MaxPS4PairingActivation.singleConnectionKey) private var singleConnection = false
     private var activating: Bool { auto.running }
 
     var body: some View {
@@ -177,6 +178,9 @@ struct MaxPS4JITSetupView: View {
                 .accessibilityIdentifier("maxps4.activateJITPairing")
                 Toggle("Activer automatiquement au lancement", isOn: $autoActivation)
                     .font(.footnote).tint(.cyan)
+                Toggle("Une seule connexion debugserver (plus rapide, expérimental)", isOn: $singleConnection)
+                    .font(.footnote).tint(.cyan)
+                    .disabled(activating)
                 DisclosureGroup("Changer de pairing file") {
                     HStack {
                         Button("Remplacer le pairing file…") { importing = true }
