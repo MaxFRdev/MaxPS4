@@ -72,8 +72,8 @@ So MaxPS4 decides everything **before** attaching:
    their boundary (`M<page+16383>,2:6969`): debugserver splits it per page and
    does the same protection change and write on each, so 16,386 writes. That is
    far too much to send before the stop, so the writes are split into
-   **rounds** of at most 2,048 (9 rounds). Each round is its own debugserver
-   session: `vAttach`, its writes, then `D`, about 43 KB, the size that worked
+   **rounds** of at most 1,824 (9 rounds). Each round is its own debugserver
+   session: `vAttach`, its writes, then `D`, about 38 KB, under the ~39 KB that worked
    on iPhone. Only the last round writes the mailbox metadata and the nonce
    last, so a partial preparation is never published.
 
@@ -188,7 +188,7 @@ upstream CI. `scripts/build-fexcore-app.sh` links it when present
 - `Tests/PairingJITPlanTest.swift`: GDB framing and checksums, the exact
   rounds (attach, page writes, detach; mailbox and nonce only in the last),
   two pages per write across their boundary, every page of the 512 MiB cache
-  touched once and in order, each round under 48 KiB, invalid requests, per-round reply evaluation, messages.
+  touched once and in order, each round no larger than the ~39 KB validated on iPhone, invalid requests, per-round reply evaluation, messages.
 - `Tests/FEXJITMemoryTest.cpp` (macOS, real Mach VM): `maxps4_jit_region_sizes`,
   self-reserved regions mapped at those sizes and never refused by the size
   checks, released after an abort, a debugger refusal or a publication

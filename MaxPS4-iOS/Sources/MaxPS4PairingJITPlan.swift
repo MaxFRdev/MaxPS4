@@ -50,9 +50,14 @@ struct MaxPS4PairingJITPlan: Equatable {
     /// Writes per session. On iPhone each session costs about 0.9 s (debugserver
     /// connection, attach, detach) and 2,048 one-page writes only about 0.25 s,
     /// so fewer rounds is what saves time. A round must leave MaxPS4 before
-    /// vAttach stops it: 2,048 writes is the ~40 KB that worked (17 rounds of
-    /// one page per write, 19 s). With two pages per write: 9 rounds.
-    static let writesPerRound = 2048
+    /// vAttach stops it: 2,048 one-page writes (~39 KB) is what worked on
+    /// iPhone (17 rounds, 19 s). 2,048 two-page writes are ~43 KB, a size
+    /// never validated: MaxPS4 froze during an activation with it (Dec 19).
+    /// 1,824 two-page writes keep a round at ~38 KB, under the size that
+    /// worked, and still 9 rounds.
+    static let writesPerRound = 1824
+    /// Largest round stream validated on iPhone (2,048 one-page writes).
+    static let validatedRoundBytes = 38933
 
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {

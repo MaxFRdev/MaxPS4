@@ -29,36 +29,36 @@ struct PairingJITPlanTest {
             return Array(Set((0..<length).map { (address + $0) / 16384 * 16384 })).sorted()
         }
 
-        // 64 MiB code cache: 4,096 pages in 2,048 two-page writes, plus one
+        // A 57 MiB code cache: 3,648 pages in 1,824 two-page writes, plus one
         // single-page write each for the dispatcher and the canary: 2 rounds.
         let mib16: UInt64 = 16 * 1024 * 1024
-        let mib64: UInt64 = 64 * 1024 * 1024
-        let small: [UInt64] = [16384, mib64, 16384]
+        let roundCache = UInt64(2 * MaxPS4PairingJITPlan.writesPerRound) * 16384
+        let small: [UInt64] = [16384, roundCache, 16384]
         guard let plan = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce,
                                              regions: regions, sizes: small, hostPageSize: 16384) else {
             preconditionFailure("valid plan refused")
         }
-        precondition(MaxPS4PairingJITPlan.writesPerRound == 2048)
+        precondition(MaxPS4PairingJITPlan.writesPerRound == 1824)
         precondition(plan.rounds.count == 2, "\(plan.rounds.count)")
-        precondition(plan.pages == 4098, "\(plan.pages)")
-        precondition(plan.pageWrites == 2050, "\(plan.pageWrites)")
+        precondition(plan.pages == 3650, "\(plan.pages)")
+        precondition(plan.pageWrites == 1826, "\(plan.pageWrites)")
         let first = plan.rounds[0].payloads
-        precondition(first.count == 1 + 2048 + 1, "\(first.count)")
+        precondition(first.count == 1 + 1824 + 1, "\(first.count)")
         precondition(first.first == "vAttach;1a2b" && first.last == "D")
         precondition(first[1] == "M200000000,1:69")
         precondition(first[2] == "M300003fff,2:6969") // Last byte of page 0, first byte of page 1.
         precondition(pagesTouched(first[2]) == [0x3_0000_0000, 0x3_0000_4000])
         precondition(first[3] == "M30000bfff,2:6969")
-        precondition(first[2048] == "M303ff3fff,2:6969")
+        precondition(first[1824] == "M3038f3fff,2:6969")
         precondition(!first.contains(mailboxWrite) && !first.contains(nonceWrite)) // Never published early.
-        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M303ffbfff,2:6969", "M400000000,1:69",
+        precondition(plan.rounds[1].payloads == ["vAttach;1a2b", "M3038fbfff,2:6969", "M400000000,1:69",
                                                  mailboxWrite, nonceWrite, "D"], "\(plan.rounds[1].payloads)")
-        precondition(plan.expectedReplies == 2050 + 6)
+        precondition(plan.expectedReplies == 1826 + 6)
         for round in plan.rounds {
             // Each round is sent before the stop: it must fit easily in one TCP window.
             let stream = String(decoding: round.stream, as: UTF8.self)
             precondition(stream.hasPrefix("$vAttach;1a2b#") && stream.hasSuffix("$D#44"))
-            precondition(round.stream.count < 48 * 1024, "\(round.stream.count)")
+            precondition(round.stream.count <= MaxPS4PairingJITPlan.validatedRoundBytes, "\(round.stream.count)")
             precondition(stream.components(separatedBy: "$").count - 1 == round.payloads.count)
             precondition(round.expectedReplies == round.payloads.count)
         }
@@ -89,7 +89,7 @@ struct PairingJITPlanTest {
         for (index, round) in large.rounds.enumerated() {
             precondition(round.payloads.first == "vAttach;1a2b" && round.payloads.last == "D")
             precondition(round.payloads.filter(isPageWrite).count <= MaxPS4PairingJITPlan.writesPerRound)
-            precondition(round.stream.count < 48 * 1024, "round \(index): \(round.stream.count)")
+            precondition(round.stream.count <= MaxPS4PairingJITPlan.validatedRoundBytes, "round \(index): \(round.stream.count)")
             let publishes = round.payloads.contains { $0.hasPrefix("M100008") }
             precondition(publishes == (index == large.rounds.count - 1))
         }
@@ -99,7 +99,7 @@ struct PairingJITPlanTest {
         // 4 KiB host pages: the canary region still gets one write.
         let paged = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce,
                                          regions: [0x2_0000_0000, 0x3_0000_0000, 0x4_0000_1000],
-                                         sizes: [16384, mib64, 4096], hostPageSize: 4096)!
+                                         sizes: [16384, roundCache, 4096], hostPageSize: 4096)!
         precondition(paged.rounds[1].payloads[2] == "M400001000,1:69")
 
         // Invalid requests are refused before anything is sent.
@@ -161,7 +161,7 @@ struct PairingJITPlanTest {
         precondition(String(decoding: opening.stream, as: UTF8.self).hasPrefix("$vAttach;1a2b#"))
         precondition(String(decoding: opening.stream, as: UTF8.self).hasSuffix("$c#63"))
         precondition(closing.interrupt && !closing.resumes)
-        precondition(closing.payloads == ["M303ffbfff,2:6969", "M400000000,1:69", mailboxWrite, nonceWrite, "D"],
+        precondition(closing.payloads == ["M3038fbfff,2:6969", "M400000000,1:69", mailboxWrite, nonceWrite, "D"],
                      "\(closing.payloads)")
         precondition(closing.stream.first == 0x03 && closing.stream.dropFirst().first == UInt8(ascii: "$"))
         precondition(closing.expectedReplies == closing.payloads.count + 1)
@@ -190,7 +190,7 @@ struct PairingJITPlanTest {
                                               sizes: full, hostPageSize: 16384, singleConnection: true)!
         precondition(fullSingle.rounds.count == 9 && fullSingle.sessions == 1)
         precondition(fullSingle.rounds.dropFirst().allSatisfy { $0.interrupt } && fullSingle.rounds.dropLast().allSatisfy { $0.resumes })
-        precondition(fullSingle.rounds.allSatisfy { $0.stream.count < 48 * 1024 })
+        precondition(fullSingle.rounds.allSatisfy { $0.stream.count <= MaxPS4PairingJITPlan.validatedRoundBytes })
         // A plan that fits in one round attaches and detaches as before.
         let oneRound = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
                                             sizes: [16384, 65536, 16384], hostPageSize: 16384, singleConnection: true)!
