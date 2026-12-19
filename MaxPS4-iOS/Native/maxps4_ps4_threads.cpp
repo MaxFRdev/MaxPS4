@@ -1032,6 +1032,11 @@ Error PS4Threads::flag_create(uint64_t output, uint64_t name, uint32_t attribute
     for (auto& flag : flags_) if (!flag.token) {
         if (!write_output(output, next_mutex_, 8)) return fault;
         flag = {}; flag.token = next_mutex_++; flag.pattern = pattern; flag.attributes = attributes;
+        for (size_t i = 0; name && i < sizeof flag.name - 1; ++i) {
+            uint8_t byte = 0;
+            if (!memory_.read(name + i, &byte, 1) || !byte) break;
+            flag.name[i] = char(byte);
+        }
         return ok;
     }
     return again;
@@ -1048,7 +1053,13 @@ Error PS4Threads::flag_delete(uint64_t handle) {
     notify(deleted);
     return ok;
 }
-Error PS4Threads::flag_set(uint64_t handle, uint64_t bits, bool clear) {
+namespace {
+uint64_t flag_clock() {
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+} // namespace
+Error PS4Threads::flag_set(uint64_t handle, uint64_t bits, bool clear, uint64_t thread) {
     const Flag* set = nullptr;
     bool waiting = false;
     {
@@ -1056,12 +1067,16 @@ Error PS4Threads::flag_set(uint64_t handle, uint64_t bits, bool clear) {
         auto found = std::find_if(flags_.begin(), flags_.end(), [&](const Flag& f) { return f.token && f.token == handle; });
         if (found == flags_.end()) return srch;
         if (clear) found->pattern &= bits; else found->pattern |= bits;
+        ++(clear ? found->clears : found->sets);
+        found->changer = thread; found->changed_bits = bits; found->changed_at = flag_clock();
+        found->changed_by_clear = clear;
         set = &*found; waiting = found->waiters != 0;
     }
     if (!clear && waiting) notify(set);
     return ok;
 }
-Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint64_t result, uint64_t timeout, bool poll) {
+Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint64_t result, uint64_t timeout, bool poll,
+                            uint64_t thread) {
     constexpr uint32_t all = 1, any = 2, clear_all = 0x10, clear_bits = 0x20, single = 0x10;
     std::unique_lock<std::mutex> lock(guard_);
     auto found = std::find_if(flags_.begin(), flags_.end(), [&](const Flag& f) { return f.token && f.token == handle; });
@@ -1074,10 +1089,12 @@ Error PS4Threads::flag_wait(uint64_t handle, uint64_t bits, uint32_t mode, uint6
         if (result) write_output(result, flag.pattern, 8);
         if (clearing == clear_all) flag.pattern = 0;
         else if (clearing == clear_bits) flag.pattern &= ~bits;
+        ++flag.taken; flag.taker = thread; flag.taken_bits = bits; flag.taken_at = flag_clock();
         return ok;
     };
     if (met()) return take();
-    if (poll) { if (result) write_output(result, flag.pattern, 8); return busy; }
+    flag.wanted_bits = bits; flag.wanted_mode = mode;
+    if (poll) { ++flag.busy_polls; if (result) write_output(result, flag.pattern, 8); return busy; }
     if ((flag.attributes & single) && flag.waiters) return perm;
     uint8_t wire[4]{};
     if (timeout && !memory_.read(timeout, wire, 4)) return fault;
@@ -1123,6 +1140,58 @@ std::string maxps4::PS4Threads::describe_sema(uint64_t handle) {
             return "compte " + std::to_string(sema.count) + "/" + std::to_string(sema.max) +
                    ", " + std::to_string(sema.waiters) + " en attente";
     return {};
+}
+namespace {
+std::string flag_line(const char* name, uint64_t pattern, uint32_t attributes, uint32_t waiters,
+                      uint64_t sets, uint64_t clears, uint64_t taken, uint64_t busy_polls,
+                      uint64_t changer, uint64_t changed_bits, uint64_t changed_at, bool by_clear,
+                      uint64_t taker, uint64_t taken_bits, uint64_t taken_at,
+                      uint64_t wanted_bits, uint32_t wanted_mode, uint64_t now) {
+    auto age = [&](uint64_t at) { return double(now - std::min(now, at)) / 1e9; };
+    char text[384];
+    int n = std::snprintf(text, sizeof text, "%s%s%smotif 0x%llx, attributs 0x%x, %u en attente",
+        name[0] ? "« " : "", name, name[0] ? " » " : "", (unsigned long long)pattern, attributes, waiters);
+    if (wanted_bits && n > 0 && size_t(n) < sizeof text)
+        n += std::snprintf(text + n, sizeof text - n, " · attendu 0x%llx (%s%s)", (unsigned long long)wanted_bits,
+            (wanted_mode & 3) == 1 ? "tous" : "un", (wanted_mode & 0x30) == 0x10 ? ", efface tout" :
+            (wanted_mode & 0x30) == 0x20 ? ", efface ces bits" : "");
+    if (n > 0 && size_t(n) < sizeof text)
+        n += std::snprintf(text + n, sizeof text - n, " · %llu mis, %llu effacés, %llu attentes servies, %llu essais refusés",
+            (unsigned long long)sets, (unsigned long long)clears, (unsigned long long)taken, (unsigned long long)busy_polls);
+    if (changed_at && n > 0 && size_t(n) < sizeof text)
+        n += std::snprintf(text + n, sizeof text - n, " · dernier %s 0x%llx par le thread %llu il y a %.1f s",
+            by_clear ? "masque" : "ajout", (unsigned long long)changed_bits, (unsigned long long)changer, age(changed_at));
+    else if (n > 0 && size_t(n) < sizeof text)
+        n += std::snprintf(text + n, sizeof text - n, " · jamais modifié depuis sa création");
+    if (taken_at && n > 0 && size_t(n) < sizeof text)
+        std::snprintf(text + n, sizeof text - n, " · dernière attente servie 0x%llx au thread %llu il y a %.1f s",
+            (unsigned long long)taken_bits, (unsigned long long)taker, age(taken_at));
+    return text;
+}
+} // namespace
+std::string maxps4::PS4Threads::describe_flag(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(guard_);
+    const uint64_t now = maxps4::flag_clock();
+    for (const auto& f : flags_)
+        if (f.token && f.token == handle)
+            return flag_line(f.name, f.pattern, f.attributes, f.waiters, f.sets, f.clears, f.taken, f.busy_polls,
+                             f.changer, f.changed_bits, f.changed_at, f.changed_by_clear,
+                             f.taker, f.taken_bits, f.taken_at, f.wanted_bits, f.wanted_mode, now);
+    return {};
+}
+std::string maxps4::PS4Threads::describe_flags() {
+    std::lock_guard<std::mutex> lock(guard_);
+    const uint64_t now = maxps4::flag_clock();
+    std::string out;
+    for (const auto& f : flags_) {
+        if (!f.token) continue;
+        char head[32];
+        std::snprintf(head, sizeof head, "  - 0x%llx : ", (unsigned long long)f.token);
+        out += head + flag_line(f.name, f.pattern, f.attributes, f.waiters, f.sets, f.clears, f.taken, f.busy_polls,
+                                f.changer, f.changed_bits, f.changed_at, f.changed_by_clear,
+                                f.taker, f.taken_bits, f.taken_at, f.wanted_bits, f.wanted_mode, now) + "\n";
+    }
+    return out;
 }
 std::string maxps4::PS4Threads::describe_equeue(uint64_t handle) {
     std::lock_guard<std::mutex> lock(guard_);
