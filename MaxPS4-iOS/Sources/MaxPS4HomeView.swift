@@ -230,6 +230,15 @@ struct MaxPS4HomeView: View {
                     .accessibilityLabel("Activer le JIT")
                 }
                 .padding(.top, 8)
+#if MAXPS4_FEX_APP
+                // The launch activation runs here, out of the JIT screen: say why
+                // the app freezes for a moment at each round.
+                if pairingAuto.running {
+                    MaxPS4PairingProgressNotice()
+                        .padding(14)
+                        .maxGlass(RoundedRectangle(cornerRadius: 18), fallback: 0.05)
+                }
+#endif
                 if let recent = folders.recent, FileManager.default.fileExists(atPath: recent.path) {
                     let described = folders.describe(recent)
                     gameRow(described.name, subtitle: "Dernier jeu lancé", icon: described.icon, playLabel: "Reprendre",

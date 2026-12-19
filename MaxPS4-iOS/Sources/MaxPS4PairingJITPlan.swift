@@ -34,68 +34,47 @@ enum MaxPS4GDBPacket {
 /// debugserver session (vAttach, at most `writesPerRound` writes, D), sent in
 /// one write while MaxPS4 still runs. Only the last round publishes the
 /// mailbox, nonce last, so a partial preparation is never published.
-///
-/// With `singleConnection`, the rounds share one debugserver session instead:
-/// the first round is vAttach, its writes, then `c` (MaxPS4 runs on, still
-/// attached, and reads the replies). The later rounds are sent while MaxPS4
-/// runs: their writes need no stop, so MaxPS4 reads each reply as it comes and
-/// is never stopped with packets still to send. Only the last round ends with
-/// `D`, which debugserver handles synchronously (it stops, then detaches). An
-/// earlier version stopped MaxPS4 with the interrupt byte before each round:
-/// the interrupt is asynchronous, so the round's `c` could arrive before the
-/// stop and MaxPS4 stayed stopped (seen on iPhone, Dec 19).
 struct MaxPS4PairingJITPlan: Equatable {
     static let host = "10.7.0.1"           // Device address through LocalDevVPN/StosVPN.
     static let lockdownPort: UInt16 = 62078
     static let remotePairingFallbackPort: UInt16 = 49152 // When Bonjour finds nothing.
     static let preparationStride: UInt64 = 16384
     static let preparationByte = "69"
-    /// Writes per session. On iPhone each session costs about 0.9 s (debugserver
-    /// connection, attach, detach) and 2,048 one-page writes only about 0.25 s,
-    /// so fewer rounds is what saves time. A round must leave MaxPS4 before
-    /// vAttach stops it: 2,048 writes is the ~40 KB that worked (17 rounds of
-    /// one page per write, 19 s). With two pages per write: 9 rounds.
-    static let writesPerRound = 2048
+    /// Writes per session by default. On iPhone each session costs about 0.9 s
+    /// (debugserver connection, attach, detach) and 2,048 one-page writes only
+    /// about 0.25 s, so fewer rounds is what saves time. A round must leave
+    /// MaxPS4 before vAttach stops it: 2,048 two-page writes (~43 KB, 9 rounds)
+    /// work on iPhone.
+    static let defaultWritesPerRound = 2048
+    /// Larger rounds to try (developer setting): fewer sessions, but a round
+    /// that cannot leave before the stop freezes MaxPS4. 4,096: 5 rounds,
+    /// ~86 KB each; 8,192: 3 rounds, ~172 KB each.
+    static let writesPerRoundChoices = [2048, 4096, 8192]
 
     /// One debugserver session, sent in one write; replies come one per payload.
     struct Round: Equatable {
         let payloads: [String]
-        /// Sent while MaxPS4 runs, attached (a single-connection round after
-        /// the first): no vAttach and no stop reply, one reply per write.
-        var running = false
-
-        /// Ends with `c`: MaxPS4 resumes, still attached. `c` has no reply.
-        var resumes: Bool { payloads.last == "c" }
 
         var stream: Data {
             Data(payloads.compactMap(MaxPS4GDBPacket.encode).joined().utf8)
         }
 
-        var expectedReplies: Int { payloads.count - (resumes ? 1 : 0) }
-
-        static func isStop(_ reply: String) -> Bool {
-            reply.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil
-        }
+        var expectedReplies: Int { payloads.count }
 
         /// Any refusal means the mailbox must not be trusted, even if its own
         /// writes said OK.
         func evaluate(_ replies: [String]) -> Outcome {
-            guard replies.count == expectedReplies else {
-                return .replyCount(expected: expectedReplies, received: replies.count)
+            guard replies.count == payloads.count else {
+                return .replyCount(expected: payloads.count, received: replies.count)
             }
-            var rest = replies
-            // Commands that each get one "OK", by their index in `payloads`.
-            var first = 0
-            if !running {
-                let attach = rest.removeFirst()
-                guard Self.isStop(attach) else { return .attachRefused(attach) }
-                first = 1
+            let attach = replies[0]
+            guard attach.range(of: "^[TS][0-9a-fA-F]{2}", options: .regularExpression) != nil else {
+                return .attachRefused(attach)
             }
-            let last = payloads.count - (resumes ? 1 : 0)
-            for (offset, index) in (first..<last).enumerated() where rest[offset] != "OK" {
-                if payloads[index] == "D" { return .detachFailed(rest[offset]) }
-                return .writeRefused(index: index, reply: rest[offset])
+            for index in 1..<(replies.count - 1) where replies[index] != "OK" {
+                return .writeRefused(index: index, reply: replies[index])
             }
+            guard replies[replies.count - 1] == "OK" else { return .detachFailed(replies[replies.count - 1]) }
             return .activated
         }
     }
@@ -105,10 +84,10 @@ struct MaxPS4PairingJITPlan: Equatable {
     /// `sizes`: the region sizes from maxps4_jit_region_sizes, in mailbox order
     /// (dispatcher, code cache, canary page).
     init?(pid: Int32, mailbox: UInt64, nonce: UInt64, regions: [UInt64], sizes: [UInt64], hostPageSize: UInt64,
-          singleConnection: Bool = false) {
+          writesPerRound: Int = defaultWritesPerRound) {
         guard pid > 0, mailbox != 0, mailbox % 8 == 0, mailbox <= UInt64.max - 40, nonce > 2,
               hostPageSize > 0, hostPageSize <= 16384, 16384 % hostPageSize == 0,
-              regions.count == 3, sizes.count == 3 else { return nil }
+              regions.count == 3, sizes.count == 3, (1...16384).contains(writesPerRound) else { return nil }
         for (index, address) in regions.enumerated() {
             let size = sizes[index]
             guard size > 0, size % hostPageSize == 0, size <= UInt64(1) << 32,
@@ -141,11 +120,8 @@ struct MaxPS4PairingJITPlan: Equatable {
         var rounds: [Round] = []
         var start = 0
         while start < writes.count {
-            let end = min(start + Self.writesPerRound, writes.count)
-            // One connection: only the first round attaches; later ones are
-            // sent while MaxPS4 runs, attached.
-            let running = singleConnection && start > 0
-            var payloads = running ? [] : [attach]
+            let end = min(start + writesPerRound, writes.count)
+            var payloads = [attach]
             payloads.append(contentsOf: writes[start..<end])
             if end == writes.count {
                 // Metadata first, the per-request nonce last (maxps4_jit_prepare reads it first).
@@ -153,29 +129,22 @@ struct MaxPS4PairingJITPlan: Equatable {
                                 MaxPS4GDBPacket.le64(1) + regions.map(MaxPS4GDBPacket.le64).joined())
                 payloads.append("M" + String(mailbox, radix: 16) + ",8:" + MaxPS4GDBPacket.le64(nonce))
             }
-            if end == writes.count || !singleConnection {
-                payloads.append("D")
-            } else if !running {
-                payloads.append("c") // Only after the attach: later rounds already run.
-            }
-            rounds.append(Round(payloads: payloads, running: running))
+            payloads.append("D")
+            rounds.append(Round(payloads: payloads))
             start = end
         }
         self.rounds = rounds
-        self.singleConnection = singleConnection
+        self.writesPerRound = writesPerRound
     }
 
-    /// All rounds share one debugserver connection (see the type's comment).
-    let singleConnection: Bool
-
-    /// debugserver connections the activation opens.
-    var sessions: Int { singleConnection ? 1 : rounds.count }
+    /// Page writes per round (at most; the last round may have fewer).
+    let writesPerRound: Int
 
     /// Pages prepared, all rounds together.
     let pages: Int
 
     /// Page-preparation writes (one or two pages each), all rounds together.
-    var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.filter { $0.hasPrefix("M") }.count } - 2 }
+    var pageWrites: Int { rounds.reduce(0) { $0 + $1.payloads.count } - rounds.count * 2 - 2 }
 
     var expectedReplies: Int { rounds.reduce(0) { $0 + $1.expectedReplies } }
 
@@ -218,10 +187,10 @@ enum MaxPS4PairingJITMessage {
         "La dernière activation par pairing file ne s’est pas terminée (\(step)) : MaxPS4 s’est fermé ou figé pendant l’activation. L’activation automatique est suspendue pour ce lancement. Appuie sur « Activer avec le pairing file » pour réessayer, ou utilise StikDebug."
     }
 
-    /// The previous launch froze in the single-connection mode: the option is
-    /// now off and the activation runs again in the normal mode.
-    static func singleConnectionFallback(step: String) -> String {
-        "La dernière activation avec « Une seule connexion debugserver » ne s’est pas terminée (\(step)). L’option est désactivée et l’activation reprend en mode normal."
+    /// The previous launch froze with a larger round size than the default:
+    /// the setting is reset and the activation runs again with the default.
+    static func roundSizeFallback(step: String) -> String {
+        "La dernière activation avec des manches plus grosses ne s’est pas terminée (\(step)). La taille des manches revient à la valeur par défaut et l’activation reprend."
     }
 
     /// The previous launch's JIT check never returned: MaxPS4 closed during it.

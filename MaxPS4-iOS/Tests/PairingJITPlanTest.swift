@@ -38,7 +38,8 @@ struct PairingJITPlanTest {
                                              regions: regions, sizes: small, hostPageSize: 16384) else {
             preconditionFailure("valid plan refused")
         }
-        precondition(MaxPS4PairingJITPlan.writesPerRound == 2048)
+        precondition(MaxPS4PairingJITPlan.defaultWritesPerRound == 2048 && plan.writesPerRound == 2048)
+        precondition(MaxPS4PairingJITPlan.writesPerRoundChoices == [2048, 4096, 8192])
         precondition(plan.rounds.count == 2, "\(plan.rounds.count)")
         precondition(plan.pages == 4098, "\(plan.pages)")
         precondition(plan.pageWrites == 2050, "\(plan.pageWrites)")
@@ -88,7 +89,7 @@ struct PairingJITPlanTest {
         precondition(large.rounds.flatMap { $0.payloads.filter(isPageWrite).flatMap(pagesTouched) } == expected)
         for (index, round) in large.rounds.enumerated() {
             precondition(round.payloads.first == "vAttach;1a2b" && round.payloads.last == "D")
-            precondition(round.payloads.filter(isPageWrite).count <= MaxPS4PairingJITPlan.writesPerRound)
+            precondition(round.payloads.filter(isPageWrite).count <= MaxPS4PairingJITPlan.defaultWritesPerRound)
             precondition(round.stream.count < 48 * 1024, "round \(index): \(round.stream.count)")
             let publishes = round.payloads.contains { $0.hasPrefix("M100008") }
             precondition(publishes == (index == large.rounds.count - 1))
@@ -144,67 +145,33 @@ struct PairingJITPlanTest {
         publication[4] = "E09"
         precondition(publishing.evaluate(publication) == .writeRefused(index: 4, reply: "E09"))
 
-        // One debugserver connection for every round: a single vAttach and D,
-        // `c` after the first round only; later rounds are sent while MaxPS4
-        // runs, attached, with no interrupt byte and no stop to wait for.
-        precondition(!plan.singleConnection && plan.sessions == 2)
-        guard let single = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce, regions: regions,
-                                                sizes: small, hostPageSize: 16384, singleConnection: true) else {
-            preconditionFailure("valid single-connection plan refused")
-        }
-        precondition(single.singleConnection && single.sessions == 1 && single.rounds.count == 2)
-        precondition(single.pages == plan.pages && single.pageWrites == plan.pageWrites, "\(single.pageWrites)")
-        let opening = single.rounds[0], closing = single.rounds[1]
-        precondition(!opening.running && opening.resumes)
-        precondition(opening.payloads.first == "vAttach;1a2b" && opening.payloads.last == "c")
-        precondition(opening.payloads.filter { $0 == "D" || $0.hasPrefix("vAttach") }.count == 1)
-        precondition(opening.expectedReplies == opening.payloads.count - 1)
-        precondition(String(decoding: opening.stream, as: UTF8.self).hasPrefix("$vAttach;1a2b#"))
-        precondition(String(decoding: opening.stream, as: UTF8.self).hasSuffix("$c#63"))
-        precondition(closing.running && !closing.resumes)
-        precondition(closing.payloads == ["M303ffbfff,2:6969", "M400000000,1:69", mailboxWrite, nonceWrite, "D"],
-                     "\(closing.payloads)")
-        // No interrupt byte anywhere: the stream is plain packets.
-        precondition(closing.stream.first == UInt8(ascii: "$") && !closing.stream.contains(0x03))
-        precondition(closing.expectedReplies == closing.payloads.count)
-        // Every page still written exactly once, in the same order.
-        precondition(single.rounds.flatMap { $0.payloads.filter(isPageWrite) } == plan.rounds.flatMap { $0.payloads.filter(isPageWrite) })
-        // Replies: the attach stop, then one OK per write; `c` has none.
-        let opened = ["T11thread:1a2b;"] + Array(repeating: "OK", count: opening.expectedReplies - 1)
-        precondition(opening.evaluate(opened) == .activated)
-        var openingRefused = opened; openingRefused[opened.count - 1] = "E08"
-        precondition(opening.evaluate(openingRefused) == .writeRefused(index: opening.payloads.count - 2, reply: "E08"))
-        // A running round: one OK per write and for D, no stop reply.
-        let closed = Array(repeating: "OK", count: closing.payloads.count)
-        precondition(closing.evaluate(closed) == .activated)
-        var withStop = closed; withStop[0] = "T11"
-        precondition(closing.evaluate(withStop) == .writeRefused(index: 0, reply: "T11"))
-        var nonceRefused = closed; nonceRefused[3] = "E09"
-        precondition(closing.evaluate(nonceRefused) == .writeRefused(index: 3, reply: "E09"))
-        var lastDetach = closed; lastDetach[lastDetach.count - 1] = "E10"
-        precondition(closing.evaluate(lastDetach) == .detachFailed("E10"))
-        precondition(closing.evaluate(Array(closed.dropLast())) == .replyCount(expected: closing.expectedReplies, received: closing.expectedReplies - 1))
-        // The real 512 MiB cache: 9 rounds, still one connection; only the
-        // first resumes with `c`, the middle ones end with their last write.
-        let fullSingle = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
-                                              sizes: full, hostPageSize: 16384, singleConnection: true)!
-        precondition(fullSingle.rounds.count == 9 && fullSingle.sessions == 1)
-        precondition(fullSingle.rounds.dropFirst().allSatisfy { $0.running } && !fullSingle.rounds[0].running)
-        precondition(fullSingle.rounds.filter { $0.resumes }.count == 1 && fullSingle.rounds[0].resumes)
-        precondition(fullSingle.rounds.dropFirst().dropLast().allSatisfy { $0.payloads.allSatisfy(isPageWrite) })
-        precondition(fullSingle.rounds.flatMap { $0.payloads }.filter { $0 == "D" || $0 == "c" || $0.hasPrefix("vAttach") }
-                     == ["vAttach;7", "c", "D"])
-        precondition(fullSingle.rounds.allSatisfy { $0.stream.count < 48 * 1024 })
-        // A plan that fits in one round attaches and detaches as before.
-        let oneRound = MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions,
-                                            sizes: [16384, 65536, 16384], hostPageSize: 16384, singleConnection: true)!
-        precondition(oneRound.rounds.count == 1 && !oneRound.rounds[0].running && oneRound.rounds[0].payloads.last == "D")
-
         // A launch after an unfinished activation or check explains it.
         precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/9").contains("manche 3/9"))
         precondition(MaxPS4PairingJITMessage.interruptedCheck().contains("Vérifier l’activation"))
-        let fallback = MaxPS4PairingJITMessage.singleConnectionFallback(step: "manche 2/9 · connexion unique")
-        precondition(fallback.contains("manche 2/9") && fallback.contains("mode normal"))
+
+        // Larger rounds (developer setting): the same writes in fewer sessions.
+        let defaultWrites = large.rounds.flatMap { $0.payloads.filter(isPageWrite) }
+        for (size, count) in [(4096, 5), (8192, 3)] {
+            guard let bigger = MaxPS4PairingJITPlan(pid: 0x1a2b, mailbox: mailbox, nonce: nonce, regions: fullRegions,
+                                                   sizes: full, hostPageSize: 16384, writesPerRound: size) else {
+                preconditionFailure("\(size) writes per round refused")
+            }
+            precondition(bigger.writesPerRound == size && bigger.rounds.count == count, "\(size): \(bigger.rounds.count)")
+            precondition(bigger.rounds.flatMap { $0.payloads.filter(isPageWrite) } == defaultWrites)
+            precondition(bigger.pageWrites == large.pageWrites && bigger.expectedReplies == large.pageWrites + 2 + 2 * count)
+            for (index, round) in bigger.rounds.enumerated() {
+                precondition(round.payloads.first == "vAttach;1a2b" && round.payloads.last == "D")
+                precondition(round.payloads.filter(isPageWrite).count <= size)
+                let publishes = round.payloads.contains { $0.hasPrefix("M100008") }
+                precondition(publishes == (index == bigger.rounds.count - 1))
+            }
+        }
+        precondition(MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions, sizes: small,
+                                          hostPageSize: 16384, writesPerRound: 0) == nil)
+        precondition(MaxPS4PairingJITPlan(pid: 7, mailbox: mailbox, nonce: nonce, regions: regions, sizes: small,
+                                          hostPageSize: 16384, writesPerRound: 16385) == nil)
+        let fallback = MaxPS4PairingJITMessage.roundSizeFallback(step: "manche 2/3 · manches de 8192")
+        precondition(fallback.contains("manche 2/3") && fallback.contains("valeur par défaut"))
 
         // Messages for each connection stage.
         precondition(MaxPS4PairingJITMessage.vpnUnreachable(status: -61).contains("LocalDevVPN"))

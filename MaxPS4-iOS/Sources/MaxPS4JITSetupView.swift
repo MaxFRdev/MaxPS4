@@ -1,6 +1,28 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shown while the pairing-file activation runs: debugserver stops the whole
+/// app during each round (about a second), which otherwise looks like a bug.
+struct MaxPS4PairingProgressNotice: View {
+    @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().tint(.cyan)
+                Text("Activation du JIT…").font(.subheadline.weight(.semibold))
+                if let progress = auto.progress {
+                    Text(verbatim: "\(progress.done)/\(progress.total)")
+                        .font(.subheadline).monospacedDigit().foregroundStyle(.white.opacity(0.70))
+                }
+            }
+            Text("MaxPS4 se fige environ une seconde à chaque étape de l’activation : c’est normal. Attends « JIT prêt ».")
+                .font(.footnote).foregroundStyle(.white.opacity(0.70))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 // Verify preparation on the serial FEX queue, with a bounded native probe.
 // No interpreter fallback or developer test menus are part of this screen.
 // Also run by the automatic test launch (MaxPS4HomeView.autoLaunch).
@@ -49,7 +71,8 @@ struct MaxPS4JITSetupView: View {
     @State private var importing = false
     @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
     @AppStorage(MaxPS4PairingAutoActivation.enabledKey) private var autoActivation = true
-    @AppStorage(MaxPS4PairingActivation.singleConnectionKey) private var singleConnection = false
+    @AppStorage(MaxPS4PairingActivation.writesPerRoundKey) private var writesPerRound = MaxPS4PairingJITPlan.defaultWritesPerRound
+    @AppStorage("maxps4.developer") private var developer = false
     private var activating: Bool { auto.running }
 
     var body: some View {
@@ -76,11 +99,7 @@ struct MaxPS4JITSetupView: View {
                         }
                         .tint(.cyan)
                         if activating {
-                            ProgressView("Activation par pairing file…").tint(.cyan)
-                            if let progress = auto.progress {
-                                Text("Préparation de la mémoire JIT : \(progress.done)/\(progress.total)")
-                                    .font(.footnote).monospacedDigit().foregroundStyle(.white.opacity(0.70))
-                            }
+                            MaxPS4PairingProgressNotice()
                         }
                         if checking { ProgressView("Vérification de l’activation…").tint(.cyan) }
                         Button {
@@ -179,9 +198,18 @@ struct MaxPS4JITSetupView: View {
                 .accessibilityIdentifier("maxps4.activateJITPairing")
                 Toggle("Activer automatiquement au lancement", isOn: $autoActivation)
                     .font(.footnote).tint(.cyan)
-                Toggle("Une seule connexion debugserver (plus rapide, expérimental)", isOn: $singleConnection)
+                if developer {
+                    // Larger rounds: fewer debugserver sessions, faster if they
+                    // get through; a freeze resets this at the next launch.
+                    Picker("Taille des manches (test)", selection: $writesPerRound) {
+                        ForEach(MaxPS4PairingJITPlan.writesPerRoundChoices, id: \.self) { size in
+                            // 16,386 writes for the 512 MiB code cache.
+                            Text(verbatim: "\(size) · \((16386 + size - 1) / size) manches")
+                        }
+                    }
                     .font(.footnote).tint(.cyan)
                     .disabled(activating)
+                }
                 DisclosureGroup("Changer de pairing file") {
                     HStack {
                         Button("Remplacer le pairing file…") { importing = true }

@@ -100,44 +100,28 @@ in progress between them. After the check, the detail text gives the timings:
 tunnel, all rounds (average and slowest), each round's average split
 (debugserver connection, attached, close) and the JIT check.
 
-### Experimental: one debugserver connection for every round
+### Round size (developer setting)
 
 Each round costs about 0.9 s of debugserver connection, attach and detach, and
-only about 0.25 s of writes. With **Une seule connexion debugserver** on (JIT
-screen, off by default, key `maxps4.jit.pairingSingleConnection`), the rounds
-share one connection and one attach:
+only about 0.25 s of writes, so fewer rounds is what saves time. In developer
+mode, the JIT screen offers **Taille des manches (test)**: 2,048 writes per
+round (default, 9 rounds, ~43 KB each, works on iPhone), 4,096 (5 rounds,
+~86 KB) or 8,192 (3 rounds, ~172 KB). Key: `maxps4.jit.pairingWritesPerRound`.
 
-- the first round is `vAttach`, its writes, then `c` instead of `D`: MaxPS4
-  runs on, still attached, and reads the replies (the stop and one `OK` per
-  write; `c` has no reply of its own);
-- the later rounds are sent **while MaxPS4 runs**, still attached: their
-  writes need no stop, so MaxPS4 reads each `OK` as it comes and is never
-  stopped with packets left to send;
-- only the last round writes the mailbox and the nonce and ends with `D`,
-  which debugserver handles synchronously (it stops MaxPS4, then detaches).
+A round must be fully sent before `vAttach` stops MaxPS4. If a size is too
+large for that, MaxPS4 freezes. The activation step saved for the next launch
+is tagged ` · manches de <size>` when the size is not the default: when the
+next launch finds such an unfinished step, MaxPS4 resets the size to the
+default and activates at once (if automatic activation is on), with a note
+saying so. An unfinished activation at the default size still waits for the
+button, as before.
 
-The bridge keeps the connection in the session between rounds
-(`keep_connection`) and closes it after any failure, which makes debugserver
-detach. Expected: about 0.9 s once plus 9 rounds of writes, instead of
-9 × 1.1 s.
-
-**Why not interrupt between rounds:** the first version of this mode started
-each later round with the interrupt byte `0x03` and ended it with `c`. The
-interrupt is asynchronous: debugserver could handle the round's `c` before the
-stop had happened, then MaxPS4 stopped with no client left to resume it. On
-iPhone (Dec 19) the activation froze with this option and worked without it.
-
-To check on iPhone: that debugserver accepts memory writes while MaxPS4 runs
-(a refusal fails the activation with the write's reply, it does not freeze),
-the timings in the detail text, and that nothing else in MaxPS4 raises an
-exception while it runs attached between rounds (that would stop MaxPS4 with
-no client left to resume it).
-
-**If it freezes anyway:** the activation step saved for the next launch is
-tagged ` · connexion unique` while this mode runs. When the next launch finds
-such an unfinished step, MaxPS4 turns the option off and activates at once in
-the normal mode (if automatic activation is on), with a note saying so. An
-unfinished activation in the normal mode still waits for the button, as before.
+**Why not one debugserver connection for every round:** tried in #354 and
+#357, it does not work on iPhone. Stopping MaxPS4 between rounds with the
+interrupt byte (`0x03`) and resuming it with `c` in the same stream froze
+MaxPS4: the interrupt is asynchronous, so `c` could arrive before the stop.
+Sending the later rounds while MaxPS4 runs, attached, hung at round 2: debugserver
+does not answer memory writes while the process runs. Removed.
 
 ## Using it
 

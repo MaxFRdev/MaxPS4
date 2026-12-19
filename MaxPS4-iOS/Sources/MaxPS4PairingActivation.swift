@@ -12,10 +12,14 @@ enum MaxPS4PairingActivation {
         let detail: String
     }
 
-    /// Experimental: every round shares one debugserver connection and one
-    /// attach (MaxPS4 runs, attached, between rounds) instead of a session each.
-    /// Off by default until validated on iPhone.
-    static let singleConnectionKey = "maxps4.jit.pairingSingleConnection"
+    /// Developer setting: page writes per debugserver session (see
+    /// MaxPS4PairingJITPlan.writesPerRoundChoices). Unset or unknown: the default.
+    static let writesPerRoundKey = "maxps4.jit.pairingWritesPerRound"
+
+    static var writesPerRound: Int {
+        let value = UserDefaults.standard.integer(forKey: writesPerRoundKey)
+        return MaxPS4PairingJITPlan.writesPerRoundChoices.contains(value) ? value : MaxPS4PairingJITPlan.defaultWritesPerRound
+    }
 
     static var isAvailable: Bool {
 #if MAXPS4_FEX_APP
@@ -72,7 +76,7 @@ enum MaxPS4PairingActivation {
         }
         guard let plan = MaxPS4PairingJITPlan(pid: getpid(), mailbox: mailbox, nonce: nonce,
                                              regions: reserved, sizes: sizes, hostPageSize: page,
-                                             singleConnection: UserDefaults.standard.bool(forKey: singleConnectionKey)) else {
+                                             writesPerRound: writesPerRound) else {
             _ = maxps4_jit_self_abort(nonce, EINVAL)
             return Result(succeeded: false, message: String(localized: "Demande JIT invalide : activation refusée.", bundle: .maxps4), detail: "")
         }
@@ -104,13 +108,8 @@ enum MaxPS4PairingActivation {
         // Per-round split from the bridge: connection + no-ack, attached, close.
         var timings: [UInt64] = [0, 0, 0]
         var split: [UInt64] = [0, 0, 0]
-        // One debugserver session per round, or one for all of them with
-        // singleConnection; only the last round publishes the mailbox.
-        let connections = plan.sessions
+        // One debugserver session per round; only the last publishes the mailbox.
         for (index, round) in plan.rounds.enumerated() {
-            // Single connection: every round but the last keeps the connection
-            // for the next one; the bridge closes it after any failure.
-            let keep: Int32 = plan.singleConnection && index < plan.rounds.count - 1 ? 1 : 0
             progress?(index + 1, plan.rounds.count)
             let position = "Manche \(index + 1)/\(plan.rounds.count)"
             let roundStarted = DispatchTime.now().uptimeNanoseconds
@@ -120,7 +119,7 @@ enum MaxPS4PairingActivation {
                     timings.withUnsafeMutableBufferPointer { measured in
                         maxps4_pairing_session_round(
                             session, streamBytes.bindMemory(to: UInt8.self).baseAddress, streamBytes.count,
-                            UInt32(round.expectedReplies), out.baseAddress, out.count, &stage, measured.baseAddress, keep)
+                            UInt32(round.expectedReplies), out.baseAddress, out.count, &stage, measured.baseAddress)
                     }
                 }
             }
@@ -140,7 +139,7 @@ enum MaxPS4PairingActivation {
                 let published = index == plan.rounds.count - 1
                 if case .detachFailed = outcome, published {} else { _ = maxps4_jit_self_abort(nonce, EACCES) }
                 return Result(succeeded: false, message: failure,
-                              detail: "\(route)\n\(position)\(plan.singleConnection ? " (connexion unique)" : ""), après \(seconds(since: started))\nRéponse d’attachement : \(replies.first ?? "")")
+                              detail: "\(route)\n\(position), après \(seconds(since: started))\nRéponse d’attachement : \(replies.first ?? "")")
             }
         }
         let roundsTotal = Double(DispatchTime.now().uptimeNanoseconds - roundsStarted) / 1e9
@@ -152,7 +151,7 @@ enum MaxPS4PairingActivation {
         let total = seconds(since: started)
         return Result(succeeded: true,
                       message: String(localized: "Mémoire JIT préparée par debugserver. Vérification du JIT…", bundle: .maxps4),
-                      detail: "\(route)\n\(plan.rounds.count) manches, \(connections) connexion(s) debugserver\(plan.singleConnection ? " (connexion unique)" : ""), \(plan.pages) pages préparées en \(plan.pageWrites) écritures, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).\nDurée \(total) : tunnel \(tunnel), \(timing).")
+                      detail: "\(route)\n\(plan.rounds.count) sessions debugserver (\(plan.writesPerRound) écritures au plus par session), \(plan.pages) pages préparées en \(plan.pageWrites) écritures, \(plan.expectedReplies) commandes acceptées (processus \(getpid())).\nDurée \(total) : tunnel \(tunnel), \(timing).")
 #else
         return Result(succeeded: false, message: String(localized: "Cette configuration ne contient pas le fournisseur FEXCore.", bundle: .maxps4), detail: "")
 #endif
