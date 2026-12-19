@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 import UIKit
 
 private enum MaxPS4Tab: Hashable { case home, games, settings }
-private struct MaxPS4PlayingFolder: Identifiable { let id = UUID(); let url: URL }
+private struct MaxPS4PlayingFolder: Identifiable { let id = UUID(); let url: URL; var autoStart = false }
 
 struct MaxPS4HomeView: View {
     @EnvironmentObject private var emulator: MaxPS4Emulator
@@ -44,8 +44,14 @@ struct MaxPS4HomeView: View {
     // Automatic test runs (scripts/maxps4-autotest.py): a game asked for by
     // Documents/MaxPS4-autolaunch.txt (its TITLE_ID, or "recent"), the
     // -MaxPS4AutoLaunch argument or MAXPS4_AUTOLAUNCH starts by itself, once
-    // the JIT is active; MaxPS4 asks StikDebug for it first when it is not.
+    // the JIT is active. With a pairing file, it waits for the activation at
+    // launch and its check, nobody touching the iPhone; without one, MaxPS4
+    // asks StikDebug first. Either way the game then starts whatever the
+    // outcome (the report says why the JIT is missing).
     @State private var autoLaunchTitle: String?
+    @State private var autoLaunchChecked = false
+    @State private var autoLaunchActivated = false
+    @ObservedObject private var pairingAuto = MaxPS4PairingAutoActivation.shared
     private func autoLaunch(afterActivation: Bool) {
         if autoLaunchTitle == nil, !afterActivation { autoLaunchTitle = MaxPS4AutoLaunch.consume() }
         guard let title = autoLaunchTitle, playingFolder == nil else { return }
@@ -55,14 +61,47 @@ struct MaxPS4HomeView: View {
         guard let game else { message = "Lancement automatique : jeu \(title) introuvable"; autoLaunchTitle = nil; return }
 #if MAXPS4_FEX_APP
         if maxps4_jit_state() != 2 {
-            // Asked once; after StikDebug, launched whatever its outcome (the
-            // report then says why the JIT is missing).
-            if !afterActivation { message = MaxPS4StikActivation.begin { message = $0 }; return }
-            _ = MaxPS4StikActivation.confirmation()
+            if MaxPS4PairingAutoActivation.configured {
+                let auto = MaxPS4PairingAutoActivation.shared
+                auto.startAtLaunch() // once per process: nothing if it already ran
+                // The launch activation can decline (one interrupted earlier, e.g.
+                // MaxPS4 killed during it): a test launch, asked for once, runs
+                // it itself, once, rather than starting the game without a JIT.
+                if !auto.running, maxps4_jit_state() == 0, !autoLaunchActivated {
+                    autoLaunchActivated = true
+                    auto.run()
+                }
+                // Goes on from .onChange(of: pairingAuto.running). No alert
+                // meanwhile: the game's cover cannot open over one.
+                if auto.running { return }
+                // Prepared by the activation: the same check as the JIT screen's.
+                if maxps4_jit_state() == 1, maxps4_jit_confirmation() == 1, !autoLaunchChecked {
+                    autoLaunchChecked = true
+                    MaxPS4FEXMetalExecution.queue.async {
+                        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.checkKey, "vérification")
+                        _ = MaxPS4JITReadiness.check()
+                        MaxPS4JITInterruption.end(MaxPS4JITInterruption.checkKey)
+                        DispatchQueue.main.async { autoLaunch(afterActivation: true) }
+                    }
+                    return
+                }
+            } else {
+                // Asked once; after StikDebug, launched whatever its outcome.
+                if !afterActivation { message = MaxPS4StikActivation.begin { message = $0 }; return }
+                _ = MaxPS4StikActivation.confirmation()
+            }
         }
 #endif
         autoLaunchTitle = nil
-        playingFolder = MaxPS4PlayingFolder(url: game)
+        // An alert up (a closure report's, StikDebug's) keeps the cover from
+        // opening and leaves the home screen stuck, Jouer included: close it,
+        // then open the game once it is gone.
+        message = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { playingFolder = MaxPS4PlayingFolder(url: game, autoStart: true) }
+    }
+    // Kept out of body: inline, the closure made body too long to type-check.
+    private func gameScreen(_ folder: MaxPS4PlayingFolder) -> some View {
+        MaxPS4GameView(directory: folder.url, autoStart: folder.autoStart)
     }
     private var libraryEmpty: Bool { emulator.games.isEmpty && folders.folders.isEmpty && folders.local.isEmpty }
     private var libraryCount: Int { folders.local.count + folders.folders.count + emulator.games.count }
@@ -106,7 +145,7 @@ struct MaxPS4HomeView: View {
         tabs
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showingGameDirectory) { MaxPS4GameDirectoryView() }
-        .fullScreenCover(item: $playingFolder) { MaxPS4GameView(directory: $0.url) }
+        .fullScreenCover(item: $playingFolder, content: gameScreen)
         .sheet(item: $detailsFolder) { folder in
             MaxPS4GameDetailsView(url: folder.url) {
                 // Once the sheet is gone: a cover cannot open over it.
@@ -121,6 +160,10 @@ struct MaxPS4HomeView: View {
             autoLaunch(afterActivation: true)
         }
         .task { autoLaunch(afterActivation: false) }
+        // The pairing activation at launch ended: an automatic launch waiting for it goes on.
+        .onChange(of: pairingAuto.running) { _, running in
+            if !running { autoLaunch(afterActivation: true) }
+        }
         .sheet(isPresented: $showingJIT) { MaxPS4JITSetupView() }
         .sheet(item: $selectedGameDetails, onDismiss: {
             selectedTitleInfo = nil

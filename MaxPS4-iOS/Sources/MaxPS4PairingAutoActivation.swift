@@ -43,6 +43,12 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
         UserDefaults.standard.object(forKey: enabledKey) as? Bool ?? true
     }
 
+    /// A pairing file is imported and the option is on: launches activate the
+    /// JIT by themselves (the automatic test launch waits for it).
+    static var configured: Bool {
+        isEnabled && MaxPS4PairingActivation.isAvailable && MaxPS4PairingFileStore.standard.load() != nil
+    }
+
     /// Once per process, at launch. Silent when there is nothing to do.
     @MainActor func startAtLaunch() {
         guard !attempted else { return }
@@ -56,8 +62,7 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
                 detail: "Activation précédente interrompue : \(step)")
             return
         }
-        guard Self.isEnabled, MaxPS4PairingActivation.isAvailable,
-              MaxPS4PairingFileStore.standard.load() != nil else { return }
+        guard Self.configured else { return }
 #if MAXPS4_FEX_APP
         guard maxps4_jit_state() == 0 else { return } // Already requested or ready.
 #endif
