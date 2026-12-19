@@ -16,6 +16,8 @@ on:
       - 'scripts/test-ps4-fex-linked.sh'
       - 'scripts/run-bounded.py'
       - 'scripts/test-run-bounded.py'
+      - 'scripts/maxps4-autotest.py'
+      - 'scripts/test-maxps4-autotest.py'
       - 'cmake/FEXCoreLinkedTests.cmake'
       - '.github/workflows/ps4-system-services.yml'
   push:
@@ -35,6 +37,8 @@ on:
       - 'scripts/test-ps4-fex-linked.sh'
       - 'scripts/run-bounded.py'
       - 'scripts/test-run-bounded.py'
+      - 'scripts/maxps4-autotest.py'
+      - 'scripts/test-maxps4-autotest.py'
       - 'cmake/FEXCoreLinkedTests.cmake'
       - '.github/workflows/ps4-system-services.yml'
   workflow_dispatch:
@@ -53,6 +57,7 @@ jobs:
         with:
           python-version: '3.12'
       - run: python scripts/test-run-bounded.py -v
+      - run: python scripts/test-maxps4-autotest.py -v
   linked-fex:
     strategy:
       matrix:

@@ -188,6 +188,7 @@ Contributions are welcome through [Issues](https://github.com/MaxFRdev/MaxPS4/is
 - [Orbis runtime foundation](docs/orbis-runtime-foundation.md)
 - [Orbis/SCE ELF and PRX analysis](docs/orbis-sce-prx-analysis.md)
 - [FEXCore IPA for SideStore](docs/fexcore-app-sidestore.md)
+- [Automatic tests on iPhone, from a computer over USB](docs/iphone-autotest.md)
 
 ---
 *Last updated: December 19, 2026 (tracking experimental work).*
