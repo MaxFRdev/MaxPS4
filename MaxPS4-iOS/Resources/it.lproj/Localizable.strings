@@ -223,6 +223,8 @@
 "Changer de pairing file" = "Cambia file di abbinamento";
 "Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations." = "Importa il tuo file di abbinamento una sola volta: MaxPS4 lo conserva per le prossime attivazioni.";
 "Activer automatiquement au lancement" = "Attiva automaticamente all’avvio";
+"Activation du JIT…" = "Attivazione del JIT…";
+"MaxPS4 se fige environ une seconde à chaque étape de l’activation : c’est normal. Attends « JIT prêt »." = "MaxPS4 si blocca per circa un secondo a ogni passaggio dell’attivazione: è normale. Attendi «JIT pronto».";
 "Taille des manches (test)" = "Dimensione dei turni (test)";
 "Activation automatique en cours…" = "Attivazione automatica in corso…";
 "Copier" = "Copia";

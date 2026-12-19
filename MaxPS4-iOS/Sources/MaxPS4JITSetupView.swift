@@ -1,6 +1,28 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Shown while the pairing-file activation runs: debugserver stops the whole
+/// app during each round (about a second), which otherwise looks like a bug.
+struct MaxPS4PairingProgressNotice: View {
+    @ObservedObject private var auto = MaxPS4PairingAutoActivation.shared
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                ProgressView().tint(.cyan)
+                Text("Activation du JIT…").font(.subheadline.weight(.semibold))
+                if let progress = auto.progress {
+                    Text(verbatim: "\(progress.done)/\(progress.total)")
+                        .font(.subheadline).monospacedDigit().foregroundStyle(.white.opacity(0.70))
+                }
+            }
+            Text("MaxPS4 se fige environ une seconde à chaque étape de l’activation : c’est normal. Attends « JIT prêt ».")
+                .font(.footnote).foregroundStyle(.white.opacity(0.70))
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 // Verify preparation on the serial FEX queue, with a bounded native probe.
 // No interpreter fallback or developer test menus are part of this screen.
 // Also run by the automatic test launch (MaxPS4HomeView.autoLaunch).
@@ -77,11 +99,7 @@ struct MaxPS4JITSetupView: View {
                         }
                         .tint(.cyan)
                         if activating {
-                            ProgressView("Activation par pairing file…").tint(.cyan)
-                            if let progress = auto.progress {
-                                Text("Préparation de la mémoire JIT : \(progress.done)/\(progress.total)")
-                                    .font(.footnote).monospacedDigit().foregroundStyle(.white.opacity(0.70))
-                            }
+                            MaxPS4PairingProgressNotice()
                         }
                         if checking { ProgressView("Vérification de l’activation…").tint(.cyan) }
                         Button {

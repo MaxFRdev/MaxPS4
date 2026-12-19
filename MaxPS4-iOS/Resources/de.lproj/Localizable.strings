@@ -223,6 +223,8 @@
 "Changer de pairing file" = "Pairing-Datei wechseln";
 "Importe ton pairing file une seule fois : MaxPS4 le garde pour les prochaines activations." = "Importiere deine Pairing-Datei nur einmal: MaxPS4 behält sie für die nächsten Aktivierungen.";
 "Activer automatiquement au lancement" = "Beim Start automatisch aktivieren";
+"Activation du JIT…" = "JIT wird aktiviert…";
+"MaxPS4 se fige environ une seconde à chaque étape de l’activation : c’est normal. Attends « JIT prêt »." = "MaxPS4 friert bei jedem Schritt der Aktivierung etwa eine Sekunde ein: Das ist normal. Warte auf „JIT bereit“.";
 "Taille des manches (test)" = "Rundengröße (Test)";
 "Activation automatique en cours…" = "Automatische Aktivierung läuft…";
 "Copier" = "Kopieren";
