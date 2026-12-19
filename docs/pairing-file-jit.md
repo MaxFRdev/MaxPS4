@@ -133,6 +133,12 @@ the timings in the detail text, and that nothing else in MaxPS4 raises an
 exception while it runs attached between rounds (that would stop MaxPS4 with
 no client left to resume it).
 
+**If it freezes anyway:** the activation step saved for the next launch is
+tagged ` · connexion unique` while this mode runs. When the next launch finds
+such an unfinished step, MaxPS4 turns the option off and activates at once in
+the normal mode (if automatic activation is on), with a note saying so. An
+unfinished activation in the normal mode still waits for the button, as before.
+
 ## Using it
 
 1. In SideStore, make sure the pairing file works (SideStore refreshes apps).

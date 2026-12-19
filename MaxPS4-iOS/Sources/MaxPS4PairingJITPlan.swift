@@ -218,6 +218,12 @@ enum MaxPS4PairingJITMessage {
         "La dernière activation par pairing file ne s’est pas terminée (\(step)) : MaxPS4 s’est fermé ou figé pendant l’activation. L’activation automatique est suspendue pour ce lancement. Appuie sur « Activer avec le pairing file » pour réessayer, ou utilise StikDebug."
     }
 
+    /// The previous launch froze in the single-connection mode: the option is
+    /// now off and the activation runs again in the normal mode.
+    static func singleConnectionFallback(step: String) -> String {
+        "La dernière activation avec « Une seule connexion debugserver » ne s’est pas terminée (\(step)). L’option est désactivée et l’activation reprend en mode normal."
+    }
+
     /// The previous launch's JIT check never returned: MaxPS4 closed during it.
     static func interruptedCheck() -> String {
         "La dernière vérification du JIT a fermé MaxPS4, elle n’est donc pas relancée toute seule. Appuie sur « Vérifier l’activation » pour réessayer. Si MaxPS4 se ferme encore, envoie le rapport de plantage : Réglages › Confidentialité et sécurité › Analyse et améliorations › Données d’analyse, fichier qui commence par MaxPS4."

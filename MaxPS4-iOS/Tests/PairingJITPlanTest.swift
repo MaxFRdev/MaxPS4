@@ -203,6 +203,8 @@ struct PairingJITPlanTest {
         // A launch after an unfinished activation or check explains it.
         precondition(MaxPS4PairingJITMessage.interruptedActivation(step: "manche 3/9").contains("manche 3/9"))
         precondition(MaxPS4PairingJITMessage.interruptedCheck().contains("Vérifier l’activation"))
+        let fallback = MaxPS4PairingJITMessage.singleConnectionFallback(step: "manche 2/9 · connexion unique")
+        precondition(fallback.contains("manche 2/9") && fallback.contains("mode normal"))
 
         // Messages for each connection stage.
         precondition(MaxPS4PairingJITMessage.vpnUnreachable(status: -61).contains("LocalDevVPN"))

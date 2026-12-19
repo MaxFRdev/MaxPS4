@@ -11,6 +11,15 @@ enum MaxPS4JITInterruption {
     static let checkKey = "maxps4.jit.checkInProgress"
 
     static func begin(_ key: String, _ step: String) { UserDefaults.standard.set(step, forKey: key) }
+
+    /// Appended to the activation step while the single-connection mode runs,
+    /// so the next launch knows which mode left MaxPS4 frozen.
+    static let singleConnectionTag = " · connexion unique"
+
+    /// `step`, tagged when the single-connection option is on.
+    static func activationStep(_ step: String) -> String {
+        UserDefaults.standard.bool(forKey: MaxPS4PairingActivation.singleConnectionKey) ? step + singleConnectionTag : step
+    }
     static func end(_ key: String) { UserDefaults.standard.removeObject(forKey: key) }
 
     /// The step a previous launch left unfinished, once; the mark is cleared.
@@ -37,6 +46,8 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
     /// The JIT check of the previous launch never returned (MaxPS4 closed).
     @Published private(set) var interruptedCheck: String?
     private var attempted = false
+    /// Shown before the next activation's result (single-connection fallback).
+    private var pendingNotice: String?
 
     /// On by default; the JIT screen has the switch.
     static var isEnabled: Bool {
@@ -57,6 +68,23 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
         // The previous activation never returned: MaxPS4 crashed, froze or was
         // closed during it. Retrying by itself could do it again at every launch.
         if let step = MaxPS4JITInterruption.take(MaxPS4JITInterruption.activationKey) {
+            // Frozen in the experimental single-connection mode: turn it off
+            // and activate at once in the normal mode, which works.
+            if step.hasSuffix(MaxPS4JITInterruption.singleConnectionTag) {
+                UserDefaults.standard.set(false, forKey: MaxPS4PairingActivation.singleConnectionKey)
+                let notice = MaxPS4PairingJITMessage.singleConnectionFallback(step: step)
+                guard Self.configured else {
+                    lastResult = MaxPS4PairingActivation.Result(succeeded: false, message: notice,
+                                                                detail: "Activation précédente interrompue : \(step)")
+                    return
+                }
+#if MAXPS4_FEX_APP
+                guard maxps4_jit_state() == 0 else { return }
+#endif
+                pendingNotice = notice
+                run()
+                return
+            }
             lastResult = MaxPS4PairingActivation.Result(
                 succeeded: false, message: MaxPS4PairingJITMessage.interruptedActivation(step: step),
                 detail: "Activation précédente interrompue : \(step)")
@@ -77,12 +105,13 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
         guard !running else { return }
         running = true
         progress = nil
-        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey, "connexion")
+        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey, MaxPS4JITInterruption.activationStep("connexion"))
         Task {
             let result = await withCheckedContinuation { continuation in
                 DispatchQueue.global(qos: .userInitiated).async {
                     let result = MaxPS4PairingActivation.run { done, total in
-                        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey, "manche \(done)/\(total)")
+                        MaxPS4JITInterruption.begin(MaxPS4JITInterruption.activationKey,
+                                                    MaxPS4JITInterruption.activationStep("manche \(done)/\(total)"))
                         DispatchQueue.main.async { self.progress = (done, total) }
                     }
                     MaxPS4JITInterruption.end(MaxPS4JITInterruption.activationKey)
@@ -91,7 +120,13 @@ final class MaxPS4PairingAutoActivation: ObservableObject {
             }
             running = false
             progress = nil
-            lastResult = result
+            if let notice = pendingNotice {
+                pendingNotice = nil
+                lastResult = MaxPS4PairingActivation.Result(succeeded: result.succeeded,
+                                                            message: notice + "\n" + result.message, detail: result.detail)
+            } else {
+                lastResult = result
+            }
             completion?(result)
         }
     }
