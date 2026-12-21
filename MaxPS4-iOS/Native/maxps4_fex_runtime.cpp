@@ -3777,6 +3777,10 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
     // which value it waits for.
     if (const auto* guest = engine->probe.memory) {
         unsigned shown = 0;
+        // One thread per loop: a pool of idle workers shares one return
+        // address and would otherwise fill the report before the thread
+        // that matters (Sleeping Dogs' five task workers hid its render thread).
+        std::array<uint64_t, 8> loops {};
         auto hex = [](const uint8_t* bytes, size_t n) {
             std::string text; char item[4];
             for (size_t i = 0; i < n; ++i) { std::snprintf(item, sizeof item, "%02x", bytes[i]); text += item; }
@@ -3784,9 +3788,11 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
         };
         for (const auto& a : engine->probe.activity) {
             const uint64_t thread = a.thread.load();
-            if (!thread || shown >= 4 || a.service.load() != uint32_t(maxps4::PS4KernelService::usleep) ||
+            if (!thread || shown >= loops.size() || a.service.load() != uint32_t(maxps4::PS4KernelService::usleep) ||
                 a.returned.load() < 10000) continue;
-            ++shown;
+            const uint64_t loop = a.caller.load();
+            if (std::find(loops.begin(), loops.begin() + shown, loop) != loops.begin() + shown) continue;
+            loops[shown++] = loop;
             uint64_t regs[7];
             for (size_t k = 0; k < 7; ++k) regs[k] = a.spin_registers[k].load(std::memory_order_relaxed);
             const uint64_t caller = a.caller.load();
