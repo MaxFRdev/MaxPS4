@@ -4,6 +4,8 @@ name: MaxPS4 parallel engine smoke checks
 on:
   workflow_dispatch:
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "MaxPS4-iOS/**"
       - ".github/workflows/parallel-engine-checks.yml"
@@ -16,9 +18,15 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   elf-cpu-memory:
     name: Bounded ELF CPU admission and real guest memory
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 5
     steps:
@@ -44,6 +52,7 @@ jobs:
 
   fex-metal-state:
     name: FEX Metal coordinate and touch isolation tests
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +69,7 @@ jobs:
 
   cpu-native-abi:
     name: CPU native ABI (iOS ARM64)
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 12
     steps:
@@ -86,6 +96,7 @@ jobs:
 
   jit-bridge:
     name: ARM64 engine bridge compilation
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 12
     steps:
@@ -125,6 +136,7 @@ jobs:
 
   ios-frontend:
     name: iOS frontend Swift typecheck
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 12
     steps:

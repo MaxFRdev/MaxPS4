@@ -1,6 +1,8 @@
 name: Local multiplayer controller slots
 on:
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'MaxPS4-iOS/Sources/MaxPS4ControllerSlots.swift'
       - 'MaxPS4-iOS/Tests/ControllerSlotsTest.swift'
@@ -8,11 +10,17 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   slots:
     # macos-14 is refused ("macos-14-arm64-us-default is not supported"): every
     # run was cancelled within seconds, with no runner. macos-latest is the
     # label the PS4 system services macOS job runs on.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 10
     steps:

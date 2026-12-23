@@ -1,6 +1,8 @@
 name: PM4 type-3 decoder checks
 on:
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'MaxPS4-iOS/Native/PM4*'
       - 'MaxPS4-iOS/Native/GCN*'
@@ -18,6 +20,11 @@ on:
       - 'MaxPS4-iOS/project.yml'
       - '.github/workflows/pm4-decoder.yml'
   workflow_dispatch:
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   pm4:
     runs-on: ubuntu-latest
@@ -75,6 +82,7 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic -fsanitize=address,undefined -fno-omit-frame-pointer MaxPS4-iOS/Tests/GCNBC45Test.cpp -o /tmp/gcn-bc45-test
           /tmp/gcn-bc45-test
   metal-bridge:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

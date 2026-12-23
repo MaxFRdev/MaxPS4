@@ -1,6 +1,8 @@
 name: PS4 plaintext executable segment checks
 on:
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'MaxPS4-iOS/Native/PS4ExecutableImage.hpp'
       - 'MaxPS4-iOS/Native/PS4SELFBlockReport.hpp'
@@ -16,6 +18,11 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   segments:
     runs-on: ubuntu-latest
@@ -31,6 +38,7 @@ jobs:
           /tmp/ps4-self-report-test
           c++ -std=c++17 -Wall -Wextra -Werror -pedantic MaxPS4-iOS/Tools/ps4-self-inspect.cpp -o /tmp/ps4-self-inspect
   ios-compile:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
