@@ -12,6 +12,8 @@ on:
       - 'MaxPS4-iOS/Tests/*FEX*'
       - 'MaxPS4-iOS/Tests/PS4LinkedELFFixture.h'
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'scripts/*fexcore*'
       - 'scripts/run-bounded.py'
@@ -24,8 +26,14 @@ on:
       - 'MaxPS4-iOS/Tests/FEXDispatcherInitPatchTest.py'
 permissions:
   contents: read
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   complete-ios-link:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-latest
     timeout-minutes: 30
     strategy:

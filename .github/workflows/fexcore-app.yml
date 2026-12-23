@@ -6,6 +6,8 @@ on:
     # Keep the existing path filter only for pull requests.
     branches: ['main', 'codex/ps4-memory-translation-contract', 'integration/ps4-fex-orbis-pkg-validation']
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'MaxPS4-iOS/**'
       - 'scripts/*fexcore*'
@@ -15,8 +17,14 @@ on:
       - '.github/workflows/fexcore-app.yml'
 permissions:
   contents: read
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   application:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
     timeout-minutes: 50
     steps:
