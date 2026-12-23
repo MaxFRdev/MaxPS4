@@ -26,7 +26,8 @@ function(maxps4_linked_execution_tests)
   add_executable(maxps4-ps4-linked-test "${MAXPS4_ROOT}/MaxPS4-iOS/Tests/PS4FEXLinkedExecutionTest.cpp")
   target_compile_features(maxps4-ps4-linked-test PRIVATE cxx_std_23)
   target_link_libraries(maxps4-ps4-linked-test PRIVATE MaxPS4LinkedRuntime)
-  # Local diagnostic: how far a game directory boots. Not run by CI.
+  # Local diagnostic: how far a game directory boots (docs/boot-probe.md).
+  # CI builds it but cannot run it: that needs a game.
   add_executable(maxps4-boot-probe EXCLUDE_FROM_ALL "${MAXPS4_ROOT}/MaxPS4-iOS/Tools/ps4-boot-probe.cpp")
   target_compile_features(maxps4-boot-probe PRIVATE cxx_std_23)
   target_link_libraries(maxps4-boot-probe PRIVATE MaxPS4LinkedRuntime)
