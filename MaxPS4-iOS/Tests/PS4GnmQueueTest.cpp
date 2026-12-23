@@ -202,6 +202,16 @@ int main(int argc, char** argv) {
     auto get=[&](uint64_t at,size_t bytes) { uint8_t wire[8]{}; assert(memory.read(at,wire,bytes)); return ps4::get_le(wire,bytes); };
     assert(get(labels,4)==0x1234 && get(labels+8,8)==0x0123456789abcdefULL && get(labels+16,4)==0x55 && get(labels+24,4)==0x77);
     assert(get(labels+40,4)==0xfeed && get(labels+48,4)==0x55);
+    // Each retired label is recorded for the stop report, with its source.
+    {
+        maxps4::PS4GpuLabels::Entry e;
+        auto& recorded=maxps4::gpu_labels();
+        assert(recorded.find(labels,4,e) && e.value==0x1234 && e.source==maxps4::PS4GpuLabels::eop);
+        assert(recorded.find(labels+8,8,e) && e.value==0x0123456789abcdefULL && e.source==maxps4::PS4GpuLabels::release_mem);
+        assert(recorded.find(labels+16,4,e) && e.source==maxps4::PS4GpuLabels::write_data);
+        assert(recorded.find(labels+24,4,e) && e.value==0x77 && e.source==maxps4::PS4GpuLabels::eos);
+        assert(recorded.find(labels+48,4,e) && e.value==0x55 && e.source==maxps4::PS4GpuLabels::copy_data);
+    }
     assert(queue.snapshot(info,nullptr,0)==-EAGAIN && queue.allowed()==1 && queue.done()==0 && queue.allowed()==1);
     // A flip needs the trailing 64-dword prepareFlip NOP; it reports its label.
     PS4GnmQueue::PreparedFlip flip;
