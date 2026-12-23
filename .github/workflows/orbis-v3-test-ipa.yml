@@ -19,7 +19,9 @@ concurrency:
 jobs:
   orbis-test-ipa:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-15
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4

@@ -27,7 +27,9 @@ jobs:
   elf-cpu-memory:
     name: Bounded ELF CPU admission and real guest memory
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -53,7 +55,9 @@ jobs:
   fex-metal-state:
     name: FEX Metal coordinate and touch isolation tests
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - name: Run position state tests without a JIT substitute
@@ -70,7 +74,9 @@ jobs:
   cpu-native-abi:
     name: CPU native ABI (iOS ARM64)
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -97,7 +103,9 @@ jobs:
   jit-bridge:
     name: ARM64 engine bridge compilation
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4
@@ -137,7 +145,9 @@ jobs:
   ios-frontend:
     name: iOS frontend Swift typecheck
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 12
     steps:
       - uses: actions/checkout@v4

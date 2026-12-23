@@ -34,7 +34,9 @@ concurrency:
 jobs:
   complete-ios-link:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-latest
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
