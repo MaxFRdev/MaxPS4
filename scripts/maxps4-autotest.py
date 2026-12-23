@@ -28,7 +28,7 @@ Windows: install Python from the Microsoft Store or `winget install -e --id
 Python.Python.3.12`, then use `py` for `python3`; run tunneld in a Terminal
 (administrator) and this script in a normal one:
     py -m pip install pymobiledevice3
-    py scripts\maxps4-autotest.py --title CUSA01004 --seconds 180
+    py scripts\\maxps4-autotest.py --title CUSA01004 --seconds 180
 If Windows refuses a pycryptodome module (error 0xe1), allow it in Windows
 Security's protection history, or turn Smart App Control off, then reinstall
 it: `py -m pip install --force-reinstall pycryptodome`.
@@ -192,6 +192,8 @@ async def test_game(afc, bundle, title, args, previous):
         await asyncio.sleep(5)
         new = sorted(name for name in await listing(afc) - before if name.endswith(".txt") and not name.endswith(LIVE_SUFFIX))
         for name in new:
+            # Each report is read and saved once, not at every look.
+            before.add(name)
             text = await read(afc, name)
             save(args.out, name, text)
             if "-fermeture-" in name:
@@ -199,6 +201,7 @@ async def test_game(afc, bundle, title, args, previous):
                 # left (a run stopped from outside): not a closure of this run.
                 ended = closure_time(name)
                 if ended is not None and ended < started - 5:
+                    print("  (closure of an earlier run, made at launch: not this run's)", flush=True)
                     continue
                 closure = text or ""
             elif name.startswith(title):
