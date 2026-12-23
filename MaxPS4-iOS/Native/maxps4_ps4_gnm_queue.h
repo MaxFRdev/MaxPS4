@@ -21,7 +21,7 @@ namespace maxps4 {
 // enqueued, never GPU or display completion.
 // Backend 2 (null, for the boot probe) draws nothing: it retires decodable
 // work at submission, applying only its synchronization packets (EOP/EOS/
-// RELEASE_MEM label writes and WRITE_DATA to memory) and counting the EOP
+// RELEASE_MEM label writes, WRITE_DATA and COPY_DATA to memory) and counting the EOP
 // interrupts they request. Waits (WAIT_REG_MEM) and constant buffers are
 // ignored.
 // Backend 3 (software, for the boot probe) is the null backend that also
@@ -281,7 +281,7 @@ private:
     // can write to guest memory or raise an interrupt at retirement.
     bool collect_retirement(const std::vector<uint32_t>& words) {
         return gpu::decodePM4Type3IntoIf(words.data(),words.size(),retire_packets_,[](const gpu::PM4Packet& packet) {
-            return packet.opcode==0x37 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
+            return packet.opcode==0x37 || packet.opcode==0x40 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
         })==gpu::PM4Error::none;
     }
     // Apply the stored packets' effects in order, after the consumer.
@@ -315,6 +315,10 @@ private:
                 if (dst==1 || dst==2 || dst==5)
                     for (size_t i=3;ok && i<n;++i) ok=store((p[1]|uint64_t(p[2])<<32)+4*(i-3),p[i],4);
             }
+            else if (packet.opcode==0x40) // COPY_DATA into memory (a label or counter)
+                ok=gpu::PM4DrawCollector::copyData(p,n,
+                    [this](uint64_t a, void* d, size_t b) { return memory_.read(a,d,b); },
+                    [this](uint64_t a, const void* d, size_t b) { return memory_.write(a,d,b); })>=0;
             if (!ok) return -1;
         }
         return interrupts;
