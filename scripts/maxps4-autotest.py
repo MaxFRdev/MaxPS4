@@ -24,6 +24,15 @@ and trusted, Developer Mode on. On iOS 17+, start the tunnel daemon first and
 leave it running (Linux/macOS: sudo; Windows: an administrator terminal):
     sudo python3 -m pymobiledevice3 remote tunneld
 
+Windows: install Python from the Microsoft Store or `winget install -e --id
+Python.Python.3.12`, then use `py` for `python3`; run tunneld in a Terminal
+(administrator) and this script in a normal one:
+    py -m pip install pymobiledevice3
+    py scripts\maxps4-autotest.py --title CUSA01004 --seconds 180
+If Windows refuses a pycryptodome module (error 0xe1), allow it in Windows
+Security's protection history, or turn Smart App Control off, then reinstall
+it: `py -m pip install --force-reinstall pycryptodome`.
+
 Installing: an IPA must be signed for this iPhone. --sign uses zsign with the
 user's own certificate (.p12) and provisioning profile; otherwise install the
 IPA with SideStore first and run without --ipa.
@@ -44,6 +53,9 @@ import tempfile
 import time
 
 AUTOLAUNCH = "/Documents/MaxPS4-autolaunch.txt"
+# Written before this script stops MaxPS4: the closure report MaxPS4 makes
+# from the run it interrupted then says so, instead of blaming iOS.
+STOPPED = "/Documents/MaxPS4-autotest-stopped.txt"
 REPORTS = "/Documents/Rapports"
 LIVE_SUFFIX = "-en-cours.txt"
 
@@ -147,8 +159,16 @@ async def read(afc, name):
         return None
 
 
-def stop(bundle):
+async def mark_stop(afc):
+    try:
+        await afc.set_file_contents(STOPPED, time.strftime("%Y-%m-%d %H:%M:%S\n").encode())
+    except Exception:
+        pass
+
+
+async def stop(afc, bundle):
     # Ends the run (and the game) so the next one starts fresh; best effort.
+    await mark_stop(afc)
     device_tool("developer", "dvt", "pkill", "--tunnel", "", "--bundle", bundle, check=False)
 
 
@@ -156,8 +176,14 @@ async def test_game(afc, bundle, title, args, previous):
     before = await listing(afc)
     live_name = f"{title}{LIVE_SUFFIX}"
     await afc.set_file_contents(AUTOLAUNCH, (title + "\n").encode())
-    # Started fresh: the request is read when the home screen appears.
-    device_tool("developer", "dvt", "launch", "--tunnel", "", "--kill-existing", bundle)
+    # Started fresh: the request is read when the home screen appears. A
+    # MaxPS4 still running is killed: its closure report says so.
+    await mark_stop(afc)
+    if device_tool("developer", "dvt", "launch", "--tunnel", "", "--kill-existing", bundle, check=False).returncode:
+        sys.exit("MaxPS4 could not be launched. On iOS 17 or later, the tunnel must be running in another "
+                 "terminal (Windows: an administrator terminal; Linux/macOS: sudo):\n"
+                 "    python3 -m pymobiledevice3 remote tunneld\n"
+                 "Developer Mode must be on and the iPhone unlocked.")
     started = time.time()
     deadline = started + args.seconds + args.startup
     brought_back = False
@@ -189,7 +215,7 @@ async def test_game(afc, bundle, title, args, previous):
             brought_back = True
             device_tool("developer", "dvt", "launch", "--tunnel", "", "--no-kill-existing", bundle, check=False)
     live = await read(afc, live_name)
-    stop(bundle)
+    await stop(afc, bundle)
     if live is not None:
         save(args.out, f"{title}-{time.strftime('%Y%m%d-%H%M%S')}-autotest.txt", live)
     # Kept here: left on the iPhone, MaxPS4 would turn it into a closure
