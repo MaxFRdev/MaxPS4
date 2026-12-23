@@ -84,8 +84,13 @@ int main() {
         // Past 128 addresses the oldest gives way.
         for (uint64_t k = 0; k < 128; ++k) labels.record(0x30000 + 8 * k, k, 4, maxps4::PS4GpuLabels::write_data);
         assert(!labels.find(0x20000, 8, e) && labels.find(0x30000 + 8 * 127, 4, e) && e.value == 127);
+        labels.reference(0x40000, 0x1e); labels.reference(0x40000, 0x1e); labels.reference(0x40004, 0x3c);
+        const std::string named = labels.describe_references(0x40000, 8, now);
+        assert(named.find("ATOMIC_MEM (0x1e) il y a") != std::string::npos && named.find("2 fois") != std::string::npos);
+        assert(named.find("WAIT_REG_MEM (0x3c)") != std::string::npos && labels.describe_references(0x40008, 8, now).empty());
         labels.clear();
         assert(labels.describe_recent(8, now, m).empty());
+        assert(labels.describe_references(0x40000, 8, now).empty());
     }
     std::puts("PASS GPU label writes are recorded with their source, count and current value");
 }

@@ -5,7 +5,9 @@
 #include "maxps4_gnm_submission_abi.h"
 #include "PM4MetalDrawPlan.hpp"
 #include "PM4SoftwareRenderer.hpp"
+#include <algorithm>
 #include <array>
+#include <iterator>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -178,6 +180,7 @@ public:
                     failed_=true; return error(0x10ff);
                 }
                 set_stage(4);
+                note_references(job.words);
                 const auto retired=collect_retirement(job.words) ? retire(job.words) : 0;
                 if (retired<0) return error(0x1000);
                 if (interrupts) *interrupts=uint32_t(retired);
@@ -199,6 +202,7 @@ public:
             std::vector<uint32_t> words;
             if (!append_words(address,size_t(bytes),words)) return -1;
             std::lock_guard<std::mutex> lock(lock_);
+            note_references(words);
             if (!collect_retirement(words)) return 0;
             // An asynchronous compute queue's work (CoD's): run it, ignoring a
             // failure, which belongs to the graphics queue's consumer state.
@@ -279,6 +283,46 @@ private:
         default: return false;
         }
     }
+    // Record the guest addresses the memory packets name (PS4GpuLabels): where
+    // each opcode keeps its address, and for opcodes nothing here knows, every
+    // dword pair that reads as a 48-bit aligned address.
+    void note_references(const std::vector<uint32_t>& words) {
+        static constexpr uint8_t known[]={0x1e,0x37,0x3c,0x40,0x47,0x48,0x49,0x50};
+        auto listed=[](uint32_t opcode) { return std::find(std::begin(known),std::end(known),opcode)!=std::end(known); };
+        if (gpu::decodePM4Type3IntoIf(words.data(),words.size(),reference_packets_,[&](const gpu::PM4Packet& packet) {
+                return listed(packet.opcode) || (!gpu::PM4DrawStats::harmless(packet.opcode) &&
+                       !gpu::PM4DrawStats::ignoredName(packet.opcode) && !handled(packet.opcode));
+            })!=gpu::PM4Error::none) return;
+        auto& labels=gpu_labels();
+        for (const auto& packet : reference_packets_) {
+            const uint32_t* p=words.data()+packet.payloadWord;
+            const size_t n=packet.payloadCount;
+            const uint8_t op=uint8_t(packet.opcode);
+            auto note=[&](size_t lo, uint32_t high_mask) {
+                if (lo+1>=n) return;
+                const uint64_t at=(p[lo]&~3U)|uint64_t(p[lo+1]&high_mask)<<32;
+                if (at>=0x10000) labels.reference(at,op);
+            };
+            switch (op) {
+            case 0x1e: case 0x37: case 0x3c: note(1,0xffffffffU); break;
+            case 0x47: case 0x48: note(1,0xffffU); break;
+            case 0x49: note(2,0xffffU); break;
+            case 0x40: if ((p[0]&0xf)==1 || (p[0]&0xf)==2) note(1,0xffffffffU); note(3,0xffffffffU); break;
+            case 0x50: note(1,0xffffU); note(3,0xffffU); break;
+            default:
+                for (size_t i=0;i+1<n;++i)
+                    if (!(p[i]&3) && p[i+1]<=0xffff && (p[i]|uint64_t(p[i+1])<<32)>=0x10000) labels.reference(p[i]|uint64_t(p[i+1])<<32,op);
+            }
+        }
+    }
+    // Opcodes the collector runs (PM4DrawCollector::executeFramed): no address to note.
+    static bool handled(uint32_t opcode) {
+        switch (opcode) {
+        case 0x11: case 0x12: case 0x15: case 0x26: case 0x27: case 0x2a: case 0x2d: case 0x35:
+        case 0x69: case 0x76: case 0x79: return true;
+        default: return false;
+        }
+    }
     // Validate before applying any effects, keeping only the packets that
     // can write to guest memory or raise an interrupt at retirement.
     bool collect_retirement(const std::vector<uint32_t>& words) {
@@ -343,6 +387,7 @@ private:
     std::mutex lock_;
     std::deque<Job> jobs_;
     std::vector<gpu::PM4Packet> retire_packets_; // Under lock_.
+    std::vector<gpu::PM4Packet> reference_packets_; // Under lock_.
     uint64_t next_=1;
     uint32_t kind_=none;
     bool sealed_=false, failed_=false;

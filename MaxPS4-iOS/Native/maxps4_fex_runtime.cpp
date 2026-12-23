@@ -3843,6 +3843,10 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
                         out += at + std::string("écrit par le GPU, ") + maxps4::PS4GpuLabels::line(entry, now_us,
                             [&](uint64_t a, void* into, size_t bytes) { return guest->read(a, into, bytes); }) + "\n";
                     else if (r.compare) out += at + std::string("jamais écrit par le GPU depuis le début de la partie\n");
+                    // The packets that name this address: the one meant to
+                    // write it (unhandled), or a GPU wait on it.
+                    if (const std::string named = maxps4::gpu_labels().describe_references(r.address, r.bytes, now_us); !named.empty())
+                        out += at + std::string("cité par ") + named + "\n";
                 }
             }
         }

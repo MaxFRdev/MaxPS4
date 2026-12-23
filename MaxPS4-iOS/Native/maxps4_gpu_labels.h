@@ -74,13 +74,57 @@ public:
                           (unsigned long long)e.count, (unsigned long long)current, current != e.value ? ", changée depuis" : "");
         return text;
     }
-    void clear() { std::lock_guard<std::mutex> lock(lock_); entries_ = {}; writes_ = 0; }
+    // Addresses the submitted packets name (labels to write, to wait on, to
+    // copy to or from): a label the GPU never wrote shows which packet meant
+    // to (an unhandled one, or a wait), keyed by address and opcode.
+    struct Reference { uint64_t address = 0, at_us = 0, count = 0; uint8_t opcode = 0; };
+    void reference(uint64_t address, uint8_t opcode) {
+        std::lock_guard<std::mutex> lock(lock_);
+        Reference* slot = nullptr;
+        for (auto& r : references_) if (r.count && r.address == address && r.opcode == opcode) { slot = &r; break; }
+        if (!slot) {
+            slot = &references_[0];
+            for (auto& r : references_) if (!r.count || r.at_us < slot->at_us) { slot = &r; if (!r.count) break; }
+            *slot = {}; slot->address = address; slot->opcode = opcode;
+        }
+        slot->at_us = now(); ++slot->count;
+    }
+    // "WAIT_REG_MEM (0x3c) il y a 0.2 s, 30 fois · ATOMIC_MEM (0x1e) …" for
+    // the references inside [address, address + bytes), or nothing.
+    std::string describe_references(uint64_t address, uint8_t bytes, uint64_t now_us) {
+        std::lock_guard<std::mutex> lock(lock_);
+        std::string out;
+        for (const auto& r : references_) {
+            if (!r.count || r.address < address || r.address >= address + bytes) continue;
+            char item[128];
+            std::snprintf(item, sizeof item, "%s%s (0x%02x) il y a %.1f s, %llu fois", out.empty() ? "" : " · ",
+                          packet_name(r.opcode), unsigned(r.opcode), double(now_us - std::min(now_us, r.at_us)) / 1e6,
+                          (unsigned long long)r.count);
+            out += item;
+        }
+        return out;
+    }
+    static const char* packet_name(uint8_t opcode) {
+        switch (opcode) {
+        case 0x1e: return "ATOMIC_MEM";
+        case 0x37: return "WRITE_DATA";
+        case 0x3c: return "WAIT_REG_MEM";
+        case 0x40: return "COPY_DATA";
+        case 0x47: return "EVENT_WRITE_EOP";
+        case 0x48: return "EVENT_WRITE_EOS";
+        case 0x49: return "RELEASE_MEM";
+        case 0x50: return "DMA_DATA";
+        default: return "paquet inconnu";
+        }
+    }
+    void clear() { std::lock_guard<std::mutex> lock(lock_); entries_ = {}; references_ = {}; writes_ = 0; }
     static uint64_t now() {
         return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
 private:
     std::mutex lock_;
     std::array<Entry, 128> entries_{};
+    std::array<Reference, 256> references_{};
     uint64_t writes_ = 0;
 };
 
