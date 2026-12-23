@@ -224,6 +224,17 @@ public:
     // A flip refused because another is still pending (error 0x12) and skipped
     // by sceGnmSubmitAndFlipCommandBuffers instead of failing the submission.
     void count_dropped() { std::lock_guard<std::mutex> lock(guard_); ++dropped_; }
+    // A flip VideoOut refused for another reason (its prepareFlip label is
+    // still written): how many, and the last error, for the stop report.
+    void count_refused(int64_t error) { std::lock_guard<std::mutex> lock(guard_); ++refused_; last_refusal_ = error; }
+    std::string refused_report() {
+        std::lock_guard<std::mutex> lock(guard_);
+        if (!refused_) return {};
+        char line[128];
+        std::snprintf(line, sizeof line, "Flips refusés par VideoOut : %llu (dernière erreur 0x%x), labels de flip écrits quand même\n",
+                      (unsigned long long)refused_, uint32_t(last_refusal_));
+        return line;
+    }
     uint64_t dropped() { std::lock_guard<std::mutex> lock(guard_); return dropped_; }
     // Flips the game asked for: accepted (tickets issued) plus skipped.
     uint64_t requested() { std::lock_guard<std::mutex> lock(guard_); return next_frame_ - 1 + dropped_ - replaced_; }
@@ -355,6 +366,7 @@ private:
     bool paused_ = false; // Kept across reset: the host's state, not the game's.
     bool stopping_ = false; // Until reset: the run is ending.
     uint64_t replaced_ = 0; // Dropped flips that had a ticket (requested() counts them once).
+    uint64_t refused_ = 0; int64_t last_refusal_ = 0; // Flips refused other than for a pending one.
     uint64_t flip_returned_ = 0, retired_at_ = 0; // When the last flip returned / was retired (now()).
     std::atomic<uint32_t> flip_stage_{0};
     std::atomic<uint64_t> flip_stage_since_{0};
@@ -384,6 +396,7 @@ private:
         if (port_) events_.video_event_remove_source(port_);
         port_ = 0; frame_ = {}; pixels_.clear(); groups_.fill({}); buffers_.fill({}); deferred_ = {}; taken_ = false;
         flip_count_ = vblank_count_ = flip_time_ = vblank_time_ = dropped_ = paced_vblank_ = replaced_ = flip_returned_ = retired_at_ = 0; stopping_ = false; flip_rate_ = 0;
+        refused_ = 0; last_refusal_ = 0;
         last_argument_ = UINT64_MAX; current_buffer_ = -1; paced_.notify_all();
     }
 };

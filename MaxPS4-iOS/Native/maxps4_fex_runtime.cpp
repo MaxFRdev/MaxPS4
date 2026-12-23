@@ -3855,6 +3855,7 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
     }
     // Every live event flag: a game whose threads all wait on flags nobody
     // sets (a loading screen that never ends) shows which one and who set it last.
+    out += engine->libkernel.videoout().refused_report();
     if (const std::string flags = engine->libkernel.threads().describe_flags(); !flags.empty())
         out += "Event flags (motif, attentes, dernière modification) :\n" + flags;
     out += thread_times(engine->probe.activity, now);
