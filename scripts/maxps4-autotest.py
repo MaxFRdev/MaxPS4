@@ -66,21 +66,34 @@ def measures(text):
     """What a live report says about a run: seconds since the JIT started,
     images shown, the game's and the display's rates (each 'Cadence' line,
     averaged), and the missing PS4 functions called."""
-    found = {"seconds": None, "displayed": None, "game_fps": None, "shown_fps": None, "missing_called": 0}
+    found = {"seconds": None, "displayed": None, "game_fps": None, "shown_fps": None, "missing_called": 0,
+             "frozen_for": None, "active_fps": None}
     started = re.search(r"Depuis le démarrage du JIT : (\d+) s", text)
     if started:
         found["seconds"] = int(started.group(1))
-    shown = re.search(r"images affichées (\d+)", text)
+    # Older builds: "images affichées N"; newer ones: "copies acquittées N"
+    # (frames VideoOut handed to Metal) on the same line.
+    shown = re.search(r"images affichées (\d+)", text) or re.search(r"copies acquittées (\d+)(?![\d./])", text)
     if shown:
         found["displayed"] = int(shown.group(1))
-    rates = re.findall(r"Cadence : jeu ([\d.]+) images/s · affichées ([\d.]+)/s", text)
+    rates = re.findall(r"Cadence(?: VideoOut)? : jeu ([\d.]+) images/s · (?:affichées|copies acquittées) ([\d.]+)/s", text)
     if rates:
         found["game_fps"] = sum(float(game) for game, _ in rates) / len(rates)
         found["shown_fps"] = sum(float(shown) for _, shown in rates) / len(rates)
+    # Metal's last window that presented frames, and how long ago it was:
+    # a game that showed frames, then none for a while, froze.
+    active = re.search(r"dernière fenêtre active\) : ([\d.]+) images/s .*?mesure il y a ([\d.]+) s", text)
+    if active:
+        found["active_fps"] = float(active.group(1))
+        found["frozen_for"] = float(active.group(2))
     missing = re.search(r"Fonctions PS4 manquantes appelées : (\d+)", text)
     if missing:
         found["missing_called"] = int(missing.group(1))
     return found
+
+
+# Seconds without a new image, after some were shown, that make a run frozen.
+FROZEN = 10
 
 
 def judge(title, live, final, closure, min_fps, previous, max_drop):
@@ -100,7 +113,12 @@ def judge(title, live, final, closure, min_fps, previous, max_drop):
             reasons.append("the JIT never started")
         if not found["displayed"]:
             reasons.append("no image shown")
-        if found["game_fps"] is not None and found["game_fps"] < min_fps:
+        frozen = found["displayed"] and found["frozen_for"] is not None and found["frozen_for"] >= FROZEN
+        if frozen:
+            at = f", about {found['seconds'] - found['frozen_for']:.0f} s after the JIT started" if found["seconds"] else ""
+            reasons.append(f"frozen: no new image for {found['frozen_for']:.0f} s{at}"
+                           f" (it ran at {found['active_fps']:.1f} images/s before)")
+        elif found["game_fps"] is not None and found["game_fps"] < min_fps:
             reasons.append(f"game rate {found['game_fps']:.1f} images/s under {min_fps}")
     verdict = "FAIL" if reasons else "PASS"
     if verdict == "PASS" and previous and previous.get("game_fps") and found["game_fps"] is not None:
