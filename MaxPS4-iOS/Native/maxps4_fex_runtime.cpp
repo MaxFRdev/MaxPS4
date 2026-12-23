@@ -3,6 +3,8 @@
 #include "maxps4_guest_stack.h"
 #include "maxps4_app_modules.h"
 #include "maxps4_game_patches.h"
+#include "maxps4_gpu_labels.h"
+#include "maxps4_spin_trace.h"
 #include "maxps4_orbis_v4_execution_gate.h"
 #include <algorithm>
 #include <set>
@@ -3821,7 +3823,31 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
                 pointed += std::string(pointed.empty() ? "" : " · ") + names[k] + " → " + hex(bytes, sizeof bytes);
             }
             if (!pointed.empty()) out += "  mémoire pointée : " + pointed + "\n";
+            // The loop's own loads replayed from the saved registers (rbx, rbp,
+            // r12-r15, rsp): the address and value it waits on, and whether
+            // the GPU ever wrote there.
+            std::array<uint64_t, 16> known_regs {};
+            std::array<bool, 16> known {};
+            static constexpr unsigned order[] = {3, 5, 12, 13, 14, 15, 4};
+            for (size_t k = 0; k < 7; ++k) { known_regs[order[k]] = regs[k]; known[order[k]] = regs[k] != 0 || k < 6; }
+            const auto reads = maxps4::trace_spin(caller, known_regs, known,
+                [&](uint64_t at, void* into, size_t bytes) { return at >= 0x10000 && guest->read(at, into, bytes); });
+            if (!reads.empty()) {
+                out += "  accès de la boucle : " + maxps4::describe_spin(reads) + "\n";
+                const uint64_t now_us = maxps4::PS4GpuLabels::now();
+                for (const auto& r : reads) {
+                    if (!r.read) continue;
+                    maxps4::PS4GpuLabels::Entry entry;
+                    char at[64]; std::snprintf(at, sizeof at, "    0x%llx : ", (unsigned long long)r.address);
+                    if (maxps4::gpu_labels().find(r.address, r.bytes, entry))
+                        out += at + std::string("écrit par le GPU, ") + maxps4::PS4GpuLabels::line(entry, now_us,
+                            [&](uint64_t a, void* into, size_t bytes) { return guest->read(a, into, bytes); }) + "\n";
+                    else if (r.compare) out += at + std::string("jamais écrit par le GPU depuis le début de la partie\n");
+                }
+            }
         }
+        out += maxps4::gpu_labels().describe_recent(8, maxps4::PS4GpuLabels::now(),
+            [&](uint64_t a, void* into, size_t bytes) { return guest->read(a, into, bytes); });
     }
     // Every live event flag: a game whose threads all wait on flags nobody
     // sets (a loading screen that never ends) shows which one and who set it last.

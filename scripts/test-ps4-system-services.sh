@@ -14,7 +14,7 @@ done
 for pid in "${pids[@]}"; do wait "$pid"; done # each one's status: a failed compile stops here
 for test in PS4LibkernelTest PS4WritableFilesTest PS4SystemMemoryTimeTest PS4ThreadsTest PS4SyncTest PS4EventQueueTest PS4GraphicsEventTest PS4VideoOutTest PS4UserServiceTest PS4PadTest PS4AudioOutTest PS4GnmTest PS4GnmQueueTest PS4DynamicLinkerTest \
   PS4GuestFrameTest PS4OrbisCPUPreparationTest GuestMemoryRangeTest GuestELFInterpreterTest GuestELFMemoryTest PS4GuestMemoryTest \
-  PS4GuestStagingTest PS4StagedCPUAdmissionTest PS4ExecutableImageTest GuestRIPStoreAdmissionTest PS4VirtualMemoryRandomTest PS4HLETimingTest FatalFaultLogTest AppModuleDiscoveryTest PS4AjmTest PS4Audio3dTest PS4FiberTest PS4FontTest; do
+  PS4GuestStagingTest PS4StagedCPUAdmissionTest PS4ExecutableImageTest GuestRIPStoreAdmissionTest PS4VirtualMemoryRandomTest PS4HLETimingTest FatalFaultLogTest AppModuleDiscoveryTest PS4AjmTest PS4Audio3dTest PS4FiberTest PS4FontTest PS4SpinTraceTest; do
 "${CXX:-c++}" "${flags[@]}" "${objects[@]}" "MaxPS4-iOS/Tests/$test.cpp" -o "$build_dir/$test"
 python3 scripts/run-bounded.py 30 "$build_dir/$test.txt" "$build_dir/$test"
 done

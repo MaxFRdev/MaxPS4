@@ -1,4 +1,5 @@
 #pragma once
+#include "maxps4_gpu_labels.h"
 #include "maxps4_ps4_guest_memory.h"
 #include "maxps4_ps4_abi.h"
 #include "maxps4_gnm_submission_abi.h"
@@ -21,7 +22,7 @@ namespace maxps4 {
 // enqueued, never GPU or display completion.
 // Backend 2 (null, for the boot probe) draws nothing: it retires decodable
 // work at submission, applying only its synchronization packets (EOP/EOS/
-// RELEASE_MEM label writes and WRITE_DATA to memory) and counting the EOP
+// RELEASE_MEM label writes, WRITE_DATA and COPY_DATA to memory) and counting the EOP
 // interrupts they request. Waits (WAIT_REG_MEM) and constant buffers are
 // ignored.
 // Backend 3 (software, for the boot probe) is the null backend that also
@@ -255,6 +256,7 @@ private:
         return true;
     }
     void clear() {
+        gpu_labels().clear(); // a new run: its labels only
         jobs_.clear();
         sealed_=failed_=false;
         renderer_.reset();
@@ -281,16 +283,20 @@ private:
     // can write to guest memory or raise an interrupt at retirement.
     bool collect_retirement(const std::vector<uint32_t>& words) {
         return gpu::decodePM4Type3IntoIf(words.data(),words.size(),retire_packets_,[](const gpu::PM4Packet& packet) {
-            return packet.opcode==0x37 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
+            return packet.opcode==0x37 || packet.opcode==0x40 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
         })==gpu::PM4Error::none;
     }
     // Apply the stored packets' effects in order, after the consumer.
     // Returns the EOP interrupts requested, or -1 on an unwritable address.
     int64_t retire(const std::vector<uint32_t>& words) {
         int64_t interrupts=0;
+        using L=PS4GpuLabels;
+        L::Source source=L::eop;
         auto store=[&](uint64_t address, uint64_t value, size_t bytes) {
             uint8_t wire[8]; ps4::put_le(wire,0,value,bytes);
-            return memory_.write(address,wire,bytes);
+            if (!memory_.write(address,wire,bytes)) return false;
+            gpu_labels().record(address,value,uint8_t(bytes),source);
+            return true;
         };
         // DATA_SEL: 1 = 32-bit data, 2 = 64-bit data, 3 = GPU clock counter.
         auto release=[&](uint64_t address, uint32_t data_sel, uint32_t int_sel, uint32_t lo, uint32_t hi) {
@@ -304,6 +310,7 @@ private:
             const uint32_t* p=words.data()+packet.payloadWord;
             const size_t n=packet.payloadCount;
             bool ok=true;
+            source=packet.opcode==0x49 ? L::release_mem : packet.opcode==0x48 ? L::eos : packet.opcode==0x37 ? L::write_data : L::eop;
             if (packet.opcode==0x47 && n>=5) // EVENT_WRITE_EOP
                 ok=release(p[1]|uint64_t(p[2]&0xffff)<<32,p[2]>>29,(p[2]>>24)&3,p[3],p[4]);
             else if (packet.opcode==0x49 && n>=6) // RELEASE_MEM
@@ -314,6 +321,17 @@ private:
                 const uint32_t dst=(p[0]>>8)&0xf;
                 if (dst==1 || dst==2 || dst==5)
                     for (size_t i=3;ok && i<n;++i) ok=store((p[1]|uint64_t(p[2])<<32)+4*(i-3),p[i],4);
+            }
+            else if (packet.opcode==0x40) { // COPY_DATA into memory (a label or counter)
+                const int copied=gpu::PM4DrawCollector::copyData(p,n,
+                    [this](uint64_t a, void* d, size_t b) { return memory_.read(a,d,b); },
+                    [this](uint64_t a, const void* d, size_t b) { return memory_.write(a,d,b); });
+                ok=copied>=0;
+                if (copied>0 && n>=5) {
+                    const uint64_t at=p[3]|uint64_t(p[4])<<32; const size_t bytes=(p[0]>>16)&1 ? 8 : 4;
+                    uint8_t wire[8]{};
+                    if (memory_.read(at,wire,bytes)) gpu_labels().record(at,ps4::get_le(wire,bytes),uint8_t(bytes),L::copy_data);
+                }
             }
             if (!ok) return -1;
         }

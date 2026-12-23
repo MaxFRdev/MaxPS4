@@ -1,4 +1,5 @@
 #pragma once
+#include "maxps4_gpu_labels.h"
 #include "maxps4_ps4_threads.h"
 #include "maxps4_ps4_videoout_abi.h"
 #include <algorithm>
@@ -372,6 +373,7 @@ private:
         retired_at_ = now();
         uint8_t value[4]; ps4::put_le(value, 0, flip.value, 4);
         const bool written = !flip.label || memory_.write(flip.address, value, sizeof(value));
+        if (flip.label && written) gpu_labels().record(flip.address, flip.value, 4, PS4GpuLabels::flip);
         if (flip.interrupt) events_.graphics_interrupt();
         return written;
     }
