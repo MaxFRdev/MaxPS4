@@ -6,6 +6,7 @@
 // and whether the CPU changed it since (a label re-armed and never retired).
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -16,9 +17,9 @@ namespace maxps4 {
 
 class PS4GpuLabels {
 public:
-    enum Source : uint8_t { eop = 1, eos, release_mem, write_data, copy_data, flip };
+    enum Source : uint8_t { eop = 1, eos, release_mem, write_data, copy_data, flip, mem_semaphore };
     static const char* name(uint8_t source) {
-        static constexpr const char* names[] = {"?", "EOP", "EOS", "RELEASE_MEM", "WRITE_DATA", "COPY_DATA", "label de flip"};
+        static constexpr const char* names[] = {"?", "EOP", "EOS", "RELEASE_MEM", "WRITE_DATA", "COPY_DATA", "label de flip", "MEM_SEMAPHORE"};
         return source < sizeof names / sizeof names[0] ? names[source] : "?";
     }
     struct Entry { uint64_t address = 0, value = 0, at_us = 0, count = 0; uint8_t bytes = 0, source = 0; };
@@ -52,8 +53,13 @@ public:
         for (size_t k = 0; k < copy.size() && k < most && copy[k].count; ++k)
             out += "  - " + line(copy[k], now_us, read) + "\n";
         if (out.empty()) return out;
-        char head[96];
-        std::snprintf(head, sizeof head, "Labels écrits par le GPU (%llu écritures, les plus récents) :\n", (unsigned long long)writes);
+        char head[160];
+        const uint64_t missed = semaphore_waits_missed_.load();
+        if (missed)
+            std::snprintf(head, sizeof head, "Labels écrits par le GPU (%llu écritures, %llu attentes de sémaphore à 0 passées, les plus récents) :\n",
+                          (unsigned long long)writes, (unsigned long long)missed);
+        else
+            std::snprintf(head, sizeof head, "Labels écrits par le GPU (%llu écritures, les plus récents) :\n", (unsigned long long)writes);
         return head + out;
     }
     // "0x… : 0x0 (EOP, 8 o) il y a 2.1 s, 412 fois · valeur actuelle 0x1, changée depuis"
@@ -108,6 +114,7 @@ public:
         switch (opcode) {
         case 0x1e: return "ATOMIC_MEM";
         case 0x37: return "WRITE_DATA";
+        case 0x39: return "MEM_SEMAPHORE";
         case 0x3c: return "WAIT_REG_MEM";
         case 0x40: return "COPY_DATA";
         case 0x47: return "EVENT_WRITE_EOP";
@@ -117,7 +124,11 @@ public:
         default: return "paquet inconnu";
         }
     }
-    void clear() { std::lock_guard<std::mutex> lock(lock_); entries_ = {}; references_ = {}; writes_ = 0; }
+    // A MEM_SEMAPHORE wait found its counter at 0: the GPU would have waited
+    // for the CPU to signal it; work here retires at submission, so it goes on.
+    void semaphore_wait_missed() { ++semaphore_waits_missed_; }
+    uint64_t semaphore_waits_missed() const { return semaphore_waits_missed_.load(); }
+    void clear() { std::lock_guard<std::mutex> lock(lock_); entries_ = {}; references_ = {}; writes_ = 0; semaphore_waits_missed_ = 0; }
     static uint64_t now() {
         return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
     }
@@ -126,6 +137,7 @@ private:
     std::array<Entry, 128> entries_{};
     std::array<Reference, 256> references_{};
     uint64_t writes_ = 0;
+    std::atomic<uint64_t> semaphore_waits_missed_{0};
 };
 
 // One per process: the GPU queue and VideoOut record, the stop report reads.

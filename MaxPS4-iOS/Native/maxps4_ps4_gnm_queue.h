@@ -287,7 +287,7 @@ private:
     // each opcode keeps its address, and for opcodes nothing here knows, every
     // dword pair that reads as a 48-bit aligned address.
     void note_references(const std::vector<uint32_t>& words) {
-        static constexpr uint8_t known[]={0x1e,0x37,0x3c,0x40,0x47,0x48,0x49,0x50};
+        static constexpr uint8_t known[]={0x1e,0x37,0x39,0x3c,0x40,0x47,0x48,0x49,0x50};
         auto listed=[](uint32_t opcode) { return std::find(std::begin(known),std::end(known),opcode)!=std::end(known); };
         if (gpu::decodePM4Type3IntoIf(words.data(),words.size(),reference_packets_,[&](const gpu::PM4Packet& packet) {
                 return listed(packet.opcode) || (!gpu::PM4DrawStats::harmless(packet.opcode) &&
@@ -306,6 +306,7 @@ private:
             switch (op) {
             case 0x1e: case 0x37: case 0x3c: note(1,0xffffffffU); break;
             case 0x47: case 0x48: note(1,0xffffU); break;
+            case 0x39: if (n>=2 && ((p[0]&~7U)|uint64_t(p[1]&0xff)<<32)>=0x10000) labels.reference((p[0]&~7U)|uint64_t(p[1]&0xff)<<32,op); break;
             case 0x49: note(2,0xffffU); break;
             case 0x40: if ((p[0]&0xf)==1 || (p[0]&0xf)==2) note(1,0xffffffffU); note(3,0xffffffffU); break;
             case 0x50: note(1,0xffffU); note(3,0xffffU); break;
@@ -327,7 +328,7 @@ private:
     // can write to guest memory or raise an interrupt at retirement.
     bool collect_retirement(const std::vector<uint32_t>& words) {
         return gpu::decodePM4Type3IntoIf(words.data(),words.size(),retire_packets_,[](const gpu::PM4Packet& packet) {
-            return packet.opcode==0x37 || packet.opcode==0x40 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
+            return packet.opcode==0x37 || packet.opcode==0x39 || packet.opcode==0x40 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
         })==gpu::PM4Error::none;
     }
     // Apply the stored packets' effects in order, after the consumer.
@@ -365,6 +366,21 @@ private:
                 const uint32_t dst=(p[0]>>8)&0xf;
                 if (dst==1 || dst==2 || dst==5)
                     for (size_t i=3;ok && i<n;++i) ok=store((p[1]|uint64_t(p[2])<<32)+4*(i-3),p[i],4);
+            }
+            else if (packet.opcode==0x39 && n>=2) { // MEM_SEMAPHORE: a 64-bit counter
+                // SEM_SEL 6 signals (+1, or 1 with SIGNAL_TYPE write), 7 waits
+                // (-1 once above 0; at 0 the GPU would wait for the CPU's
+                // signal: here it is counted and the work goes on).
+                const uint64_t at=(p[0]&~7U)|uint64_t(p[1]&0xff)<<32;
+                const uint32_t select=p[1]>>29;
+                uint8_t wire[8]{};
+                if ((select==6 || select==7) && !memory_.read(at,wire,8)) return -1;
+                uint64_t count=ps4::get_le(wire,8);
+                if (select==6) { source=L::mem_semaphore; ok=store(at,(p[1]>>20)&1 ? 1 : count+1,8); }
+                else if (select==7) {
+                    if (count) { source=L::mem_semaphore; ok=store(at,count-1,8); }
+                    else gpu_labels().semaphore_wait_missed();
+                }
             }
             else if (packet.opcode==0x40) { // COPY_DATA into memory (a label or counter)
                 const int copied=gpu::PM4DrawCollector::copyData(p,n,

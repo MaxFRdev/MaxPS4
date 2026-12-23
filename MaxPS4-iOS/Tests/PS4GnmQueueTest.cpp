@@ -194,14 +194,22 @@ int main(int argc, char** argv) {
         0xc0033700,5U<<8,uint32_t(labels+16),0,0x55,
         0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77,
         0xc0044000,5U|5U<<8,0xfeed,0,uint32_t(labels+40),0,
-        0xc0044000,1U|5U<<8,uint32_t(labels+16),0,uint32_t(labels+48),0};
+        0xc0044000,1U|5U<<8,uint32_t(labels+16),0,uint32_t(labels+48),0,
+        // MEM_SEMAPHORE: signal labels+56 twice, wait on it once, then wait
+        // on labels+64 at 0 (a wait the CPU never signalled).
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),7U<<29,
+        0xc0013900,uint32_t(labels+64),7U<<29};
     for(size_t i=0;i<sizeof(sync)/4;++i) put(base+28+4*i,sync[i],4);
+    put(labels+56,0,8); put(labels+64,0,8);
     put(sizes,28+sizeof(sync),4);
     uint32_t interrupts=9;
     assert(queue.submit(1,addresses,sizes,addresses,sizes,&interrupts)==0 && interrupts==1);
     auto get=[&](uint64_t at,size_t bytes) { uint8_t wire[8]{}; assert(memory.read(at,wire,bytes)); return ps4::get_le(wire,bytes); };
     assert(get(labels,4)==0x1234 && get(labels+8,8)==0x0123456789abcdefULL && get(labels+16,4)==0x55 && get(labels+24,4)==0x77);
     assert(get(labels+40,4)==0xfeed && get(labels+48,4)==0x55);
+    assert(get(labels+56,8)==1 && get(labels+64,8)==0 && maxps4::gpu_labels().semaphore_waits_missed()==1);
     // Each retired label is recorded for the stop report, with its source.
     {
         maxps4::PS4GpuLabels::Entry e;
@@ -211,6 +219,9 @@ int main(int argc, char** argv) {
         assert(recorded.find(labels+16,4,e) && e.source==maxps4::PS4GpuLabels::write_data);
         assert(recorded.find(labels+24,4,e) && e.value==0x77 && e.source==maxps4::PS4GpuLabels::eos);
         assert(recorded.find(labels+48,4,e) && e.value==0x55 && e.source==maxps4::PS4GpuLabels::copy_data);
+        assert(recorded.find(labels+56,8,e) && e.value==1 && e.source==maxps4::PS4GpuLabels::mem_semaphore);
+        const std::string recent=recorded.describe_recent(16,maxps4::PS4GpuLabels::now(),[](uint64_t,void*,size_t){ return false; });
+        assert(recent.find("1 attentes de sémaphore à 0 passées")!=std::string::npos && recent.find("MEM_SEMAPHORE")!=std::string::npos);
     }
     assert(queue.snapshot(info,nullptr,0)==-EAGAIN && queue.allowed()==1 && queue.done()==0 && queue.allowed()==1);
     // A flip needs the trailing 64-dword prepareFlip NOP; it reports its label.

@@ -165,11 +165,11 @@ struct PM4DrawStats {
     }
     // Packets with nothing to draw or write here: synchronization, prefetch,
     // state the collector does not need, and those the queue retires itself
-    // (EOP, EOS, RELEASE_MEM labels).
+    // (EOP, EOS, RELEASE_MEM labels, MEM_SEMAPHORE counters).
     static bool harmless(unsigned opcode) {
         switch (opcode) {
         case 0x10: case 0x13: case 0x20: case 0x22: case 0x23: case 0x28: case 0x33: case 0x36:
-        case 0x3c: case 0x42: case 0x43: case 0x44: case 0x46: case 0x47: case 0x48: case 0x49:
+        case 0x39: case 0x3c: case 0x42: case 0x43: case 0x44: case 0x46: case 0x47: case 0x48: case 0x49:
         case 0x4a: case 0x58: case 0x5f: case 0x68: case 0x6a: case 0x73: case 0x77: case 0x7a:
         case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x8b:
             return true;
