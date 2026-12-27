@@ -69,6 +69,9 @@ typedef const void* _Nullable (^MaxPS4GameMemoryView)(uint64_t, size_t);
 // Replaying a capture (Tools/pm4-metal-replay): the collector's register state
 // as it was recorded (PM4DrawCollector::persistentState). NO if its size differs.
 - (BOOL)restoreCollectorState:(const uint32_t*)words count:(size_t)count;
+// Tools (pm4-metal-replay --passes): the renderer's colour target at `address`
+// as it is, once the GPU has finished every submission so far; nil if none.
+- (nullable id<MTLTexture>)finishedTargetAtAddress:(uint64_t)address;
 @end
 NS_ASSUME_NONNULL_END
 #endif
