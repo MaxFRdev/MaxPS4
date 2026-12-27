@@ -2335,6 +2335,13 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                              (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, traceMiss[k].c_str(), sm[0], sm[1], sm[2], sm[3],
                              targets_.count(base) ? "oui" : depthCopies_.count(base) || depthParts_.count(base) ? "profondeur" : "non");
             }
+            std::fprintf(stderr, "  cible 0x%llx fmt %u/%u %ux%u masque %x blend %08x | profondeur 0x%llx %ux%u test %d écrit %d func %u | stencil %d "
+                                 "func %u/%u ref %u/%u masque %x/%x ops %u.%u.%u | cull %u cw %d | prim %u %zu index x%u | ciseaux %u,%u-%u,%u | vp %.1f %.1f %.1f %.1f %.3f %.3f\n",
+                         (unsigned long long)d.target, d.format, d.number, d.pitch, d.height, d.mask, d.blend,
+                         (unsigned long long)d.depthTarget, d.depthWidth, d.depthHeight, d.depthTest, d.depthWrite, d.depthFunc,
+                         d.stencilTest, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref, d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask,
+                         d.stencil[0].fail, d.stencil[0].zpass, d.stencil[0].zfail, d.cull, d.frontClockwise, d.primitive, d.indices.size(), d.instances,
+                         d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3], d.viewport[0], d.viewport[1], d.viewport[3], d.viewport[4], d.viewport[2], d.viewport[5]);
             std::fprintf(stderr, "  sites (%zu mots) :", siteTable_.size());
             for (std::size_t k = 0; k < siteTable_.size() && k < 32; ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
             std::fprintf(stderr, "\n");
