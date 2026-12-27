@@ -1982,8 +1982,17 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             }
             return false;
         };
+        // Only where the pages map in place: a range copied whole once per
+        // command buffer cost more than the draw's own bytes (Mac replay).
+        auto mapsInPlace = [&](const PM4Range& r) {
+            if (shared_.count({r.base, r.size})) return true;
+            const std::uint64_t page = getpagesize(), start = r.base & ~(page - 1), end = (r.base + r.size + page - 1) & ~(page - 1);
+            const void* host = hostView(start, end - start);
+            return host && reinterpret_cast<std::uintptr_t>(host) % page == 0;
+        };
         for (std::size_t k = 0, n = 0; k < ranges.size(); ++k) {
-            const bool large = ranges[k].size >= sharedRangeBytes || (hostView && ranges[k].size >= sharedImageBytes && holdsImage(ranges[k]));
+            const bool large = ranges[k].size >= sharedRangeBytes ||
+                (hostView && ranges[k].size >= sharedImageBytes && holdsImage(ranges[k]) && mapsInPlace(ranges[k]));
             if (large && n < slotCount) { own[k] = true; ++n; }
             else drawState.ranges[3 * k + 2] = appendPM4UploadRange(ranges[k], total);
         }
