@@ -2342,6 +2342,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                          d.stencilTest, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref, d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask,
                          d.stencil[0].fail, d.stencil[0].zpass, d.stencil[0].zfail, d.cull, d.frontClockwise, d.primitive, d.indices.size(), d.instances,
                          d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3], d.viewport[0], d.viewport[1], d.viewport[3], d.viewport[4], d.viewport[2], d.viewport[5]);
+            std::fprintf(stderr, "  fast clear %d mots %08x %08x · relevé de la cible :%s\n", d.fastClear, d.clearWords[0], d.clearWords[1],
+                         drawsInto(d.target).c_str());
             std::fprintf(stderr, "  sites (%zu mots) :", siteTable_.size());
             for (std::size_t k = 0; k < siteTable_.size() && k < 32; ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
             std::fprintf(stderr, "\n");
