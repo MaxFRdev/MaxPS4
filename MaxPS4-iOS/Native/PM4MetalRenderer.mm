@@ -898,6 +898,8 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         bytes = 4 * std::min<std::uint64_t>(std::uint64_t(c.groups[0]) * 64, c.user[2]);
         address = base(0);
     }
+    if (std::getenv("MAXPS4_TRACE_DEPTH"))
+        std::fprintf(stderr, "[trace-fill] 0x%llx, %llu octets, valeur 0x%08x\n", (unsigned long long)address, (unsigned long long)bytes, value);
     if (!bytes || bytes > (256ull << 20)) return refuse("taille", address, bytes);
     auto overlaps = [&](std::uint64_t at, std::uint64_t length) { return address < at + length && at < address + bytes; };
     Target* target = nullptr;
@@ -1887,6 +1889,15 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // Gnm's embedded full-screen VS has no guest code (address 0). A game clears
     // depth with it, several times a frame: no draw, the next pass that uses
     // this buffer clears it on load, so an unused buffer costs nothing.
+    // MAXPS4_TRACE_DEPTH=<adresse> (diagnostic) : une ligne par dessin sur ce tampon de profondeur.
+    static const std::uint64_t traceDepth = [] { const char* v = std::getenv("MAXPS4_TRACE_DEPTH"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+    if (traceDepth && d.depthTarget == traceDepth)
+        std::fprintf(stderr, "[trace-depth] PS 0x%llx couleur 0x%llx | z test %d écrit %d func %u clear %d (%.3f) | stencil test %d clear %d (%u) "
+                             "func %u/%u ref %u/%u masque %x/%x écriture %x/%x ops %u.%u.%u/%u.%u.%u | cull %u | %zu index\n",
+                     (unsigned long long)d.ps, (unsigned long long)(d.colour ? d.target : 0), d.depthTest, d.depthWrite, d.depthFunc, d.depthClear,
+                     d.depthClearValue, d.stencilTest, d.stencilClear, d.stencilClearValue, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref,
+                     d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask, d.stencil[0].writeMask, d.stencil[1].writeMask, d.stencil[0].fail,
+                     d.stencil[0].zpass, d.stencil[0].zfail, d.stencil[1].fail, d.stencil[1].zpass, d.stencil[1].zfail, d.cull, d.indices.size());
     if (!d.vs && !d.colour) {
         ++embeddedDepthDraws;
         if (!d.depthClear && !d.stencilClear) return true;
