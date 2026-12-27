@@ -28,7 +28,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -97,14 +99,19 @@ struct Totals { unsigned frames = 0, saved = 0, absent = 0, green = 0; };
 
 // One replay of the whole capture into a fresh bridge. Returns false when the
 // bridge cannot be created or refuses a submission.
-bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const std::string& directory, bool fullReport, Totals& totals) {
+bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const std::string& directory, bool fullReport, Totals& totals,
+            unsigned repeat = 1) {
     // Memory is rebuilt for each replay: the renderer writes into it.
     PM4CapturedMemory memory;
     const std::vector<std::uint8_t> zeros(PM4CapturedMemory::page, 0);
-    for (const auto& r : capture.records) {
-        if (r.kind == 3) memory.put(r.b, r.payload.data(), r.payload.size());
-        else if (r.kind == 6) memory.put(r.b, zeros.data(), zeros.size());
-    }
+    auto load = [&] {
+        memory.pages.clear(); memory.partial.clear();
+        for (const auto& r : capture.records) {
+            if (r.kind == 3) memory.put(r.b, r.payload.data(), r.payload.size());
+            else if (r.kind == 6) memory.put(r.b, zeros.data(), zeros.size());
+        }
+    };
+    load();
     PM4CapturedMemory* held = &memory;
     MaxPS4GameMemoryReader reader = ^BOOL(uint64_t a, void* d, size_t n) { return held->read(a, d, n) ? YES : NO; };
     MaxPS4GameMemoryWriter writer = ^int32_t(uint64_t a, const void* d, size_t n, uint64_t* failed) {
@@ -119,6 +126,12 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
     const char* mode = native ? "natives" : "decodees";
     std::printf("\n== textures %s ==\n", native ? "natives (réglage activé)" : "décodées (réglage désactivé)");
     unsigned flip = 0, submissions = 0;
+    // --repeat N: the capture N times into the same bridge, its memory reloaded
+    // each time, so Metal's targets keep what the frame before left in them
+    // (as on the device), unlike a first frame that starts from empty textures.
+    bool refused = false;
+    for (unsigned pass = 0; pass < repeat && !refused; ++pass) {
+    if (pass) { load(); std::printf("-- passage %u de la capture\n", pass + 1); }
     for (const auto& r : capture.records) {
         if (r.kind == 1) {
             if (![bridge restoreCollectorState:reinterpret_cast<const uint32_t*>(r.payload.data()) count:r.payload.size() / 4])
@@ -129,6 +142,7 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
             if (status) {
                 std::printf("soumission %u refusée (%d) : %s\n", submissions, status,
                             bridge.failure ? bridge.failure.UTF8String : "sans détail");
+                refused = true;
                 break;
             }
         } else if (r.kind == 4) {
@@ -158,6 +172,7 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
                         flip, (unsigned long long)r.b, width, height, unsigned(texture.pixelFormat), R, G, B,
                         centre[0], centre[1], centre[2], centre[3], green ? " · VERT" : "", name + 1, saved ? "" : " (échec)");
         }
+    }
     }
     [bridge refreshReport];
     const std::string report = bridge.report.UTF8String;
@@ -326,15 +341,17 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes] [--repeat N]\n", argv[0]);
             return 2;
         }
         std::string native = "both";
         bool fullReport = false, passes = false;
+        unsigned repeat = 1;
         for (int k = 3; k < argc; ++k) {
             if (!std::strcmp(argv[k], "--native") && k + 1 < argc) native = argv[++k];
             else if (!std::strcmp(argv[k], "--report")) fullReport = true;
             else if (!std::strcmp(argv[k], "--passes")) passes = true;
+            else if (!std::strcmp(argv[k], "--repeat") && k + 1 < argc) repeat = std::max(1, std::atoi(argv[++k]));
             else { std::fprintf(stderr, "option inconnue : %s\n", argv[k]); return 2; }
         }
         if (native != "both" && native != "on" && native != "off") { std::fprintf(stderr, "--native : both, on ou off\n"); return 2; }
@@ -360,8 +377,8 @@ int main(int argc, char** argv) {
         if (passes) return comparePasses(capture, device, native != "off") ? 0 : 1;
         Totals on, off;
         bool ok = true;
-        if (native != "off") ok = replay(capture, device, true, directory, fullReport, on) && ok;
-        if (native != "on") ok = replay(capture, device, false, directory, fullReport, off) && ok;
+        if (native != "off") ok = replay(capture, device, true, directory, fullReport, on, repeat) && ok;
+        if (native != "on") ok = replay(capture, device, false, directory, fullReport, off, repeat) && ok;
         std::printf("\nrésumé :");
         if (native != "off") std::printf(" textures natives %u images (%u enregistrées, %u sans cible, %u vertes) ·", on.frames, on.saved, on.absent, on.green);
         if (native != "on") std::printf(" textures décodées %u images (%u enregistrées, %u sans cible, %u vertes)", off.frames, off.saved, off.absent, off.green);
