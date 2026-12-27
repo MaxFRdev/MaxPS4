@@ -2917,7 +2917,9 @@ id<MTLDepthStencilState> PM4MetalRenderer::depthStencilState(const PM4Draw& d, u
     const bool write = d.depthClear || (d.depthTest && d.depthWrite);
     // A stencil clear replaces the stencil with DB_STENCIL_CLEAR wherever the draw covers.
     PM4Draw::StencilFace faces[2] = {d.stencil[0], d.stencil[1]};
-    const bool stencil = d.stencilTest || d.stencilClear;
+    // MAXPS4_NO_STENCIL=1 (diagnostic) : le stencil ignoré, comme le GPU logiciel.
+    static const bool noStencil = std::getenv("MAXPS4_NO_STENCIL") != nullptr;
+    const bool stencil = !noStencil && (d.stencilTest || d.stencilClear);
     if (d.stencilClear) for (auto& face : faces) face = {7, 3, 3, 3, d.stencilClearValue, 0xff, 0xff, d.stencilClearValue};
     ref[0] = stencil ? faces[0].ref : 0; ref[1] = stencil ? faces[1].ref : 0;
     // The key packs both faces; an ONES operation also changes the reference.
