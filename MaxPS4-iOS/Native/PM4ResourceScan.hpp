@@ -408,6 +408,8 @@ public:
     }
     const std::string& dispatchError() const { return dispatchError_; }
     const std::vector<PM4Range>& stored() const { return stored_; }
+    // A draw's ranges as found, before merging: an image's starts at its T#'s base.
+    const std::vector<PM4Range>& found() const { return found_; }
     const std::vector<std::array<std::uint32_t, 8>>& images() const { return images_; }
     // The pixel program's scalar loads, in the order the scan ran them.
     const std::vector<PM4ScalarLoad>& scalarLoads() const { return scalarLoads_; }
