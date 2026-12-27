@@ -156,6 +156,40 @@ int main(int argc, char** argv) {
         std::puts("PASS DMA_DATA copies and fills guest memory in submission order");
     }
     {
+        // COPY_DATA into memory from an immediate, from memory (64 bits) and
+        // into a register (ignored, reported); ATOMIC_MEM and an unknown
+        // opcode are reported, a NOP is not.
+        std::vector<std::uint8_t> ram(256);
+        const std::uint64_t base = 0x20000;
+        auto inside = [&](std::uint64_t a, std::size_t n) { return a >= base && a - base + n <= ram.size(); };
+        GCNMemory memory{
+            [&](std::uint64_t a, void* out, std::size_t n) { return inside(a, n) && std::memcpy(out, ram.data() + (a - base), n); },
+            [&](std::uint64_t a, const void* in, std::size_t n) { return inside(a, n) && std::memcpy(ram.data() + (a - base), in, n); }};
+        const std::uint32_t wide[2] = {0x11223344, 0x55667788};
+        std::memcpy(ram.data() + 0x60, wide, sizeof wide);
+        PM4DrawStats stats;
+        PM4DrawCollector collector{memory, stats};
+        const std::vector<std::uint32_t> words = {
+            0xc0044000, 5u | 5u << 8, 0xcafef00d, 0, std::uint32_t(base + 0x10), 0,               // immediate to memory
+            0xc0044000, 1u | 5u << 8 | 1u << 16, std::uint32_t(base + 0x60), 0, std::uint32_t(base + 0x20), 0, // 64-bit copy
+            0xc0044000, 5u, 7, 0, 0x2c4c, 0,                                                       // to a register
+            0xc0071e00, 0x2f, std::uint32_t(base), 0, 1, 0, 0, 0, 0,                               // ATOMIC_MEM
+            0xc0009900, 0,                                                                          // unknown opcode 0x99
+            0xc0001000, 0,                                                                          // NOP
+        };
+        collector.execute(words.data(), words.size(), [](const PM4Draw&) {});
+        std::uint32_t got[3] = {};
+        std::memcpy(&got[0], ram.data() + 0x10, 4); std::memcpy(&got[1], ram.data() + 0x20, 8);
+        assert(got[0] == 0xcafef00d && got[1] == 0x11223344 && got[2] == 0x55667788);
+        assert(stats.copyDataWrites == 2 && stats.ignored[0x40] == 1 && stats.ignored[0x1e] == 1 && stats.lastAtomic == 0x2f);
+        assert(stats.unknown[0x99] == 1 && stats.unknown[0x10] == 0 && stats.failed == 0);
+        const std::string report = stats.ignoredReport();
+        assert(report.find("ATOMIC_MEM ×1 (dernière opération 0x2f)") != std::string::npos);
+        assert(report.find("\nPaquets inconnus : 0x99 ×1") != std::string::npos);
+        assert(stats.depthReport().find("COPY_DATA : 2") != std::string::npos);
+        std::puts("PASS COPY_DATA writes memory in order; ATOMIC_MEM and unknown packets are reported");
+    }
+    {
         // Indirect draws: SET_BASE 1, then the counts read from memory; the
         // first vertex or base vertex and first instance land in the VS user
         // SGPRs named by BASE_VTX_LOC and START_INST_LOC.
