@@ -47,6 +47,16 @@ int main() {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::puts("SKIP native textures: no Metal device"); return 0; }
         id<MTLCommandQueue> queue = [device newCommandQueue];
+        // 0. An S# with a DEPTH_COMPARE_FUNC but read by a plain image_sample
+        // (Sleeping Dogs' legal screen: 0x00007400, ALWAYS) keeps its Metal
+        // sampler: only image_sample_c compares, in software. Refused, the
+        // native-only program drew transparent black over the whole screen.
+        {
+            MTLSamplerDescriptor* plain = PM4MetalRenderer::nativeSamplerDescriptor({0x00007400u, 0x00fff000u, 0x0af00000u, 0});
+            assert(plain && plain.sAddressMode == MTLSamplerAddressModeRepeat && plain.tAddressMode == MTLSamplerAddressModeRepeat);
+            assert(plain.magFilter == MTLSamplerMinMagFilterLinear && plain.minFilter == MTLSamplerMinMagFilterLinear);
+            std::puts("PASS native sampler: a depth compare function does not refuse a plain sample's sampler");
+        }
         // 1. Conformance.
         const std::string source = gcnMetalPrelude(true) + R"MSL(
 kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]],
