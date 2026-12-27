@@ -55,6 +55,7 @@ struct MaxPS4MacGameView: View {
     @State private var savedReport: URL?
     @AppStorage("maxps4.display.scaling") private var scaling = "fit"
     @AppStorage("maxps4.video.height") private var outputHeight = 1080
+    @AppStorage("maxps4.video.unlockedRate") private var unlockedRate = false
     @AppStorage("maxps4.display.fpsCounter") private var fpsCounter = true
     private let poll = Timer.publish(every: 1.0 / 120, on: .main, in: .common).autoconnect()
     private var title: String { MaxPS4GameFolders.shared.describe(directory).name }
@@ -105,7 +106,8 @@ struct MaxPS4MacGameView: View {
         let addons = MaxPS4GameFolders.shared.addons(for: directory)
         // The iPhone app's defaults: TSO and native textures on, no profiler.
         session.start(url: directory, update: update, addons: addons, device: device,
-                      nativeTextures: true, tso: true, outputHeight: outputHeight)
+                      nativeTextures: true, tso: true, outputHeight: outputHeight,
+                      unlockedRate: unlockedRate)
     }
     private func escape() {
         if showingReport { showingReport = false; return }

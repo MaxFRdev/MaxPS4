@@ -73,6 +73,7 @@ struct MaxPS4MacSettingsView: View {
     @AppStorage("maxps4.display.scaling") private var scaling = "fit"
     @AppStorage("maxps4.video.height") private var outputHeight = 1080
     @AppStorage("maxps4.display.fpsCounter") private var fpsCounter = true
+    @AppStorage("maxps4.video.unlockedRate") private var unlockedRate = false
     var body: some View {
         Form {
             Picker("Image", selection: $scaling) {
@@ -85,7 +86,8 @@ struct MaxPS4MacSettingsView: View {
                 Text("720p").tag(720)
             }
             Toggle("Compteur d’images par seconde", isOn: $fpsCounter)
-            Text("La résolution s’applique au prochain lancement d’un jeu.")
+            Toggle("Débloquer 60 images/s (jeux limités à 30 par la PS4)", isOn: $unlockedRate)
+            Text("La résolution et les 60 images/s s’appliquent au prochain lancement d’un jeu.")
                 .font(.footnote).foregroundStyle(.secondary)
         }
         .formStyle(.grouped)
