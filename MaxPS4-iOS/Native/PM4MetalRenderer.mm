@@ -2402,7 +2402,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             std::fprintf(stderr, "  fast clear %d mots %08x %08x · relevé de la cible :%s\n", d.fastClear, d.clearWords[0], d.clearWords[1],
                          drawsInto(d.target).c_str());
             std::fprintf(stderr, "  sites (%zu mots) :", siteTable_.size());
-            for (std::size_t k = 0; k < siteTable_.size() && k < 32; ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
+            for (std::size_t k = 0; k < siteTable_.size(); ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
             std::fprintf(stderr, "\n");
         }
         if (encoder != usedEncoder_) { usedEncoder_ = encoder; usedTextures_.clear(); }
