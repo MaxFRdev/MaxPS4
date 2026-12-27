@@ -3344,6 +3344,21 @@ extern "C" int32_t maxps4_fex_engine_gnm_complete(maxps4_fex_engine* engine, uin
     if (!engine || success>1) return -EINVAL;
     return engine->libkernel.graphics().complete(ticket,success!=0);
 }
+extern "C" int32_t maxps4_fex_engine_gnm_capture(maxps4_fex_engine* engine, const char* path, uint32_t frames) {
+    if (!engine || !path) return -EINVAL;
+    return engine->libkernel.graphics().capture_start(path, frames);
+}
+extern "C" int32_t maxps4_fex_engine_gnm_capture_flip(maxps4_fex_engine* engine, uint64_t address,
+    uint32_t width, uint32_t height, char* state, size_t capacity) {
+    if (!engine) return -EINVAL;
+    const std::string text = engine->libkernel.graphics().capture_flip(address, width, height);
+    if (state && capacity) {
+        const size_t n = std::min(capacity - 1, text.size());
+        std::memcpy(state, text.data(), n);
+        state[n] = 0;
+    }
+    return 0;
+}
 extern "C" int32_t maxps4_fex_engine_gnm_software_status(maxps4_fex_engine* engine, uint32_t* draws,
     uint32_t* rendered, uint32_t* failed, char* error, size_t capacity) {
     if (!engine) return -EINVAL;

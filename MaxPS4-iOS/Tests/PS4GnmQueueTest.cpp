@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <unistd.h>
 using namespace maxps4;
 namespace {
 void benchmark(bool withSync) {
@@ -229,6 +230,27 @@ int main(int argc, char** argv) {
     assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0 && interrupts==1);
     const auto stats=queue.software_stats();
     assert(stats.draws==1 && stats.skipped==1 && stats.failed==0 && stats.error.empty());
+    // A capture of the software backend (boot probe): armed, it starts at the
+    // next displayed frame, records the collector state, each submission and
+    // each flip, and ends after the frames asked for.
+    {
+        const std::string path="/tmp/maxps4-gnm-queue-capture-"+std::to_string(getpid())+".mxcap";
+        assert(queue.capture_start("",1)==-EINVAL && queue.capture_start(path,0)==-EINVAL);
+        assert(queue.capture_flip(0x500000,16,8).empty()); // nothing armed
+        assert(queue.capture_start(path,1)==0);
+        assert(queue.capture_flip(0x500000,16,8)=="en cours");
+        assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0 && interrupts==1);
+        assert(queue.capture_flip(0x500000,16,8).rfind("terminée : ",0)==0);
+        assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0); // after the end: not recorded
+        const auto capture=gpu::PM4Capture::load(path);
+        assert(capture.error.empty());
+        std::vector<uint32_t> kinds;
+        for(const auto& r:capture.records) if(r.kind!=3 && r.kind!=6) kinds.push_back(r.kind);
+        assert((kinds==std::vector<uint32_t>{1,4,2,4}));
+        assert(capture.records[1].b==0x500000 && capture.records[1].a==(16U|8U<<16));
+        std::remove(path.c_str());
+        std::puts("PASS GNM software backend capture: state, submissions and flips between two displayed frames");
+    }
     assert(queue.backend(PS4GnmQueue::diagnostic)==0 && !queue.null_backend() && queue.software_stats().draws==0);
     // Host completion precedes synchronization retirement, and a failed GPU
     // submission must not publish labels/events or accept further work.
