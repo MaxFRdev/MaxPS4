@@ -1459,9 +1459,15 @@ id<MTLTexture> PM4MetalRenderer::decodedTexture(const DecodedKey& key, std::uint
         if (now - found->second.checked < std::chrono::milliseconds(250)) { found->second.batch = batchSerial_; return found->second.texture; }
     }
     mark = 1469598103934665603ull;
+    // The guest's own bytes when the whole image is mapped in one view: one
+    // lookup instead of one guarded read per 4 KiB page (a 4 MiB city texture
+    // was 1024 reads, every check, for every texture of the frame).
+    const std::uint8_t* host = hostView ? static_cast<const std::uint8_t*>(hostView(base, bytes)) : nullptr;
     for (std::uint64_t at = 0; at < bytes; at += 4096) {
         std::uint8_t sample[16] = {};
-        copyGuest(base + at, sample, std::min<std::uint64_t>(bytes - at, sizeof sample));
+        const std::uint64_t size = std::min<std::uint64_t>(bytes - at, sizeof sample);
+        if (host) std::memcpy(sample, host + at, size);
+        else copyGuest(base + at, sample, size);
         for (const std::uint8_t byte : sample) mark = (mark ^ byte) * 1099511628211ull;
     }
     if (found != bc7Textures_.end() && found->second.mark == mark) {
@@ -1501,6 +1507,27 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
     ++texturesDecoded;
     std::vector<std::uint8_t> blocks(bytes);
     copyGuest(base, blocks.data(), bytes);
+    // A GPU that samples BC itself (A17 Pro and M1 or later) gets the blocks
+    // as they are, only put back in linear order: no CPU decode (about 2 ms a
+    // texture, 23 s of 110 in Sleeping Dogs' city) and a texture 4 to 8 times
+    // smaller, so the 512 MiB budget keeps the city's textures instead of
+    // decoding them again. Sizes that are not whole blocks stay decoded.
+    if (const MTLPixelFormat compressed = bcFormat(dfmt, snorm); compressed != MTLPixelFormatInvalid && width % 4 == 0 && height % 4 == 0) {
+        const std::uint64_t linearRow = blocksWide * blockBytes;
+        std::vector<std::uint8_t> linear(linearRow * blocksHigh);
+        for (std::uint64_t y = 0; y < blocksHigh; ++y) for (std::uint64_t x = 0; x < blocksWide; ++x) {
+            const std::uint64_t at = gcnElementOffset(tiling, unsigned(x), unsigned(y), unsigned(blocksWide), unsigned(blockBytes));
+            std::memcpy(linear.data() + y * linearRow + x * blockBytes, blocks.data() + at, blockBytes);
+        }
+        auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:compressed width:width height:height mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        if (id<MTLTexture> texture = [device_ newTextureWithDescriptor:descriptor]) {
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:linear.data() bytesPerRow:linearRow];
+            ++texturesKeptCompressed;
+            keepDecoded(key, texture, mark, linear.size());
+            return texture;
+        }
+    }
     const std::uint64_t rowBytes = blocksWide * 4 * pixelBytes;
     std::vector<std::uint8_t> pixels(rowBytes * blocksHigh * 4);
     for (std::uint64_t y = 0; y < blocksHigh; ++y) for (std::uint64_t x = 0; x < blocksWide; ++x) {
@@ -1542,6 +1569,27 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
     [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
     keepDecoded(key, texture, mark, pixels.size());
     return texture;
+}
+
+// The Metal BC format of a BC T# (DFMT 35-41), or Invalid when this GPU does
+// not sample BC: the renderer then decodes on the CPU. `snorm` as bc7Texture:
+// signed BC4/BC5/BC6H, sRGB BC1-3 and BC7.
+MTLPixelFormat PM4MetalRenderer::bcFormat(unsigned dfmt, bool snorm) {
+    if (bcSampled_ < 0) {
+        bcSampled_ = 0;
+        if (@available(macOS 11.0, iOS 16.4, *)) bcSampled_ = device_.supportsBCTextureCompression && !decodeBC ? 1 : 0;
+    }
+    if (!bcSampled_ || decodeBC) return MTLPixelFormatInvalid;
+    switch (dfmt) {
+    case 35: return snorm ? MTLPixelFormatBC1_RGBA_sRGB : MTLPixelFormatBC1_RGBA;
+    case 36: return snorm ? MTLPixelFormatBC2_RGBA_sRGB : MTLPixelFormatBC2_RGBA;
+    case 37: return snorm ? MTLPixelFormatBC3_RGBA_sRGB : MTLPixelFormatBC3_RGBA;
+    case 38: return snorm ? MTLPixelFormatBC4_RSnorm : MTLPixelFormatBC4_RUnorm;
+    case 39: return snorm ? MTLPixelFormatBC5_RGSnorm : MTLPixelFormatBC5_RGUnorm;
+    case 40: return snorm ? MTLPixelFormatBC6H_RGBFloat : MTLPixelFormatBC6H_RGBUfloat;
+    case 41: return snorm ? MTLPixelFormatBC7_RGBAUnorm_sRGB : MTLPixelFormatBC7_RGBAUnorm;
+    default: return MTLPixelFormatInvalid;
+    }
 }
 
 // An uncompressed T# in tile mode 13 (Thin_1dThin, non-displayable micro
@@ -1924,8 +1972,19 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (commands != sharedOwner_) { shared_.clear(); sharedOwner_ = commands; }
         bool own[16] = {};
         std::uint64_t total = 0;
+        // An image of 64 KiB or more (and under 1 MiB) is shared too when the
+        // guest can be mapped in place: Sleeping Dogs' city draws copied
+        // 150 KB each, mostly the same textures draw after draw (18 s of 110).
+        auto holdsImage = [&](const PM4Range& r) {
+            for (const auto& t : scanner_.images()) {
+                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+                if (image >= r.base && image - r.base < r.size) return true;
+            }
+            return false;
+        };
         for (std::size_t k = 0, n = 0; k < ranges.size(); ++k) {
-            if (ranges[k].size >= sharedRangeBytes && n < slotCount) { own[k] = true; ++n; }
+            const bool large = ranges[k].size >= sharedRangeBytes || (hostView && ranges[k].size >= sharedImageBytes && holdsImage(ranges[k]));
+            if (large && n < slotCount) { own[k] = true; ++n; }
             else drawState.ranges[3 * k + 2] = appendPM4UploadRange(ranges[k], total);
         }
         // A range a kernel stored in place is read in place too, after the

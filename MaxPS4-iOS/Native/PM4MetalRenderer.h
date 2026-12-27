@@ -659,6 +659,7 @@ private:
     std::uint64_t scanWrites_ = 0;
     const std::vector<PM4Range>& scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel);
     static constexpr std::uint64_t sharedRangeBytes = 1ull << 20;
+    static constexpr std::uint64_t sharedImageBytes = 64ull << 10; // An image's range, with hostView.
     struct Shared { id<MTLBuffer> buffer; std::uint64_t offset; }; // the range's first byte in `buffer`
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> inPlace_; // Guest ranges the GPU reads directly.
@@ -674,7 +675,13 @@ private:
     void keepDecoded(const DecodedKey& key, id<MTLTexture> texture, std::uint64_t mark, std::uint64_t bytes);
 public:
     double textureMs = 0; unsigned texturesDecoded = 0;
+    // BC images given to the GPU as blocks (of texturesDecoded), not decoded.
+    unsigned texturesKeptCompressed = 0;
+    // Tests: decode BC on the CPU even where the GPU samples it.
+    bool decodeBC = false;
 private:
+    int bcSampled_ = -1; // supportsBCTextureCompression, asked once.
+    MTLPixelFormat bcFormat(unsigned dfmt, bool snorm);
     id<MTLTexture> bc7Texture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt, bool snorm = false,
                               unsigned tiling = 13);
     id<MTLTexture> thinTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt,
