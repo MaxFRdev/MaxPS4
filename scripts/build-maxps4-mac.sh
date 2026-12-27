@@ -29,12 +29,20 @@ cp "$LIB" "$APP/Contents/Frameworks/"
 # The app icon: the same artwork as the iPhone app.
 ICONSET=build/mac/MaxPS4.iconset
 rm -rf "$ICONSET"; mkdir -p "$ICONSET"
+# Real PNGs at 72 dpi (iconutil refuses others); an icon that still fails
+# leaves the app with the default icon rather than failing the build.
 for size in 16 32 128 256 512; do
-  sips -z $size $size MaxPS4-iOS/Resources/MaxPS4ExactIcon.png --out "$ICONSET/icon_${size}x${size}.png" >/dev/null
-  sips -z $((size * 2)) $((size * 2)) MaxPS4-iOS/Resources/MaxPS4ExactIcon.png --out "$ICONSET/icon_${size}x${size}@2x.png" >/dev/null
+  for scale in 1 2; do
+    name="icon_${size}x${size}$([ $scale = 2 ] && echo @2x).png"
+    sips -s format png -s dpiWidth 72 -s dpiHeight 72 -z $((size * scale)) $((size * scale)) \
+      MaxPS4-iOS/Resources/MaxPS4ExactIcon.png --out "$ICONSET/$name" >/dev/null
+  done
 done
-iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/MaxPS4.icns"
-/usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string MaxPS4" "$APP/Contents/Info.plist" 2>/dev/null || true
+if iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/MaxPS4.icns"; then
+  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string MaxPS4" "$APP/Contents/Info.plist" 2>/dev/null || true
+else
+  echo "::warning::App icon not generated (iconutil)"
+fi
 # Ad hoc signatures: the runtime first, then the app with its JIT entitlement.
 codesign --force --sign - "$APP/Contents/Frameworks/libMaxPS4FEXRuntime.dylib"
 codesign --force --sign - --entitlements MaxPS4-macOS/MaxPS4.entitlements "$APP"
