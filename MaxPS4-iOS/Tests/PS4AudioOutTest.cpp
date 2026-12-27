@@ -149,6 +149,10 @@ int main() {
     std::thread game([&] { for (int i = 0; i < 50; ++i) assert(audio.output(paced, samples) == 512); });
     for (int i = 0; i < 200; ++i) { (void)audio.read(out.data(), 128); std::this_thread::yield(); }
     game.join();
+    // Empty the ring: how much the reader took above depends on the host's
+    // scheduling, and a ring left nearly full would drop the half of it that
+    // the paused Output below pushes over the limit (a busy macOS runner).
+    while (audio.read(out.data(), 4096) > 0) {}
 
     // The host's pause (its menu, the app in the background): nothing reads
     // the rings, and Output waits instead of filling them; it goes on once
