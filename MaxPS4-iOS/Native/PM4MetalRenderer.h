@@ -246,7 +246,8 @@ public:
     unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
-    unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
+    unsigned rangesKeptInArena = 0; // ranges a draw read from an earlier draw's copy in the arena
+    unsigned copiesReused = 0; // draws whose small ranges were all in the arena already (no write since)
     std::uint64_t copiedBytes = 0, copiedRanges = 0; // guest bytes and ranges copied into draws' buffers
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
@@ -594,6 +595,7 @@ private:
     // Kernels using LDS (GCNTranslation::lds), with its size in bytes (from
     // COMPUTE_PGM_RSRC2.LDS_SIZE, 512-byte units): threadgroup memory 0.
     std::map<std::pair<std::uint64_t, std::uint32_t>, unsigned> ldsKernels_;
+    std::set<std::pair<std::uint64_t, std::uint32_t>> voteKernels_; // of those, with their votes in device memory
     id<MTLComputePipelineState> kernel(const PM4Dispatch& dispatch);
     // 0: not a fill; 1: Gnmx's table fill; 2: a fill with one value from a constant buffer.
     int fillProgram(std::uint64_t address);
@@ -637,16 +639,14 @@ private:
     // fills, compute results written back): a count, so that a copy taken
     // before tells it may be stale.
     std::uint64_t guestWrites_ = 0;
-    // The last draw's copy of its small ranges (those not in a shared
-    // buffer), in this command buffer: a draw reading the same ranges, with
-    // no guest write since and the same guest bytes, binds it instead.
-    struct LastCopy {
-        id<MTLCommandBuffer> commands = nil;
-        id<MTLBuffer> memory = nil;
-        std::uint64_t writes = 0, total = 0;
-        std::vector<PM4Range> ranges;
-    } lastCopy_;
-    std::vector<std::uint8_t> compare_; // guest bytes read to compare with lastCopy_ (no hostView)
+    std::vector<std::uint8_t> compare_; // guest bytes read by sameGuest (no hostView)
+    // This command buffer's arena: the small ranges of its draws, each copied
+    // once (by guest base and size, at its offset) while no kernel stored.
+    static constexpr std::uint64_t arenaBytes = 8ull << 20;
+    id<MTLCommandBuffer> arenaOwner_ = nil;
+    id<MTLBuffer> arena_ = nil;
+    std::uint64_t arenaUsed_ = 0, arenaWrites_ = 0;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> arenaRanges_;
     // Linear texture views by buffer, offset, format, size and row pitch, for
     // the command buffer `viewsOwner_` (nativeTexture).
     using ViewKey = std::tuple<void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
@@ -659,6 +659,7 @@ private:
     std::uint64_t scanWrites_ = 0;
     const std::vector<PM4Range>& scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel);
     static constexpr std::uint64_t sharedRangeBytes = 1ull << 20;
+    static constexpr std::uint64_t sharedImageBytes = 64ull << 10; // An image's range, with hostView.
     struct Shared { id<MTLBuffer> buffer; std::uint64_t offset; }; // the range's first byte in `buffer`
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> inPlace_; // Guest ranges the GPU reads directly.
@@ -674,7 +675,13 @@ private:
     void keepDecoded(const DecodedKey& key, id<MTLTexture> texture, std::uint64_t mark, std::uint64_t bytes);
 public:
     double textureMs = 0; unsigned texturesDecoded = 0;
+    // BC images given to the GPU as blocks (of texturesDecoded), not decoded.
+    unsigned texturesKeptCompressed = 0;
+    // Tests: decode BC on the CPU even where the GPU samples it.
+    bool decodeBC = false;
 private:
+    int bcSampled_ = -1; // supportsBCTextureCompression, asked once.
+    MTLPixelFormat bcFormat(unsigned dfmt, bool snorm);
     id<MTLTexture> bc7Texture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt, bool snorm = false,
                               unsigned tiling = 13);
     id<MTLTexture> thinTexture(std::uint64_t base, std::uint64_t width, std::uint64_t height, std::uint64_t pitch, unsigned dfmt,

@@ -549,7 +549,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
         }
         setStage("fermée")
     }
-    func run(url: URL, update: URL? = nil, addons: [MaxPS4GameFolders.Addon] = [], device: MTLDevice, nativeTextures: Bool = false, tso: Bool = true, outputHeight: Int = 1080, profiling: Bool = false, frameTiming: Bool = false, exec: ExecRequest? = nil, progress: @escaping @Sendable (String) -> Void) -> String {
+    func run(url: URL, update: URL? = nil, addons: [MaxPS4GameFolders.Addon] = [], device: MTLDevice, nativeTextures: Bool = false, tso: Bool = true, outputHeight: Int = 1080, unlockedRate: Bool = false, profiling: Bool = false, frameTiming: Bool = false, exec: ExecRequest? = nil, progress: @escaping @Sendable (String) -> Void) -> String {
         execRequest = nil
         dispatchPrecondition(condition: .onQueue(MaxPS4FEXMetalExecution.queue))
         let scoped = url.startAccessingSecurityScopedResource()
@@ -586,6 +586,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
             guard loaded == 0 else { throw failure(String(cString: diagnostic), loaded) }
             // The output resolution the game is told (sceVideoOutGetResolutionStatus).
             _ = maxps4_fex_engine_videoout_output(opened, outputHeight == 720 ? 1280 : 1920, outputHeight == 720 ? 720 : 1080)
+            _ = maxps4_fex_engine_videoout_unlock_rate(opened, unlockedRate ? 1 : 0)
             _ = maxps4_fex_engine_set_profiling(opened, profiling ? 1 : 0)
             _ = maxps4_fex_engine_set_system_language(opened, MaxPS4Language.ps4LanguageID)
             // Installed add-on contents: listed to the game, mounted at /addcont0 on request.
@@ -743,7 +744,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
     private static var draining: MaxPS4GameSource? // App-wide: a new game screen waits for it too.
     private var launched = false
     private var diagnosticSessionStart: Date?
-    func start(url: URL, update: URL? = nil, addons: [MaxPS4GameFolders.Addon] = [], device: MTLDevice, nativeTextures: Bool = false, tso: Bool = true, outputHeight: Int = 1080, profiling: Bool = false, frameTiming: Bool = false) {
+    func start(url: URL, update: URL? = nil, addons: [MaxPS4GameFolders.Addon] = [], device: MTLDevice, nativeTextures: Bool = false, tso: Bool = true, outputHeight: Int = 1080, unlockedRate: Bool = false, profiling: Bool = false, frameTiming: Bool = false) {
         stop()
         let source = MaxPS4GameSource(), id = UUID()
         generation = id; self.source = source; worker = source; running = true
@@ -783,13 +784,13 @@ final class MaxPS4GameSource: @unchecked Sendable {
                     self.report = text
                 }
             }
-            var result = source.run(url: url, update: update, addons: addons, device: device, nativeTextures: nativeTextures, tso: tso, outputHeight: outputHeight, profiling: profiling, frameTiming: frameTiming, progress: progress)
+            var result = source.run(url: url, update: update, addons: addons, device: device, nativeTextures: nativeTextures, tso: tso, outputHeight: outputHeight, unlockedRate: unlockedRate, profiling: profiling, frameTiming: frameTiming, progress: progress)
             // The game replaced itself (sceSystemServiceLoadExec): boot what it
             // asked for, a few times at most, unless the session was stopped.
             var relaunches = 0
             while let exec = source.execRequest, relaunches < 4, !source.isStopped {
                 relaunches += 1
-                result = source.run(url: url, update: update, addons: addons, device: device, nativeTextures: nativeTextures, tso: tso, outputHeight: outputHeight, profiling: profiling, frameTiming: frameTiming, exec: exec, progress: progress)
+                result = source.run(url: url, update: update, addons: addons, device: device, nativeTextures: nativeTextures, tso: tso, outputHeight: outputHeight, unlockedRate: unlockedRate, profiling: profiling, frameTiming: frameTiming, exec: exec, progress: progress)
             }
             DispatchQueue.main.async {
                 guard let self else { return }

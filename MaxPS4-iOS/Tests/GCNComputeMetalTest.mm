@@ -177,7 +177,11 @@ int main() {
             options.stage = GCNStage::compute; options.name = "cs_lds"; options.userCount = 16;
             const auto cs = translateGCN(actual.memory, ldsCS, options);
             if (!cs || !cs.lds) { std::printf("FAIL LDS translation: %s\n", cs.error.c_str()); return 1; }
-            const std::string text = gcnMetalPrelude() + cs.source + gcnMetalComputeEntry("cs_lds", true);
+            // The group's vote in threadgroup memory, then in device memory
+            // (an LDS of all 32 KiB leaves no room for it there).
+            for (const bool deviceVote : {false, true}) {
+            const std::string text = gcnMetalPrelude() + (deviceVote ? gcnDeviceVote() : std::string()) + cs.source +
+                                     gcnMetalComputeEntry("cs_lds", true, false, deviceVote);
             id<MTLLibrary> kernels = [device newLibraryWithSource:[NSString stringWithUTF8String:text.c_str()] options:nil error:&error];
             if (!kernels) { std::printf("FAIL LDS MSL: %s\n", error.localizedDescription.UTF8String); return 1; }
             id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:[kernels newFunctionWithName:@"gcn_compute"] error:&error];
@@ -192,7 +196,8 @@ int main() {
             [stage setComputePipelineState:pipeline];
             [stage setBuffer:output offset:0 atIndex:0];
             [stage setBytes:&state length:sizeof state atIndex:1];
-            [stage setThreadgroupMemoryLength:16 + 512 atIndex:0];
+            [stage setThreadgroupMemoryLength:deviceVote ? 512 : 16 + 512 atIndex:0];
+            if (deviceVote) [stage setBuffer:[device newBufferWithLength:2 * 4 options:MTLResourceStorageModeShared] offset:0 atIndex:3];
             [stage dispatchThreadgroups:MTLSizeMake(2, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
             [stage endEncoding];
             [run commit];
@@ -200,8 +205,9 @@ int main() {
             if (run.error) { std::printf("FAIL LDS GPU: %s\n", run.error.localizedDescription.UTF8String); return 1; }
             const auto* stored = static_cast<const std::uint8_t*>(output.contents);
             for (std::size_t k = 0; k < expected.bytes.size(); ++k) if (stored[k] != expected.bytes[k]) {
-                std::printf("FAIL LDS: byte 0x%zx is %u, not %u\n", k, stored[k], expected.bytes[k]);
+                std::printf("FAIL LDS%s: byte 0x%zx is %u, not %u\n", deviceVote ? " (device vote)" : "", k, stored[k], expected.bytes[k]);
                 return 1;
+            }
             }
             std::uint32_t last; std::memcpy(&last, expected.bytes.data() + computeBuffer + 4 * 127 - Arena::start, 4);
             assert(last == 62);

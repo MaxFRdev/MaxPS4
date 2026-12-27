@@ -1396,14 +1396,21 @@ inline GCNTranslation translateGCN(const GCNMemory& memory, std::uint64_t entry,
 // copied 16 MiB back each, 252 GB in a session). It also takes the slot
 // buffers (buffer(5) up, GCN_SLOT_PARAMS): large ranges read and stored in
 // place, in guest memory itself.
-inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false) {
+// Between gcnMetalPrelude() and a compute program's source, with
+// gcnMetalComputeEntry(..., deviceVote true): its group votes go to device
+// memory (buffer(3), a word per thread group), the LDS alone in threadgroup memory.
+inline std::string gcnDeviceVote() { return "#define gcn_group_any(T, b) gcn_group_any_device(M.vote, b)\n"; }
+// `deviceVote` (with lds): threadgroup memory 0 holds only the program's LDS,
+// and buffer(3) one vote word per thread group (gcnDeviceVote).
+inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false, bool deviceVote = false) {
     return "struct GCNDispatchState { ulong base; ulong size; uint user[16]; uint userCount; uint rsrc2; uint rangeCount; uint ldsBytes; ulong ranges[48]; };\n"
            "kernel void gcn_compute(uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]],\n"
            "    device uchar* mem [[buffer(0)]], constant GCNDispatchState& D [[buffer(1)]]" +
            // Writable slots (GCN_SLOT_PARAMS are a draw's, read only).
            std::string(dirty ? ", device atomic_uint* gcn_dirty [[buffer(2)]], device uchar* x0 [[buffer(5)]], device uchar* x1 [[buffer(6)]],\n"
                                "    device uchar* x2 [[buffer(7)]], device uchar* x3 [[buffer(8)]], device uchar* x4 [[buffer(9)]], device uchar* x5 [[buffer(10)]]" : "") +
-           std::string(lds ? ", threadgroup atomic_uint* gcn_group [[threadgroup(0)]]" : "") + ") {\n"
+           std::string(lds ? ", threadgroup atomic_uint* gcn_group [[threadgroup(0)]]" : "") +
+           std::string(lds && deviceVote ? ", device atomic_uint* gcn_votes [[buffer(3)]], uint3 gcn_groups [[threadgroups_per_grid]]" : "") + ") {\n"
            "    GCNLane L; gcn_lane_init(L);\n"
            "    uint n = min(D.userCount, 16u);\n"
            "    for (uint k = 0u; k < n; ++k) L.user[k] = D.user[k];\n"
@@ -1413,7 +1420,8 @@ inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = fals
            "    L.vinit[0] = local.x; L.vinit[1] = local.y; L.vinit[2] = local.z;\n"
            "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n" +
            std::string(dirty ? "    M.dirty = gcn_dirty; M.s = GCNSlots GCN_SLOT_ARGS;\n" : "") +
-           "    " + name + (lds ? "(L, M, Q, gcn_group + 4, D.ldsBytes);\n}\n" : "(L, M, Q);\n}\n");
+           std::string(lds && deviceVote ? "    M.vote = gcn_votes + (group.z * gcn_groups.y + group.y) * gcn_groups.x + group.x;\n" : "") +
+           "    " + name + (!lds ? "(L, M, Q);\n}\n" : deviceVote ? "(L, M, Q, gcn_group, D.ldsBytes);\n}\n" : "(L, M, Q, gcn_group + 4, D.ldsBytes);\n}\n");
 }
 
 // One past the highest bit set in `bits` (at least 1): an array size.
@@ -1498,6 +1506,7 @@ struct GCNMemory { device const uchar* p; ulong base; ulong size; constant ulong
     GCNSlots s;
     constant uint* u; // The draw's table of scalar values, or null.
     device atomic_uint* dirty; // A kernel's stored pages, one bit per 4 KiB (gcnMetalComputeEntry), or null.
+    device atomic_uint* vote;  // This thread group's gcn_group_any_device word, or null (gcnMetalComputeEntry).
 };
 GCN_FN device const uchar* gcn_at(GCNMemory M, ulong o) {
     uint k = uint(o >> 48); o &= 0xfffffffffffful;
@@ -1520,6 +1529,18 @@ GCN_FN bool gcn_group_any(threadgroup atomic_uint* T, bool b) {
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (b) atomic_fetch_or_explicit(vote, 1u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+    return atomic_load_explicit(vote, memory_order_relaxed) != 0u;
+}
+// The same vote in device memory, one word per thread group, for a program
+// whose LDS takes all of Metal's threadgroup memory (32 KiB: Sleeping Dogs'
+// city kernel was refused for the 16 bytes above). gcnDeviceVote() sends the
+// program's gcn_group_any calls here.
+GCN_FN bool gcn_group_any_device(device atomic_uint* vote, bool b) {
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    atomic_store_explicit(vote, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    if (b) atomic_fetch_or_explicit(vote, 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     return atomic_load_explicit(vote, memory_order_relaxed) != 0u;
 }
 GCN_FN bool gcn_lds_inside(uint bytes, uint a) { return a < bytes && bytes - a >= 4u; }
