@@ -33,7 +33,8 @@ rm -rf "$ICONSET"; mkdir -p "$ICONSET"
 # leaves the app with the default icon rather than failing the build.
 for size in 16 32 128 256 512; do
   for scale in 1 2; do
-    name="icon_${size}x${size}$([ $scale = 2 ] && echo @2x).png"
+    suffix=""; if [ "$scale" = 2 ]; then suffix="@2x"; fi
+    name="icon_${size}x${size}${suffix}.png"
     sips -s format png -s dpiWidth 72 -s dpiHeight 72 -z $((size * scale)) $((size * scale)) \
       MaxPS4-iOS/Resources/MaxPS4ExactIcon.png --out "$ICONSET/$name" >/dev/null
   done
