@@ -2509,6 +2509,42 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
               instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     if (!batching_) endPass(encoder, commands);
+    // MAXPS4_TRACE_DEPTH : après chaque dessin sur ce tampon, la profondeur et le stencil
+    // de quelques pixels (centre, quarts), lus sur le GPU à la fin du lot.
+    if (traceDepth && d.depthTarget == traceDepth && depth && depth->texture) {
+        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        id<MTLTexture> probed = depth->texture;
+        static unsigned traced = 0;
+        const unsigned number = ++traced;
+        constexpr unsigned points = 5;
+        id<MTLBuffer> readings = [device_ newBufferWithLength:points * 8 options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> blit = readings ? [commands blitCommandEncoder] : nil;
+        if (blit) {
+            const NSUInteger w = probed.width, h = probed.height;
+            const NSUInteger xs[points] = {w / 2, w / 4, 3 * w / 4, w / 4, 3 * w / 4}, ys[points] = {h / 2, h / 4, h / 4, 3 * h / 4, 3 * h / 4};
+            for (unsigned k = 0; k < points; ++k) {
+                [blit copyFromTexture:probed sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(xs[k], ys[k], 0) sourceSize:MTLSizeMake(1, 1, 1)
+                             toBuffer:readings destinationOffset:8 * k destinationBytesPerRow:4 destinationBytesPerImage:4
+                              options:MTLBlitOptionDepthFromDepthStencil];
+                [blit copyFromTexture:probed sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(xs[k], ys[k], 0) sourceSize:MTLSizeMake(1, 1, 1)
+                             toBuffer:readings destinationOffset:8 * k + 4 destinationBytesPerRow:1 destinationBytesPerImage:1
+                              options:MTLBlitOptionStencilFromDepthStencil];
+            }
+            [blit endEncoding];
+            const unsigned long long ps = d.ps;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer>) {
+                const auto* bytes = static_cast<const std::uint8_t*>(readings.contents);
+                std::string line;
+                char text[48];
+                for (unsigned k = 0; k < points; ++k) {
+                    float z; std::memcpy(&z, bytes + 8 * k, 4);
+                    std::snprintf(text, sizeof text, " (%.4f s%u)", z, bytes[8 * k + 4]);
+                    line += text;
+                }
+                std::fprintf(stderr, "[trace-stencil] %u PS 0x%llx :%s\n", number, ps, line.c_str());
+            }];
+        }
+    }
     // The GPU's own result: a flipped buffer's centre pixel right after each
     // draw into it. The pass ends here (the next draw reopens it, loading what
     // is there) and a blit copies the pixel to a ring the report reads.
