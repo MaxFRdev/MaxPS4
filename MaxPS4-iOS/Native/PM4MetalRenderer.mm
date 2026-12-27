@@ -1962,6 +1962,9 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     deferred_ = false;
     id<MTLRenderPipelineState> state = nil;
     { Stopwatch watch{pipelineMs}; state = pipeline(d, format, depthFormat); }
+    if (!state && traceExit.on)
+        std::fprintf(stderr, "[trace-pipeline] VS 0x%llx PS 0x%llx prim %u : %s · dernier non traduit : %s\n", (unsigned long long)d.vs,
+                     (unsigned long long)d.ps, d.primitive, deferred_ ? "différé" : untranslated_ ? "non traduit" : "échec", lastUntranslated.c_str());
     if (!state && deferred_) { ++drawsDeferred; return true; } // its pipeline is still being built
     if (!state && untranslated_) { ++untranslatedDraws; return true; }
     if (!state) return false;
