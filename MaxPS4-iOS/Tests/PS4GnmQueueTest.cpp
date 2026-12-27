@@ -184,7 +184,8 @@ int main(int argc, char** argv) {
     consumer.join(); assert(queue.snapshot(info,nullptr,0)==-EAGAIN);
     std::puts("PASS GNM bounded owned queue: validation, immutable multi-DCB copies, FIFO, sealing, failure, reset and concurrency");
     // Null backend: a draw, EVENT_WRITE_EOP (32-bit label, interrupt), RELEASE_MEM
-    // (64-bit label, no interrupt), WRITE_DATA to memory and EOS; CCB ignored.
+    // (64-bit label, no interrupt), WRITE_DATA to memory, EOS and COPY_DATA
+    // (an immediate, then the WRITE_DATA label just retired); CCB ignored.
     constexpr uint64_t labels=base+0x200;
     assert(queue.backend(7)==-EINVAL && queue.backend(PS4GnmQueue::null)==0 && queue.null_backend());
     assert(writer.draw_auto(base,7,3,0)==0);
@@ -192,13 +193,36 @@ int main(int argc, char** argv) {
         0xc0044700,0x504,uint32_t(labels),(1U<<29)|(2U<<24),0x1234,0,
         0xc0054900,0x504,2U<<29,uint32_t(labels+8),0,0x89abcdef,0x01234567,
         0xc0033700,5U<<8,uint32_t(labels+16),0,0x55,
-        0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77};
+        0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77,
+        0xc0044000,5U|5U<<8,0xfeed,0,uint32_t(labels+40),0,
+        0xc0044000,1U|5U<<8,uint32_t(labels+16),0,uint32_t(labels+48),0,
+        // MEM_SEMAPHORE: signal labels+56 twice, wait on it once, then wait
+        // on labels+64 at 0 (a wait the CPU never signalled), then write 1
+        // to labels+72 (SIGNAL_TYPE write).
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),7U<<29,
+        0xc0013900,uint32_t(labels+64),7U<<29,
+        0xc0013900,uint32_t(labels+72),(6U<<29)|(1U<<20)};
     for(size_t i=0;i<sizeof(sync)/4;++i) put(base+28+4*i,sync[i],4);
+    put(labels+56,0,8); put(labels+64,0,8); put(labels+72,5,8);
     put(sizes,28+sizeof(sync),4);
     uint32_t interrupts=9;
     assert(queue.submit(1,addresses,sizes,addresses,sizes,&interrupts)==0 && interrupts==1);
     auto get=[&](uint64_t at,size_t bytes) { uint8_t wire[8]{}; assert(memory.read(at,wire,bytes)); return ps4::get_le(wire,bytes); };
     assert(get(labels,4)==0x1234 && get(labels+8,8)==0x0123456789abcdefULL && get(labels+16,4)==0x55 && get(labels+24,4)==0x77);
+    assert(get(labels+40,4)==0xfeed && get(labels+48,4)==0x55);
+    assert(get(labels+56,8)==1 && get(labels+64,8)==0 && get(labels+72,8)==1);
+    // Each retired label is recorded for the stop report, with its source.
+    {
+        maxps4::PS4GpuLabels::Entry e;
+        auto& recorded=maxps4::gpu_labels();
+        assert(recorded.find(labels,4,e) && e.value==0x1234 && e.source==maxps4::PS4GpuLabels::eop);
+        assert(recorded.find(labels+8,8,e) && e.value==0x0123456789abcdefULL && e.source==maxps4::PS4GpuLabels::release_mem);
+        assert(recorded.find(labels+16,4,e) && e.source==maxps4::PS4GpuLabels::write_data);
+        assert(recorded.find(labels+24,4,e) && e.value==0x77 && e.source==maxps4::PS4GpuLabels::eos);
+        assert(recorded.find(labels+48,4,e) && e.value==0x55 && e.source==maxps4::PS4GpuLabels::copy_data);
+    }
     assert(queue.snapshot(info,nullptr,0)==-EAGAIN && queue.allowed()==1 && queue.done()==0 && queue.allowed()==1);
     // A flip needs the trailing 64-dword prepareFlip NOP; it reports its label.
     PS4GnmQueue::PreparedFlip flip;

@@ -12,6 +12,7 @@
 #include "PM4Type3Decoder.hpp"
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -34,6 +35,7 @@ struct PM4DrawStats {
     // to guest memory, and the DE waits that ran the CE up to its next counter.
     unsigned ceWrites = 0, ceLoads = 0, ceDumps = 0, ceWaits = 0, ceIgnored = 0;
     unsigned memoryWrites = 0; // WRITE_DATA to memory applied in stream order
+    unsigned copyDataWrites = 0; // COPY_DATA to memory applied in stream order
     unsigned indirectCalls = 0; // indirect draws and dispatches run from their memory arguments
     std::string error; // the first failure
     // Diagnostics: the registers of the last draw skipped for want of a colour
@@ -80,9 +82,10 @@ struct PM4DrawStats {
             more += line;
             if (!indirectFailure.empty()) more += " · dernier appel de tampon non exécuté : " + indirectFailure;
         }
-        if (memoryWrites || indirectCalls) {
-            char line[96];
-            std::snprintf(line, sizeof line, " · écritures WRITE_DATA : %u · appels indirects : %u", memoryWrites, indirectCalls);
+        if (memoryWrites || copyDataWrites || indirectCalls) {
+            char line[128];
+            std::snprintf(line, sizeof line, " · écritures WRITE_DATA : %u · COPY_DATA : %u · appels indirects : %u",
+                          memoryWrites, copyDataWrites, indirectCalls);
             more += line;
         }
         if (ceWrites || ceLoads || ceDumps || ceWaits || ceIgnored) {
@@ -115,8 +118,14 @@ struct PM4DrawStats {
     // commands or copies are lost. Without this count a game using them only
     // shows a black screen and an empty report.
     std::array<unsigned, 256> ignored{};
+    // Opcodes neither run nor known to have nothing to do: a packet the
+    // collector has never met (its effect, if any, is lost unseen).
+    std::array<unsigned, 256> unknown{};
+    std::uint32_t lastAtomic = 0; // ATOMIC_MEM's first payload dword (operation)
     static const char* ignoredName(unsigned opcode) {
         switch (opcode) {
+        case 0x1e: return "ATOMIC_MEM";
+        case 0x40: return "COPY_DATA (registre ou compteur)";
         case 0x16: return "DISPATCH_INDIRECT";
         case 0x24: return "DRAW_INDIRECT";
         case 0x25: return "DRAW_INDEX_INDIRECT";
@@ -139,8 +148,33 @@ struct PM4DrawStats {
             char item[64];
             std::snprintf(item, sizeof item, "%s%s ×%u", text.empty() ? "" : ", ", ignoredName(op), ignored[op]);
             text += item;
+            if (op == 0x1e) {
+                std::snprintf(item, sizeof item, " (dernière opération 0x%x)", lastAtomic);
+                text += item;
+            }
         }
-        return text.empty() ? text : "\nPaquets non gérés : " + text;
+        std::string strange;
+        for (unsigned op = 0; op < unknown.size(); ++op) {
+            if (!unknown[op]) continue;
+            char item[48];
+            std::snprintf(item, sizeof item, "%s0x%02x ×%u", strange.empty() ? "" : ", ", op, unknown[op]);
+            strange += item;
+        }
+        return (text.empty() ? text : "\nPaquets non gérés : " + text) +
+               (strange.empty() ? strange : "\nPaquets inconnus : " + strange);
+    }
+    // Packets with nothing to draw or write here: synchronization, prefetch,
+    // state the collector does not need, and those the queue retires itself
+    // (EOP, EOS, RELEASE_MEM labels).
+    static bool harmless(unsigned opcode) {
+        switch (opcode) {
+        case 0x10: case 0x13: case 0x20: case 0x22: case 0x23: case 0x28: case 0x33: case 0x36:
+        case 0x3c: case 0x42: case 0x43: case 0x44: case 0x46: case 0x47: case 0x48: case 0x49:
+        case 0x4a: case 0x58: case 0x5f: case 0x68: case 0x6a: case 0x73: case 0x77: case 0x7a:
+        case 0x80: case 0x81: case 0x82: case 0x83: case 0x84: case 0x85: case 0x86: case 0x8b:
+            return true;
+        default: return false;
+        }
     }
 };
 struct PM4Draw {
@@ -357,6 +391,12 @@ private:
             case 0x50: if (!dmaData(data, n)) ++stats_.ignored[0x50]; break;
             case 0x86: if (!ce_.empty()) { ++stats_.ceWaits; runConstantEngine(true); } break; // WAIT_ON_CE_COUNTER
             case 0x37: writeData(data, n); break;
+            case 0x40: { // COPY_DATA: also in stream order, then again at retirement
+                const int copied = memory_.write ? copyData(data, n, memory_.read, memory_.write) : 0;
+                if (copied > 0) ++stats_.copyDataWrites; else if (!copied) ++stats_.ignored[0x40];
+                break;
+            }
+            case 0x1e: ++stats_.ignored[0x1e]; if (n) stats_.lastAtomic = data[0]; break; // ATOMIC_MEM
             case 0x2e: {                                                // DRAW_INDEX_IMMD: count, initiator, indices
                 if (n < 2 || std::uint64_t(data[0]) * indexBytes_ > std::uint64_t(n - 2) * 4) { ++stats_.ignored[0x2e]; break; }
                 collect(data[0], true, 0, draw, reinterpret_cast<const std::uint8_t*>(data + 2));
@@ -410,6 +450,7 @@ private:
                 // Synchronization and prefetch packets have nothing to draw. The
                 // others named by ignoredName are lost: count them for the report.
                 if (PM4DrawStats::ignoredName(packet.opcode)) ++stats_.ignored[packet.opcode];
+                else if (!PM4DrawStats::harmless(packet.opcode)) ++stats_.unknown[packet.opcode];
                 break;
             }
         }
@@ -551,6 +592,31 @@ private:
         if ((data[0] >> 16) & 1) { if (memory_.write(address, &data[n - 1], 4)) ++stats_.memoryWrites; return; }
         if (memory_.write(address, data + 3, 4 * (n - 3))) ++stats_.memoryWrites;
     }
+public:
+    // COPY_DATA (payload: control, source low/high, destination low/high) into
+    // memory (DST_SEL 1, 2 or 5) from memory (SRC_SEL 1 or 2), an immediate (5)
+    // or the GPU clock (9); COUNT_SEL (bit 16) copies 64 bits instead of 32.
+    // 1 when written, 0 when not a copy into memory (registers, counters, GDS),
+    // -1 when the destination cannot be written. A source that cannot be read
+    // writes nothing (0). Shared with PS4GnmQueue's retirement.
+    template <class Read, class Write>
+    static int copyData(const std::uint32_t* data, std::size_t n, const Read& read, const Write& write) {
+        if (n < 5) return 0;
+        const unsigned src = data[0] & 0xf, dst = (data[0] >> 8) & 0xf;
+        const std::size_t bytes = (data[0] >> 16) & 1 ? 8 : 4;
+        if (dst != 1 && dst != 2 && dst != 5) return 0;
+        std::uint64_t value = 0;
+        if (src == 1 || src == 2) {
+            if (!read(std::uint64_t(data[1]) | std::uint64_t(data[2]) << 32, &value, bytes)) return 0;
+        } else if (src == 5) value = std::uint64_t(data[1]) | (bytes == 8 ? std::uint64_t(data[2]) << 32 : 0);
+        else if (src == 9) value = std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+        else return 0;
+        if (bytes == 4) value &= 0xffffffffull;
+        std::uint8_t wire[8];
+        for (std::size_t i = 0; i < 8; ++i) wire[i] = std::uint8_t(value >> (8 * i));
+        return write(std::uint64_t(data[3]) | std::uint64_t(data[4]) << 32, wire, bytes) ? 1 : -1;
+    }
+private:
     // DMA_DATA (CP DMA): a copy or fill of guest memory in submission order,
     // so the draws after it see it (CoD updates its constant buffers this way:
     // without it a post-processing pass read zeros and wrote NaN). Memory to
