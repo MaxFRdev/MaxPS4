@@ -2,6 +2,8 @@ name: MaxPS4 Orbis V3 Test IPA
 on:
   workflow_dispatch:
   pull_request:
+    # ready_for_review: a draft skips the macOS jobs; marking it ready runs them.
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - 'MaxPS4-iOS/**'
       - 'experimental/orbis-v3-staging/**'
@@ -9,9 +11,17 @@ on:
       - '.github/workflows/orbis-v3-test-ipa.yml'
 permissions:
   contents: read
+# A newer push to the same pull request cancels its older runs; pushes to a
+# branch (main's IPA) always run to the end.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   orbis-test-ipa:
-    runs-on: macos-15
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-15' }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
