@@ -320,6 +320,9 @@ enum MaxPS4Reports {
         let crashLog = documents.appendingPathComponent("maxps4-fermeture.txt")
         let faultLog = documents.appendingPathComponent("maxps4-fatal-fault.txt")
         let crash = (try? String(contentsOf: crashLog, encoding: .utf8)) ?? ""
+        // scripts/maxps4-autotest.py writes this before it stops MaxPS4.
+        let stoppedMark = documents.appendingPathComponent("MaxPS4-autotest-stopped.txt")
+        let stopped = (try? stoppedMark.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
         let lives = ((try? manager.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? [])
             .filter { $0.lastPathComponent.hasSuffix("-en-cours.txt") }
         for live in lives {
@@ -335,7 +338,12 @@ enum MaxPS4Reports {
             let file = folder.appendingPathComponent("\(id)-fermeture-\(stamp.string(from: ended)).txt")
             let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "?"
             let revision = (Bundle.main.object(forInfoDictionaryKey: "MaxPS4SourceRevision") as? String).map { " (" + $0.prefix(7) + ")" } ?? ""
-            let cause = crash.isEmpty && faults.isEmpty
+            // The live report is rewritten every second: stopped by the script
+            // means its mark is close to the report's last write.
+            let byAutotest = stopped.map { abs($0.timeIntervalSince(ended)) < 15 } ?? false
+            let cause = crash.isEmpty && faults.isEmpty && byAutotest
+                ? "Arrêtée par le test automatique (scripts/maxps4-autotest.py) : ni plantage ni fermeture par iOS."
+                : crash.isEmpty && faults.isEmpty
                 ? "Aucune trace de plantage enregistrée : iOS a probablement fermé l'app (mémoire, chaleur) ou le plantage n'a pas pu être intercepté."
                 : crash + (faults.isEmpty ? "" : "\nJournal FEXCore (maxps4-fatal-fault.txt) :\n" + faults)
             let report = "MaxPS4 build \(version)\(revision) · rapport de fermeture · dernier état écrit le \(ended)\n\n"
@@ -346,6 +354,7 @@ enum MaxPS4Reports {
             }
         }
         if !lives.isEmpty || !crash.isEmpty { try? manager.removeItem(at: crashLog) }
+        try? manager.removeItem(at: stoppedMark)
     }
     static func write(_ text: String, to file: URL) {
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
