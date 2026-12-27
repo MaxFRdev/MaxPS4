@@ -8,6 +8,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
 mkdir -p build/diagnostics
 RUNTIME=build/mac-runtime
+# The FEX patches apply to the pinned checkout in place and check its
+# pristine text first: start again from it when an earlier build left it patched.
+git -C "$SOURCE" checkout -q -- runtime/sources/fexcore-darwin
 bash scripts/build-fexcore-darwin-ios.sh "$SOURCE" "$RUNTIME" --mac-app
 LIB="$RUNTIME/libMaxPS4FEXRuntime.dylib"
 test -s "$LIB"
