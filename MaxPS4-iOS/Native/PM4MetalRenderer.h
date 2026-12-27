@@ -266,6 +266,7 @@ public:
     unsigned targetReads = 0; // of which, a colour target an earlier draw rendered
     // T#s refused: none captured (per draw), format/tiling, outside the copied
     // ranges, alignment, Metal view refused; and the last refused T#.
+    unsigned targetsResizedKept = 0; // colour targets drawn at another height, their rows kept
     unsigned nativeMisses[5] = {};
     std::string nativeLastMiss;
     // A Metal sampler with S# `s`'s address modes and filters, for an argument

@@ -996,8 +996,20 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
         const unsigned dfmt = (t[1] >> 20) & 63, nfmt = (t[1] >> 26) & 15, tiling = (t[3] >> 20) & 31;
         const unsigned pitch = ((t[4] >> 13) & 0x3fff) + 1, height = ((t[2] >> 14) & 0x3fff) + 1;
-        if (!stored(base, 1) || std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
         const auto held = targets_.find(base);
+        if (!stored(base, 1)) {
+            // A target the kernel only reads: its whole texture in the kernel's
+            // memory, else locate() finds no range holding it and the kernel reads
+            // guest memory, which never holds a target. The scan's footprint is
+            // the T#'s (Sleeping Dogs' lighting: 960x540 of a 1024x576 target),
+            // shorter than the texture, so the copy below was skipped and the
+            // city's light read zero.
+            if (held != targets_.end() && held->second.texture && !held->second.fresh)
+                augmented.push_back({base, std::uint64_t(held->second.texture.width) * held->second.texture.height *
+                                               bytesPerPixel(held->second.texture.pixelFormat)});
+            continue;
+        }
+        if (std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
         if (held != targets_.end() && held->second.texture) {
             if (tiling == 8) continue;
             if (held->second.texture.width != pitch) {
@@ -2137,8 +2149,24 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // These colour targets are rendered, sampled and copied only by the
         // GPU. CPU-visible shared storage is unnecessary for this path.
         descriptor.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> previous = target.texture;
+        const bool kept = previous && !target.fresh && previous.width == d.pitch && previous.pixelFormat == format;
         target = {[device_ newTextureWithDescriptor:descriptor], true, d.format};
         if (!target.texture) return fail("colour target texture");
+        // Only its height changed (a kernel made it from a T# of 540 rows, the
+        // draw's CB says 576): its rows carry over, as the guest's memory would
+        // keep them, instead of a cleared texture losing what the kernel wrote.
+        if (kept) {
+            if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+            if (id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder]) {
+                [blit copyFromTexture:previous sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(previous.width, std::min<NSUInteger>(previous.height, d.height), 1)
+                            toTexture:target.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+                target.fresh = false;
+                ++targetsResizedKept;
+            }
+        }
     }
     // The other colour targets, at target 0's size (see PM4DrawCollector).
     Target* more[7] = {};
