@@ -2267,7 +2267,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // A stencil-only clear leaves depth where it is: the clear draw's depth
     // writes are off (see depthStencilState).
     [encoder setViewport:viewport];
-    [encoder setScissorRect:MTLScissorRect{d.scissor[0], d.scissor[1], d.scissor[2] - d.scissor[0], d.scissor[3] - d.scissor[1]}];
+    {
+        // Inside the attachments: a depth-only draw may keep a depth texture
+        // smaller than its buffer (depthTexture).
+        id<MTLTexture> sized = target.texture ? target.texture : depth ? depth->texture : nil;
+        const NSUInteger right = sized ? std::min<NSUInteger>(d.scissor[2], sized.width) : d.scissor[2];
+        const NSUInteger bottom = sized ? std::min<NSUInteger>(d.scissor[3], sized.height) : d.scissor[3];
+        if (right <= d.scissor[0] || bottom <= d.scissor[1]) {
+            if (!batching_) endPass(encoder, commands);
+            return true; // nothing inside
+        }
+        [encoder setScissorRect:MTLScissorRect{d.scissor[0], d.scissor[1], right - d.scissor[0], bottom - d.scissor[1]}];
+    }
     // Encoders are shared by draws: every draw sets its own depth and faces.
     unsigned stencilRef[2] = {0, 0};
     [encoder setDepthStencilState:depthStencilState(d, stencilRef)];
@@ -3061,6 +3072,12 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
 PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     Target& depth = depthTargets_[d.depthTarget];
     if (depth.texture && depth.texture.width == d.pitch && depth.texture.height == d.height) return &depth;
+    // A draw without colour (a stencil mark, a depth pre-pass) has no target
+    // to match: it keeps the texture as the colour draws sized it. Sized at
+    // the buffer's 2048x1152 instead, each of Sleeping Dogs' light volumes
+    // (clear, mark at 2048x1152, light at 1920x1088) swapped the texture
+    // twice, the stencil marks were lost and the city's lights were rejected.
+    if (!d.colour && depth.texture && !depth.fresh) return &depth;
     MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:d.pitch height:d.height mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; // read by copyDepth
