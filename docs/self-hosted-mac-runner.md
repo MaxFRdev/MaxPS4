@@ -50,5 +50,5 @@ delete the variable. Nothing else changes.
 - One runner runs one job at a time. If a push needs many macOS jobs, install
   a second runner on the same Mac (a second folder, `./config.sh --name mac-2`)
   to run two at once.
-- Jobs that run on both Linux and macOS from a matrix keep using GitHub's
-  macOS runners: a matrix job cannot read the variable.
+- Jobs that run on both Linux and macOS from a matrix send only their macOS
+  entry to the Mac; the Linux and Windows entries stay on GitHub.
