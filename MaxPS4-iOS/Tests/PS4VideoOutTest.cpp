@@ -203,7 +203,12 @@ int main() {
     assert(read(events + 8, 2) != 0xfff3 && read(events + 32 + 8, 2) != 0xfff3);
     const int64_t reopened = video.open(0, 0, 0);
     assert(reopened > 0 && uint64_t(reopened) != port && video.vblank(port) == PS4VideoOut::error(11));
+    // A refused flip (not a pending one) is counted for the stop report; reset forgets it.
+    assert(video.refused_report().empty());
+    video.count_refused(PS4VideoOut::error(10)); video.count_refused(PS4VideoOut::error(6));
+    assert(video.refused_report() == "Flips refusés par VideoOut : 2 (dernière erreur 0x80290006), labels de flip écrits quand même\n");
     video.reset();
+    assert(video.refused_report().empty());
     assert(video.pending(uint64_t(reopened)) == PS4VideoOut::error(11));
     std::puts("PASS linear VideoOut: checked buffers, owned pixels, explicit presentation/vblank, status, events, cancellation and stale handles");
 }
