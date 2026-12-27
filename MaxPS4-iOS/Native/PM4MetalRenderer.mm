@@ -2016,28 +2016,52 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (wanted) { --encodedDraws; return false; }
         }
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
-        // The previous draw's copy when it read the same small ranges (a
-        // mesh drawn again, a material's constants), in this command buffer,
+        // The small ranges go to this command buffer's arena: one buffer
+        // shared by its draws, each range copied once and bound again by every
+        // later draw reading the same range, as long as no kernel stored since
         // and the guest bytes are still those copied (the game may write
-        // between two draws: each sees memory as it is): no new buffer.
-        bool reuse = total && lastCopy_.commands == commands && lastCopy_.writes == guestWrites_ && lastCopy_.total == total;
-        if (reuse) {
-            std::size_t n = 0;
-            for (std::size_t k = 0; k < ranges.size() && reuse; ++k) {
-                if (own[k]) continue;
-                reuse = n < lastCopy_.ranges.size() && lastCopy_.ranges[n].base == ranges[k].base && lastCopy_.ranges[n].size == ranges[k].size;
-                ++n;
-            }
-            reuse = reuse && n == lastCopy_.ranges.size();
-            if (reuse) {
-                Stopwatch watch{copyMs};
-                const auto* previous = static_cast<const std::uint8_t*>(lastCopy_.memory.contents);
-                for (std::size_t k = 0; k < ranges.size() && reuse; ++k)
-                    if (!own[k]) reuse = sameGuest(ranges[k].base, previous + drawState.ranges[3 * k + 2], ranges[k].size);
-            }
+        // between two draws: each sees memory as it is). Sleeping Dogs' city
+        // made one buffer per draw (345 000 in 110 s, 11 µs each) and copied
+        // 150 KB a draw, mostly the materials and meshes of the draw before.
+        if (commands != arenaOwner_ || arenaWrites_ != guestWrites_) {
+            if (commands != arenaOwner_) { arena_ = nil; arenaUsed_ = 0; }
+            arenaRanges_.clear(); arenaOwner_ = commands; arenaWrites_ = guestWrites_;
         }
+        std::uint64_t placedAt[16] = {};
+        bool kept[16] = {};
+        unsigned keptCount = 0, copiedCount = 0;
+        auto place = [&](bool reuse) {
+            keptCount = copiedCount = 0;
+            std::uint64_t end = arenaUsed_;
+            for (std::size_t k = 0; k < ranges.size(); ++k) {
+                kept[k] = false;
+                if (own[k]) continue;
+                if (reuse) {
+                    const auto found = arenaRanges_.find({ranges[k].base, ranges[k].size});
+                    if (found != arenaRanges_.end() &&
+                        sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size)) {
+                        placedAt[k] = found->second; kept[k] = true; ++keptCount;
+                        continue;
+                    }
+                }
+                placedAt[k] = appendPM4UploadRange(ranges[k], end);
+                ++copiedCount;
+            }
+            return end;
+        };
+        std::uint64_t arenaEnd = 0;
         if (total) {
-            memory = reuse ? lastCopy_.memory : uploadBuffer(total, commands);
+            Stopwatch watch{copyMs};
+            arenaEnd = arena_ ? place(true) : 0;
+            if (!arena_ || arenaEnd > arena_.length) {
+                // A new arena (the draw's ranges all go in it): the old one
+                // stays with the draws already encoded against it.
+                const std::uint64_t length = std::max<std::uint64_t>(arenaBytes, total + 256);
+                arena_ = uploadBuffer(length, commands);
+                arenaUsed_ = 0; arenaRanges_.clear();
+                if (arena_) arenaEnd = place(false);
+            }
+            memory = arena_;
         } else {
             // The shader still declares buffer(0) and its unused slots, even
             // when all valid reads go to shared ranges or there are no reads.
@@ -2064,17 +2088,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 drawState.ranges[3 * k + 2] = std::uint64_t(++slotsUsed) << 48 | shared.offset;
                 continue;
             }
-            if (reuse) continue; // already there, from the previous draw
+            drawState.ranges[3 * k + 2] = placedAt[k];
+            if (kept[k]) continue; // already there, copied by an earlier draw
             // An unreadable range stays zero rather than exposing anything else.
             Stopwatch watch{copyMs};
-            copyGuest(ranges[k].base, bytes + drawState.ranges[3 * k + 2], ranges[k].size);
+            copyGuest(ranges[k].base, bytes + placedAt[k], ranges[k].size);
             copiedBytes += ranges[k].size; ++copiedRanges;
+            arenaRanges_[{ranges[k].base, ranges[k].size}] = placedAt[k];
         }
-        if (reuse) ++copiesReused;
-        else if (total) {
-            lastCopy_.commands = commands; lastCopy_.memory = memory; lastCopy_.writes = guestWrites_; lastCopy_.total = total;
-            lastCopy_.ranges.clear();
-            for (std::size_t k = 0; k < ranges.size(); ++k) if (!own[k]) lastCopy_.ranges.push_back(ranges[k]);
+        if (total) {
+            arenaUsed_ = arenaEnd;
+            if (!copiedCount) ++copiesReused;
+            rangesKeptInArena += keptCount;
         }
         drawState.rangeCount = std::uint32_t(ranges.size());
         lastRanges = drawState.rangeCount;

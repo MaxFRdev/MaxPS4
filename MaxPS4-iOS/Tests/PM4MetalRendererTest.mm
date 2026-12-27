@@ -733,7 +733,9 @@ int main() {
         textured.target = targetB;
         assert(isolation.encode(textured, isolated));
         isolation.endBatch();
-        assert(isolation.buffersBuilt == 2 && isolation.buffersReused == 0);
+        // One arena for the command buffer: the changed texture is copied
+        // again to another place in it, the first draw keeps its own bytes.
+        assert(isolation.buffersBuilt == 1 && isolation.buffersReused == 0);
         [isolated commit]; [isolated waitUntilCompleted];
         assert(isolated.status == MTLCommandBufferStatusCompleted && !isolated.error);
         std::uint8_t isolatedPixels[width * height * 4]{};

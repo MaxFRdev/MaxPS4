@@ -246,7 +246,8 @@ public:
     unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
-    unsigned copiesReused = 0; // draws that read the previous draw's copy (the same ranges, no write since)
+    unsigned rangesKeptInArena = 0; // ranges a draw read from an earlier draw's copy in the arena
+    unsigned copiesReused = 0; // draws whose small ranges were all in the arena already (no write since)
     std::uint64_t copiedBytes = 0, copiedRanges = 0; // guest bytes and ranges copied into draws' buffers
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
@@ -637,16 +638,14 @@ private:
     // fills, compute results written back): a count, so that a copy taken
     // before tells it may be stale.
     std::uint64_t guestWrites_ = 0;
-    // The last draw's copy of its small ranges (those not in a shared
-    // buffer), in this command buffer: a draw reading the same ranges, with
-    // no guest write since and the same guest bytes, binds it instead.
-    struct LastCopy {
-        id<MTLCommandBuffer> commands = nil;
-        id<MTLBuffer> memory = nil;
-        std::uint64_t writes = 0, total = 0;
-        std::vector<PM4Range> ranges;
-    } lastCopy_;
-    std::vector<std::uint8_t> compare_; // guest bytes read to compare with lastCopy_ (no hostView)
+    std::vector<std::uint8_t> compare_; // guest bytes read by sameGuest (no hostView)
+    // This command buffer's arena: the small ranges of its draws, each copied
+    // once (by guest base and size, at its offset) while no kernel stored.
+    static constexpr std::uint64_t arenaBytes = 8ull << 20;
+    id<MTLCommandBuffer> arenaOwner_ = nil;
+    id<MTLBuffer> arena_ = nil;
+    std::uint64_t arenaUsed_ = 0, arenaWrites_ = 0;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::uint64_t> arenaRanges_;
     // Linear texture views by buffer, offset, format, size and row pitch, for
     // the command buffer `viewsOwner_` (nativeTexture).
     using ViewKey = std::tuple<void*, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t>;
