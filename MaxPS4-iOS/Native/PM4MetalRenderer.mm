@@ -11,6 +11,7 @@
 #pragma clang diagnostic pop
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <unistd.h>
@@ -2303,18 +2304,41 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::array<std::uint32_t, 8> descriptors[slotsMax] = {};
         std::array<std::uint32_t, 4> samplerWords[slotsMax] = {};
         unsigned found = 0, enabled = 0, filtered = 0;
+        std::string traceMiss[8];
         if (scanner_.images().empty()) ++nativeMisses[0];
         if (commands != viewsOwner_) { views_.clear(); viewsOwner_ = commands; }
         for (std::size_t k = 0; k < scanner_.images().size() && found < slotsMax; ++k) {
             const auto& t = scanner_.images()[k];
             Stopwatch lookupWatch{nativeLookupMs};
-            if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) continue;
+            if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) {
+                if (k < 8) traceMiss[k] = nativeLastMiss;
+                continue;
+            }
+            if (k < 8) traceMiss[k] = "lue";
             samplerWords[found] = scanner_.samplers()[k];
             enabled |= 1u << (found < 4 ? found : found + 4);
             if (!refuseNativeSamplers && (samplers[found] = nativeSampler(samplerWords[found]))) { enabled |= 1u << (found < 4 ? found + 4 : found + 8); ++filtered; }
             descriptors[found++] = t;
         }
         nativeBound_ = found; nativeFiltered_ = filtered;
+        // MAXPS4_TRACE_PS=<adresse> : les T# d'un programme de pixels, lues ou refusées, et sa table de sites.
+        static const std::uint64_t tracePs = [] { const char* v = std::getenv("MAXPS4_TRACE_PS"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        if (tracePs && d.ps == tracePs) {
+            std::fprintf(stderr, "[trace-ps 0x%llx] %zu T# vues par l'analyse, %u liées, erreur PS « %s »\n", (unsigned long long)d.ps,
+                         scanner_.images().size(), found, scanner_.pixelError().c_str());
+            for (std::size_t k = 0; k < scanner_.images().size() && k < 8; ++k) {
+                const auto& t = scanner_.images()[k];
+                const auto& sm = scanner_.samplers()[k];
+                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+                std::fprintf(stderr, "  T#%zu base 0x%llx dfmt %u nfmt %u tiling %u type %u %ux%u : %s | S# %08x %08x %08x %08x | cible %s\n", k,
+                             (unsigned long long)base, (t[1] >> 20) & 63, (t[1] >> 26) & 15, (t[3] >> 20) & 31, t[3] >> 28,
+                             (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, traceMiss[k].c_str(), sm[0], sm[1], sm[2], sm[3],
+                             targets_.count(base) ? "oui" : depthCopies_.count(base) || depthParts_.count(base) ? "profondeur" : "non");
+            }
+            std::fprintf(stderr, "  sites (%zu mots) :", siteTable_.size());
+            for (std::size_t k = 0; k < siteTable_.size() && k < 32; ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
+            std::fprintf(stderr, "\n");
+        }
         if (encoder != usedEncoder_) { usedEncoder_ = encoder; usedTextures_.clear(); }
         auto use = [&](id<MTLTexture> image) {
             if (image && usedTextures_.insert((__bridge const void*)image).second)
