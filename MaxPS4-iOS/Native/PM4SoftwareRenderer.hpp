@@ -16,6 +16,7 @@
 #include "PM4Blend.hpp"
 #include "PM4SurfaceFormat.hpp"
 #include <atomic>
+#include <functional>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -30,12 +31,18 @@ public:
         collector_.depthOnlyDraws = true;
     }
     Stats stats;
+    // Optional, called before each draw or dispatch runs (a capture records
+    // their programs and resources, PS4GnmQueue::capture_start).
+    std::function<void(const PM4Draw&)> onDraw;
+    std::function<void(const PM4Dispatch&)> onDispatch;
     // Executes one submission; register state persists across submissions.
     void execute(const std::uint32_t* words, std::size_t count) {
-        collector_.execute(words, count, [&](const PM4Draw& d) { if (render(d)) ++stats.rendered; },
-                           [&](const PM4Dispatch& c) { if (dispatch(c)) ++stats.dispatchesRun; });
+        collector_.execute(words, count, [&](const PM4Draw& d) { if (onDraw) onDraw(d); if (render(d)) ++stats.rendered; },
+                           [&](const PM4Dispatch& c) { if (onDispatch) onDispatch(c); if (dispatch(c)) ++stats.dispatchesRun; });
     }
     std::uint32_t context(unsigned offset) const { return collector_.context(offset); }
+    // The collector's state between submissions (PM4DrawCollector::persistentState).
+    std::vector<std::uint32_t> persistentState() const { return collector_.persistentState(); }
 
 private:
     struct Vertex { float pos[4] = {0, 0, 0, 1}; std::array<std::array<float, 4>, 32> param{}; };

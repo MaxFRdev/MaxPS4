@@ -106,6 +106,15 @@ int32_t maxps4_fex_engine_gnm_complete(maxps4_fex_engine* engine, uint64_t ticke
 // frequent first with their counts, NUL-terminated and truncated to `capacity`. No FEX runtime lock.
 int32_t maxps4_fex_engine_gnm_software_status(maxps4_fex_engine* engine, uint32_t* draws,
     uint32_t* rendered, uint32_t* failed, char* error, size_t capacity);
+// Software backend capture (PM4Capture.hpp, for Tools/pm4-metal-replay): arms a
+// capture into `path` that starts at the next displayed frame reported by
+// gnm_capture_flip and ends `frames` displayed frames later.
+int32_t maxps4_fex_engine_gnm_capture(maxps4_fex_engine* engine, const char* path, uint32_t frames);
+// A displayed buffer (videoout_target's address and the frame's size): starts an
+// armed capture or is recorded in the running one. Writes its state ("" when
+// none, "en cours", "terminée : …"), NUL-terminated and truncated to `capacity`.
+int32_t maxps4_fex_engine_gnm_capture_flip(maxps4_fex_engine* engine, uint64_t address,
+    uint32_t width, uint32_t height, char* state, size_t capacity);
 // Concurrent host input. Values use PS4 button bits and 0..255 stick/trigger
 // samples (sticks centered at 128). No global execution lock is acquired.
 // Caller retains the engine and serializes against close; connected is 0 or 1.

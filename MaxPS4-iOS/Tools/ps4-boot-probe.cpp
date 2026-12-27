@@ -16,7 +16,12 @@
 // also prints what each guest thread is doing. The question file is read when it appears, then
 // removed: each line "<hex address> <decimal length>" prints that guest memory, so that
 // a stalled game can be examined without a debugger. Game files are only read.
+// With MAXPS4_CAPTURE=<file>, the GPU work of MAXPS4_CAPTURE_FRAMES displayed
+// frames (2 by default) from flip MAXPS4_CAPTURE_FLIP (1 by default) is written
+// to that file (PM4Capture.hpp), to replay it with the Metal renderer on a Mac
+// (Tools/pm4-metal-replay.mm). It holds the game's own data: keep it private.
 #include "../Native/maxps4_fex_runtime.h"
+#include "StoredPNG.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -34,67 +39,22 @@
 #include <unistd.h>
 
 namespace {
-// PNG with stored (uncompressed) deflate blocks: RGBA8, no dependency.
-uint32_t crc(const uint8_t* p, size_t n, uint32_t c = 0xffffffffU) {
-    for (size_t i = 0; i < n; ++i) {
-        c ^= p[i];
-        for (int k = 0; k < 8; ++k) c = (c >> 1) ^ (0xedb88320U & (0U - (c & 1U)));
-    }
-    return c;
-}
-void be32(std::vector<uint8_t>& out, uint32_t v) {
-    for (int s = 24; s >= 0; s -= 8) out.push_back(uint8_t(v >> s));
-}
-void chunk(std::ofstream& f, const char* type, const std::vector<uint8_t>& data) {
-    std::vector<uint8_t> head;
-    be32(head, uint32_t(data.size()));
-    head.insert(head.end(), type, type + 4);
-    uint32_t c = crc(head.data() + 4, 4);
-    c = crc(data.data(), data.size(), c) ^ 0xffffffffU;
-    std::vector<uint8_t> tail;
-    be32(tail, c);
-    f.write((const char*)head.data(), head.size());
-    f.write((const char*)data.data(), data.size());
-    f.write((const char*)tail.data(), tail.size());
-}
+// The frame as RGBA rows, opaque, saved as a PNG (StoredPNG.hpp).
 bool write_png(const std::string& path, const maxps4_videoout_frame& frame, const std::vector<uint8_t>& pixels) {
     const uint32_t w = frame.width, h = frame.height;
     if (!w || !h || uint64_t(frame.pitch_in_pixels) * 4 * h > pixels.size()) return false;
     const bool bgra = frame.pixel_format == 0x80000000U;
-    std::vector<uint8_t> raw;
-    raw.reserve(size_t(h) * (w * 4 + 1));
+    std::vector<uint8_t> rgba;
+    rgba.reserve(size_t(w) * h * 4);
     for (uint32_t y = 0; y < h; ++y) {
-        raw.push_back(0); // Filter: none.
         const uint8_t* row = pixels.data() + size_t(y) * frame.pitch_in_pixels * 4;
         for (uint32_t x = 0; x < w; ++x) {
             const uint8_t* p = row + x * 4;
-            raw.push_back(bgra ? p[2] : p[0]); raw.push_back(p[1]);
-            raw.push_back(bgra ? p[0] : p[2]); raw.push_back(255);
+            rgba.push_back(bgra ? p[2] : p[0]); rgba.push_back(p[1]);
+            rgba.push_back(bgra ? p[0] : p[2]); rgba.push_back(255);
         }
     }
-    std::vector<uint8_t> z{0x78, 0x01};
-    uint32_t a = 1, b = 0;
-    for (size_t at = 0; at < raw.size() || at == 0; ) {
-        const size_t n = std::min<size_t>(65535, raw.size() - at);
-        z.push_back(at + n == raw.size() ? 1 : 0);
-        z.push_back(uint8_t(n)); z.push_back(uint8_t(n >> 8));
-        z.push_back(uint8_t(~n)); z.push_back(uint8_t(~n >> 8));
-        z.insert(z.end(), raw.begin() + at, raw.begin() + at + n);
-        at += n;
-        if (at == raw.size()) break;
-    }
-    for (uint8_t v : raw) { a = (a + v) % 65521; b = (b + a) % 65521; }
-    be32(z, (b << 16) | a);
-    std::vector<uint8_t> ihdr;
-    be32(ihdr, w); be32(ihdr, h);
-    ihdr.insert(ihdr.end(), {8, 6, 0, 0, 0});
-    std::ofstream f(path, std::ios::binary);
-    static const uint8_t signature[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
-    f.write((const char*)signature, 8);
-    chunk(f, "IHDR", ihdr);
-    chunk(f, "IDAT", z);
-    chunk(f, "IEND", {});
-    return bool(f);
+    return maxps4::png::write(path, w, h, rgba);
 }
 // Answers the question file. Guest memory is at its own address in this process;
 // process_vm_readv refuses an unmapped address instead of faulting.
@@ -118,7 +78,9 @@ void answer(const std::string& path) {
     std::remove(path.c_str());
 }
 // Stands in for the display: vblanks, flip completion, saved frames.
-void display(maxps4_fex_engine* engine, const std::string& directory, bool press, const std::string& questions, std::atomic<bool>& done) {
+struct CaptureRequest { std::string path; uint64_t flip = 1; bool running = true; };
+void display(maxps4_fex_engine* engine, const std::string& directory, bool press, const std::string& questions,
+             CaptureRequest capture, std::atomic<bool>& done) {
     uint64_t flips = 0;
     unsigned saved = 0;
     std::vector<uint8_t> pixels, last;
@@ -145,6 +107,19 @@ void display(maxps4_fex_engine* engine, const std::string& directory, bool press
             maxps4_fex_engine_gnm_software_status(engine, &draws, &rendered, &failed, error, sizeof error);
             std::fprintf(stderr, "GPU logiciel : %u dessins, %u rendus, %u échecs%s%s\n", draws, rendered, failed,
                 error[0] ? " : " : "", error);
+        }
+        if (!capture.path.empty() && capture.running && flips >= capture.flip) {
+            maxps4_videoout_frame target{};
+            uint64_t address = 0;
+            char state[200] = {};
+            if (!maxps4_fex_engine_videoout_target(engine, &target, &address) && address &&
+                !maxps4_fex_engine_gnm_capture_flip(engine, address, target.width, target.height, state, sizeof state)) {
+                const bool ended = std::strncmp(state, "en cours", 8) != 0;
+                if (flips == capture.flip || ended)
+                    std::fprintf(stderr, "capture à l'image %llu (0x%llx, %ux%u) : %s\n", (unsigned long long)flips,
+                                 (unsigned long long)address, target.width, target.height, state);
+                capture.running = !ended;
+            }
         }
         if (flips && flips % 60 == 0) {
             std::vector<char> text(32768);
@@ -183,9 +158,21 @@ int main(int argc, char** argv) {
     uint64_t value = 0, entry = 0;
     uint32_t backend = 0;
     std::fflush(stdout);
+    CaptureRequest capture;
+    if (const char* path = std::getenv("MAXPS4_CAPTURE"); path && *path) {
+        const char* first = std::getenv("MAXPS4_CAPTURE_FLIP");
+        const char* count = std::getenv("MAXPS4_CAPTURE_FRAMES");
+        capture.path = path;
+        capture.flip = first && *first ? std::strtoull(first, nullptr, 10) : 1;
+        const unsigned long frames = count && *count ? std::strtoul(count, nullptr, 10) : 2;
+        if (int e = maxps4_fex_engine_gnm_capture(engine, path, uint32_t(frames))) {
+            std::printf("capture refusée (%d)\n", e);
+            capture.path.clear();
+        } else std::printf("capture : %s, %lu image(s) à partir de l'image %llu\n", path, frames, (unsigned long long)capture.flip);
+    }
     std::atomic<bool> done{false};
     std::thread screen(display, engine, frames, argc > 3 && !std::strcmp(argv[3], "press"),
-        std::string(argc > 5 ? argv[5] : ""), std::ref(done));
+        std::string(argc > 5 ? argv[5] : ""), capture, std::ref(done));
     const int status = maxps4_fex_engine_run_orbis(engine, &value, &backend, &entry);
     done = true;
     screen.join();
