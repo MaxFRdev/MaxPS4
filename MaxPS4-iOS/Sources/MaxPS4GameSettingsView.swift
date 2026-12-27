@@ -6,6 +6,7 @@ import SwiftUI
 struct MaxPS4GameSettingsSection: View {
     @AppStorage("maxps4.display.scaling") private var scaling = "fit"
     @AppStorage("maxps4.video.height") private var outputHeight = 1080
+    @AppStorage("maxps4.video.unlockedRate") private var unlockedRate = false
     @AppStorage("maxps4.pad.stickDpad") private var stickAsDpad = true
     @AppStorage("maxps4.touch.rightStick") private var rightStickShown = true
     @AppStorage("maxps4.pad.mode") private var padMode = MaxPS4PadMode.solo.rawValue
@@ -38,6 +39,9 @@ struct MaxPS4GameSettingsSection: View {
                 Text("1080p").tag(1080)
                 Text("720p").tag(720)
             }.pickerStyle(.segmented)
+            Toggle("Débloquer 60 images/s", isOn: $unlockedRate)
+            Text("Pour les jeux limités à 30 images/s par la PS4. Certains jeux peuvent alors tourner trop vite.")
+                .font(.footnote).foregroundStyle(.white.opacity(0.6))
             Toggle("Afficher les images par seconde", isOn: $fpsCounter)
             Divider().overlay(.white.opacity(0.08))
             Text("Commandes").font(.subheadline.weight(.semibold))

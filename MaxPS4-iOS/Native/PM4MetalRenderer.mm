@@ -11,6 +11,7 @@
 #pragma clang diagnostic pop
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cmath>
 #include <unistd.h>
@@ -129,7 +130,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     id<MTLRenderPipelineState> state = findPipeline(d, format, depth, depthOnly);
     // Kept only if findPipeline would choose the same now: a depth-only draw
     // whose pixel program was translated just now takes the shared pipeline next.
-    bool now = !d.colour && !d.ps;
+    bool now = !d.ps;
     if (!d.colour && d.ps) {
         const auto known = psMayKill_.find(d.ps);
         now = known != psMayKill_.end() && !known->second;
@@ -144,14 +145,20 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     // pixel program unless it may discard: its pipeline is the vertex
     // program's alone, one for all its pixel programs. Known after the
     // program's first translation; until then the draw builds as before.
-    bool depthOnly = !d.colour && !d.ps;
+    // Gnm's null PS (address 0) writes no colour even with a target bound:
+    // its clears of depth and stencil carry one. Translated at address 0, it
+    // was refused, and the refusal of {VS, 0} then took every depth and
+    // stencil clear with that VS too (Sleeping Dogs: the light volumes'
+    // stencil was never cleared and the city stayed black).
+    bool depthOnly = !d.ps;
     if (!d.colour && d.ps) {
         const auto known = psMayKill_.find(d.ps);
         depthOnly = known != psMayKill_.end() && !known->second;
     }
     if (depthOnly) ++depthOnlyShared;
     depthOnlyOut = depthOnly;
-    const PipelineKey key = depthOnly ?
+    // With a colour target (a null PS), the full key: its targets' formats.
+    const PipelineKey key = depthOnly && !d.colour ?
         PipelineKey{d.vs, 0, d.vsUser[0], d.vsUser[1], 0, d.primitive == 1 ? std::to_string(d.pointSize) : std::string(), unsigned(format), 0u, 0u, unsigned(depth)} :
         PipelineKey{d.vs, d.ps, d.vsUser[0], d.vsUser[1], d.psInputAddr, inputKey(d), unsigned(format),
                     effectiveBlend(d.blend), d.mask, unsigned(depth)};
@@ -327,7 +334,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         color.sourceAlphaBlendFactor = as; color.destinationAlphaBlendFactor = ad;
         return true;
     };
-    if (!attach(0, format, d.mask, d.blend, true)) return nil;
+    if (!attach(0, format, d.mask, d.blend, d.ps != 0)) return nil;
     for (unsigned k = 1; k < 8; ++k) {
         const auto& t = d.more[k - 1];
         if (t.base && !attach(k, targetFormat(t.format, t.number, t.swap), t.mask, t.blend, (ps.colors >> k) & 1)) return nil;
@@ -726,9 +733,13 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     compiling = 0;
     if (!cs) { fail("CS translation: " + cs.error); return nil; }
     const unsigned ldsBytes = ((c.rsrc2 >> 15) & 0x1ff) * 512;
-    if (cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength)
+    if (cs.lds && ldsBytes > device_.maxThreadgroupMemoryLength)
         { fail("compute LDS of " + std::to_string(ldsBytes) + " bytes, over Metal's threadgroup memory"); return nil; }
-    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true), outline));
+    // An LDS that takes all of it (32 KiB) leaves no room for the group's
+    // vote: that goes to device memory instead (gcnDeviceVote).
+    const bool deviceVote = cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength;
+    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
+                                                             cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote), outline));
     // A dispatch waits for its kernel: the game's submission stops meanwhile
     // (CoD's mission: 5.9 s stuck on a kernel's compile behind the pipelines',
     // then closed by iOS). In game (asyncPipelines), it is built for size, which
@@ -773,6 +784,7 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     if (!state) { fail(std::string("compute pipeline: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
     ++kernelsBuilt;
     if (cs.lds) { ldsKernels_[key] = ldsBytes; ++ldsKernelsBuilt; }
+    if (deviceVote) voteKernels_.insert(key); else voteKernels_.erase(key);
     if (kernelsBuilt <= 4) listProgram("CS", c.program, c.user, c.userCount, true);
     kernels_[key] = state;
     remember.done = true;
@@ -892,6 +904,8 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         bytes = 4 * std::min<std::uint64_t>(std::uint64_t(c.groups[0]) * 64, c.user[2]);
         address = base(0);
     }
+    if (std::getenv("MAXPS4_TRACE_DEPTH"))
+        std::fprintf(stderr, "[trace-fill] 0x%llx, %llu octets, valeur 0x%08x\n", (unsigned long long)address, (unsigned long long)bytes, value);
     if (!bytes || bytes > (256ull << 20)) return refuse("taille", address, bytes);
     auto overlaps = [&](std::uint64_t at, std::uint64_t length) { return address < at + length && at < address + bytes; };
     Target* target = nullptr;
@@ -990,8 +1004,20 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
         const unsigned dfmt = (t[1] >> 20) & 63, nfmt = (t[1] >> 26) & 15, tiling = (t[3] >> 20) & 31;
         const unsigned pitch = ((t[4] >> 13) & 0x3fff) + 1, height = ((t[2] >> 14) & 0x3fff) + 1;
-        if (!stored(base, 1) || std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
         const auto held = targets_.find(base);
+        if (!stored(base, 1)) {
+            // A target the kernel only reads: its whole texture in the kernel's
+            // memory, else locate() finds no range holding it and the kernel reads
+            // guest memory, which never holds a target. The scan's footprint is
+            // the T#'s (Sleeping Dogs' lighting: 960x540 of a 1024x576 target),
+            // shorter than the texture, so the copy below was skipped and the
+            // city's light read zero.
+            if (held != targets_.end() && held->second.texture && !held->second.fresh)
+                augmented.push_back({base, std::uint64_t(held->second.texture.width) * held->second.texture.height *
+                                               bytesPerPixel(held->second.texture.pixelFormat)});
+            continue;
+        }
+        if (std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
         if (held != targets_.end() && held->second.texture) {
             if (tiling == 8) continue;
             if (held->second.texture.width != pitch) {
@@ -1180,7 +1206,14 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     const auto lds = ldsKernels_.find(std::make_pair(c.program, c.rsrc2));
     if (lds != ldsKernels_.end()) {
         dispatchState.ldsBytes = lds->second;
-        [compute setThreadgroupMemoryLength:(16 + lds->second + 15) & ~15u atIndex:0];
+        if (voteKernels_.count(lds->first)) {
+            // The LDS alone in threadgroup memory; a vote word per group in buffer(3).
+            [compute setThreadgroupMemoryLength:(lds->second + 15) & ~15u atIndex:0];
+            const std::uint64_t groups = std::uint64_t(c.groups[0]) * c.groups[1] * c.groups[2];
+            id<MTLBuffer> votes = uploadBuffer(std::max<std::uint64_t>(4, groups * 4), commands);
+            if (!votes) { [compute endEncoding]; return fail("compute vote buffer"); }
+            [compute setBuffer:votes offset:0 atIndex:3];
+        } else [compute setThreadgroupMemoryLength:(16 + lds->second + 15) & ~15u atIndex:0];
     }
     [compute setBytes:&dispatchState length:sizeof dispatchState atIndex:1];
     [compute setBuffer:dirty offset:0 atIndex:2];
@@ -1459,9 +1492,15 @@ id<MTLTexture> PM4MetalRenderer::decodedTexture(const DecodedKey& key, std::uint
         if (now - found->second.checked < std::chrono::milliseconds(250)) { found->second.batch = batchSerial_; return found->second.texture; }
     }
     mark = 1469598103934665603ull;
+    // The guest's own bytes when the whole image is mapped in one view: one
+    // lookup instead of one guarded read per 4 KiB page (a 4 MiB city texture
+    // was 1024 reads, every check, for every texture of the frame).
+    const std::uint8_t* host = hostView ? static_cast<const std::uint8_t*>(hostView(base, bytes)) : nullptr;
     for (std::uint64_t at = 0; at < bytes; at += 4096) {
         std::uint8_t sample[16] = {};
-        copyGuest(base + at, sample, std::min<std::uint64_t>(bytes - at, sizeof sample));
+        const std::uint64_t size = std::min<std::uint64_t>(bytes - at, sizeof sample);
+        if (host) std::memcpy(sample, host + at, size);
+        else copyGuest(base + at, sample, size);
         for (const std::uint8_t byte : sample) mark = (mark ^ byte) * 1099511628211ull;
     }
     if (found != bc7Textures_.end() && found->second.mark == mark) {
@@ -1501,6 +1540,27 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
     ++texturesDecoded;
     std::vector<std::uint8_t> blocks(bytes);
     copyGuest(base, blocks.data(), bytes);
+    // A GPU that samples BC itself (A17 Pro and M1 or later) gets the blocks
+    // as they are, only put back in linear order: no CPU decode (about 2 ms a
+    // texture, 23 s of 110 in Sleeping Dogs' city) and a texture 4 to 8 times
+    // smaller, so the 512 MiB budget keeps the city's textures instead of
+    // decoding them again. Sizes that are not whole blocks stay decoded.
+    if (const MTLPixelFormat compressed = bcFormat(dfmt, snorm); compressed != MTLPixelFormatInvalid && width % 4 == 0 && height % 4 == 0) {
+        const std::uint64_t linearRow = blocksWide * blockBytes;
+        std::vector<std::uint8_t> linear(linearRow * blocksHigh);
+        for (std::uint64_t y = 0; y < blocksHigh; ++y) for (std::uint64_t x = 0; x < blocksWide; ++x) {
+            const std::uint64_t at = gcnElementOffset(tiling, unsigned(x), unsigned(y), unsigned(blocksWide), unsigned(blockBytes));
+            std::memcpy(linear.data() + y * linearRow + x * blockBytes, blocks.data() + at, blockBytes);
+        }
+        auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:compressed width:width height:height mipmapped:NO];
+        descriptor.usage = MTLTextureUsageShaderRead;
+        if (id<MTLTexture> texture = [device_ newTextureWithDescriptor:descriptor]) {
+            [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:linear.data() bytesPerRow:linearRow];
+            ++texturesKeptCompressed;
+            keepDecoded(key, texture, mark, linear.size());
+            return texture;
+        }
+    }
     const std::uint64_t rowBytes = blocksWide * 4 * pixelBytes;
     std::vector<std::uint8_t> pixels(rowBytes * blocksHigh * 4);
     for (std::uint64_t y = 0; y < blocksHigh; ++y) for (std::uint64_t x = 0; x < blocksWide; ++x) {
@@ -1542,6 +1602,27 @@ id<MTLTexture> PM4MetalRenderer::bc7Texture(std::uint64_t base, std::uint64_t wi
     [texture replaceRegion:MTLRegionMake2D(0, 0, width, height) mipmapLevel:0 withBytes:pixels.data() bytesPerRow:rowBytes];
     keepDecoded(key, texture, mark, pixels.size());
     return texture;
+}
+
+// The Metal BC format of a BC T# (DFMT 35-41), or Invalid when this GPU does
+// not sample BC: the renderer then decodes on the CPU. `snorm` as bc7Texture:
+// signed BC4/BC5/BC6H, sRGB BC1-3 and BC7.
+MTLPixelFormat PM4MetalRenderer::bcFormat(unsigned dfmt, bool snorm) {
+    if (bcSampled_ < 0) {
+        bcSampled_ = 0;
+        if (@available(macOS 11.0, iOS 16.4, *)) bcSampled_ = device_.supportsBCTextureCompression && !decodeBC ? 1 : 0;
+    }
+    if (!bcSampled_ || decodeBC) return MTLPixelFormatInvalid;
+    switch (dfmt) {
+    case 35: return snorm ? MTLPixelFormatBC1_RGBA_sRGB : MTLPixelFormatBC1_RGBA;
+    case 36: return snorm ? MTLPixelFormatBC2_RGBA_sRGB : MTLPixelFormatBC2_RGBA;
+    case 37: return snorm ? MTLPixelFormatBC3_RGBA_sRGB : MTLPixelFormatBC3_RGBA;
+    case 38: return snorm ? MTLPixelFormatBC4_RSnorm : MTLPixelFormatBC4_RUnorm;
+    case 39: return snorm ? MTLPixelFormatBC5_RGSnorm : MTLPixelFormatBC5_RGUnorm;
+    case 40: return snorm ? MTLPixelFormatBC6H_RGBFloat : MTLPixelFormatBC6H_RGBUfloat;
+    case 41: return snorm ? MTLPixelFormatBC7_RGBAUnorm_sRGB : MTLPixelFormatBC7_RGBAUnorm;
+    default: return MTLPixelFormatInvalid;
+    }
 }
 
 // An uncompressed T# in tile mode 13 (Thin_1dThin, non-displayable micro
@@ -1814,6 +1895,25 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // Gnm's embedded full-screen VS has no guest code (address 0). A game clears
     // depth with it, several times a frame: no draw, the next pass that uses
     // this buffer clears it on load, so an unused buffer costs nothing.
+    // MAXPS4_TRACE_DEPTH=<adresse> (diagnostic) : une ligne par dessin sur ce tampon de profondeur.
+    static const std::uint64_t traceDepth = [] { const char* v = std::getenv("MAXPS4_TRACE_DEPTH"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+    if (traceDepth && d.depthTarget == traceDepth)
+        std::fprintf(stderr, "[trace-depth] %ux%u cible %ux%u | VS 0x%llx prim %u | PS 0x%llx couleur 0x%llx | z test %d écrit %d func %u clear %d (%.3f) | stencil test %d clear %d (%u) "
+                             "func %u/%u ref %u/%u masque %x/%x écriture %x/%x ops %u.%u.%u/%u.%u.%u | cull %u | %zu index\n",
+                     d.depthWidth, d.depthHeight, d.pitch, d.height, (unsigned long long)d.vs, unsigned(d.primitive),
+                     (unsigned long long)d.ps, (unsigned long long)(d.colour ? d.target : 0), d.depthTest, d.depthWrite, d.depthFunc, d.depthClear,
+                     d.depthClearValue, d.stencilTest, d.stencilClear, d.stencilClearValue, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref,
+                     d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask, d.stencil[0].writeMask, d.stencil[1].writeMask, d.stencil[0].fail,
+                     d.stencil[0].zpass, d.stencil[0].zfail, d.stencil[1].fail, d.stencil[1].zpass, d.stencil[1].zfail, d.cull, d.indices.size());
+    // Where a traced draw stopped, if it was not drawn.
+    struct TraceExit {
+        bool on; const char* stage = "début"; bool drawn = false; std::uint64_t ps; const std::string* why;
+        ~TraceExit() {
+            if (on && !drawn)
+                std::fprintf(stderr, "[trace-exit] PS 0x%llx non dessiné, arrêté après : %s%s%s\n", (unsigned long long)ps, stage,
+                             why->empty() ? "" : " · erreur : ", why->c_str());
+        }
+    } traceExit{traceDepth && d.depthTarget == traceDepth, "début", false, d.ps, &error};
     if (!d.vs && !d.colour) {
         ++embeddedDepthDraws;
         if (!d.depthClear && !d.stencilClear) return true;
@@ -1827,6 +1927,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         ++depthVersion_[d.depthTarget];
         return true;
     }
+    traceExit.stage = "programme présent";
     if ((d.vte & 0x3f) != 0x3f) return fail("viewport without scale and offset");
     const MTLPixelFormat format = d.colour ? targetFormat(d.format, d.number, d.swap) : MTLPixelFormatInvalid;
     if (d.colour && format == MTLPixelFormatInvalid)
@@ -1848,8 +1949,10 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             return fail("blending into a 32-bit float colour target");
     }
     const MTLPixelFormat depthFormat = d.depthTarget ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatInvalid;
+    traceExit.stage = "viewport";
     if (d.scissor[2] <= d.scissor[0] || d.scissor[3] <= d.scissor[1]) return true; // nothing visible
     // Front and back faces culled: no triangle is left (rectangles are never culled).
+    traceExit.stage = "ciseaux";
     if (d.cull == 3 && d.primitive != 0x11 && d.primitive != 2 && d.primitive != 1 && !d.depthClear) { ++culledDraws; return true; }
     // A fast clear due on this target (PM4Draw::fastClear) loads its next
     // pass cleared, even if this draw waits for its pipeline.
@@ -1861,15 +1964,20 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
     }
+    traceExit.stage = "cull";
     deferred_ = false;
     id<MTLRenderPipelineState> state = nil;
     { Stopwatch watch{pipelineMs}; state = pipeline(d, format, depthFormat); }
+    if (!state && traceExit.on)
+        std::fprintf(stderr, "[trace-pipeline] VS 0x%llx PS 0x%llx prim %u : %s · dernier non traduit : %s\n", (unsigned long long)d.vs,
+                     (unsigned long long)d.ps, d.primitive, deferred_ ? "différé" : untranslated_ ? "non traduit" : "échec", lastUntranslated.c_str());
     if (!state && deferred_) { ++drawsDeferred; return true; } // its pipeline is still being built
     if (!state && untranslated_) { ++untranslatedDraws; return true; }
     if (!state) return false;
     // The pipeline runs the pixel program (colour, or a discard): else (most
     // of CoD's draws, depth only) its lane, resources and scalar values are
     // left out of the scan and the copies.
+    traceExit.stage = "pipeline";
     bool pixel = d.colour;
     if (!pixel && d.ps) {
         const auto kill = psMayKill_.find(d.ps);
@@ -1924,8 +2032,28 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (commands != sharedOwner_) { shared_.clear(); sharedOwner_ = commands; }
         bool own[16] = {};
         std::uint64_t total = 0;
+        // An image of 64 KiB or more (and under 1 MiB) is shared too when the
+        // guest can be mapped in place: Sleeping Dogs' city draws copied
+        // 150 KB each, mostly the same textures draw after draw (18 s of 110).
+        auto holdsImage = [&](const PM4Range& r) {
+            for (const auto& t : scanner_.images()) {
+                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+                if (image >= r.base && image - r.base < r.size) return true;
+            }
+            return false;
+        };
+        // Only where the pages map in place: a range copied whole once per
+        // command buffer cost more than the draw's own bytes (Mac replay).
+        auto mapsInPlace = [&](const PM4Range& r) {
+            if (shared_.count({r.base, r.size})) return true;
+            const std::uint64_t page = getpagesize(), start = r.base & ~(page - 1), end = (r.base + r.size + page - 1) & ~(page - 1);
+            const void* host = hostView(start, end - start);
+            return host && reinterpret_cast<std::uintptr_t>(host) % page == 0;
+        };
         for (std::size_t k = 0, n = 0; k < ranges.size(); ++k) {
-            if (ranges[k].size >= sharedRangeBytes && n < slotCount) { own[k] = true; ++n; }
+            const bool large = ranges[k].size >= sharedRangeBytes ||
+                (hostView && ranges[k].size >= sharedImageBytes && holdsImage(ranges[k]) && mapsInPlace(ranges[k]));
+            if (large && n < slotCount) { own[k] = true; ++n; }
             else drawState.ranges[3 * k + 2] = appendPM4UploadRange(ranges[k], total);
         }
         // A range a kernel stored in place is read in place too, after the
@@ -1948,28 +2076,52 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (wanted) { --encodedDraws; return false; }
         }
         if (total > (256ull << 20)) return fail("draw reads more than 256 MiB");
-        // The previous draw's copy when it read the same small ranges (a
-        // mesh drawn again, a material's constants), in this command buffer,
+        // The small ranges go to this command buffer's arena: one buffer
+        // shared by its draws, each range copied once and bound again by every
+        // later draw reading the same range, as long as no kernel stored since
         // and the guest bytes are still those copied (the game may write
-        // between two draws: each sees memory as it is): no new buffer.
-        bool reuse = total && lastCopy_.commands == commands && lastCopy_.writes == guestWrites_ && lastCopy_.total == total;
-        if (reuse) {
-            std::size_t n = 0;
-            for (std::size_t k = 0; k < ranges.size() && reuse; ++k) {
-                if (own[k]) continue;
-                reuse = n < lastCopy_.ranges.size() && lastCopy_.ranges[n].base == ranges[k].base && lastCopy_.ranges[n].size == ranges[k].size;
-                ++n;
-            }
-            reuse = reuse && n == lastCopy_.ranges.size();
-            if (reuse) {
-                Stopwatch watch{copyMs};
-                const auto* previous = static_cast<const std::uint8_t*>(lastCopy_.memory.contents);
-                for (std::size_t k = 0; k < ranges.size() && reuse; ++k)
-                    if (!own[k]) reuse = sameGuest(ranges[k].base, previous + drawState.ranges[3 * k + 2], ranges[k].size);
-            }
+        // between two draws: each sees memory as it is). Sleeping Dogs' city
+        // made one buffer per draw (345 000 in 110 s, 11 µs each) and copied
+        // 150 KB a draw, mostly the materials and meshes of the draw before.
+        if (commands != arenaOwner_ || arenaWrites_ != guestWrites_) {
+            if (commands != arenaOwner_) { arena_ = nil; arenaUsed_ = 0; }
+            arenaRanges_.clear(); arenaOwner_ = commands; arenaWrites_ = guestWrites_;
         }
+        std::uint64_t placedAt[16] = {};
+        bool kept[16] = {};
+        unsigned keptCount = 0, copiedCount = 0;
+        auto place = [&](bool reuse) {
+            keptCount = copiedCount = 0;
+            std::uint64_t end = arenaUsed_;
+            for (std::size_t k = 0; k < ranges.size(); ++k) {
+                kept[k] = false;
+                if (own[k]) continue;
+                if (reuse) {
+                    const auto found = arenaRanges_.find({ranges[k].base, ranges[k].size});
+                    if (found != arenaRanges_.end() &&
+                        sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size)) {
+                        placedAt[k] = found->second; kept[k] = true; ++keptCount;
+                        continue;
+                    }
+                }
+                placedAt[k] = appendPM4UploadRange(ranges[k], end);
+                ++copiedCount;
+            }
+            return end;
+        };
+        std::uint64_t arenaEnd = 0;
         if (total) {
-            memory = reuse ? lastCopy_.memory : uploadBuffer(total, commands);
+            Stopwatch watch{copyMs};
+            arenaEnd = arena_ ? place(true) : 0;
+            if (!arena_ || arenaEnd > arena_.length) {
+                // A new arena (the draw's ranges all go in it): the old one
+                // stays with the draws already encoded against it.
+                const std::uint64_t length = std::max<std::uint64_t>(arenaBytes, total + 256);
+                arena_ = uploadBuffer(length, commands);
+                arenaUsed_ = 0; arenaRanges_.clear();
+                if (arena_) arenaEnd = place(false);
+            }
+            memory = arena_;
         } else {
             // The shader still declares buffer(0) and its unused slots, even
             // when all valid reads go to shared ranges or there are no reads.
@@ -1996,17 +2148,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 drawState.ranges[3 * k + 2] = std::uint64_t(++slotsUsed) << 48 | shared.offset;
                 continue;
             }
-            if (reuse) continue; // already there, from the previous draw
+            drawState.ranges[3 * k + 2] = placedAt[k];
+            if (kept[k]) continue; // already there, copied by an earlier draw
             // An unreadable range stays zero rather than exposing anything else.
             Stopwatch watch{copyMs};
-            copyGuest(ranges[k].base, bytes + drawState.ranges[3 * k + 2], ranges[k].size);
+            copyGuest(ranges[k].base, bytes + placedAt[k], ranges[k].size);
             copiedBytes += ranges[k].size; ++copiedRanges;
+            arenaRanges_[{ranges[k].base, ranges[k].size}] = placedAt[k];
         }
-        if (reuse) ++copiesReused;
-        else if (total) {
-            lastCopy_.commands = commands; lastCopy_.memory = memory; lastCopy_.writes = guestWrites_; lastCopy_.total = total;
-            lastCopy_.ranges.clear();
-            for (std::size_t k = 0; k < ranges.size(); ++k) if (!own[k]) lastCopy_.ranges.push_back(ranges[k]);
+        if (total) {
+            arenaUsed_ = arenaEnd;
+            if (!copiedCount) ++copiesReused;
+            rangesKeptInArena += keptCount;
         }
         drawState.rangeCount = std::uint32_t(ranges.size());
         lastRanges = drawState.rangeCount;
@@ -2021,6 +2174,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (depthTargets_.count(at)) copyDepth(at, commands);
             else copyDepthPart(at, (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, commands);
         }
+    traceExit.stage = "copies et analyse";
     Target none{nil, false};
     Target& target = d.colour ? targets_[d.target] : none;
     if (d.colour && (!target.texture || target.texture.width != d.pitch || target.texture.height != d.height ||
@@ -2031,8 +2185,24 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // These colour targets are rendered, sampled and copied only by the
         // GPU. CPU-visible shared storage is unnecessary for this path.
         descriptor.storageMode = MTLStorageModePrivate;
+        id<MTLTexture> previous = target.texture;
+        const bool kept = previous && !target.fresh && previous.width == d.pitch && previous.pixelFormat == format;
         target = {[device_ newTextureWithDescriptor:descriptor], true, d.format};
         if (!target.texture) return fail("colour target texture");
+        // Only its height changed (a kernel made it from a T# of 540 rows, the
+        // draw's CB says 576): its rows carry over, as the guest's memory would
+        // keep them, instead of a cleared texture losing what the kernel wrote.
+        if (kept) {
+            if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+            if (id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder]) {
+                [blit copyFromTexture:previous sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(previous.width, std::min<NSUInteger>(previous.height, d.height), 1)
+                            toTexture:target.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                [blit endEncoding];
+                target.fresh = false;
+                ++targetsResizedKept;
+            }
+        }
     }
     // The other colour targets, at target 0's size (see PM4DrawCollector).
     Target* more[7] = {};
@@ -2055,6 +2225,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     bool sameMore = true;
     for (unsigned k = 0; k < 7; ++k) sameMore = sameMore && moreAttachments_[k] == (more[k] ? more[k]->texture : nil);
     Target* depth = nullptr;
+    traceExit.stage = "cibles couleur";
     if (d.depthTarget && !(depth = depthTexture(d, commands))) return false;
     if (depth && (d.depthWrite || d.depthClear || d.stencilClear)) ++depthVersion_[d.depthTarget];
     id<MTLTexture> depthView = depth ? depth->texture : nil;
@@ -2121,7 +2292,19 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // A stencil-only clear leaves depth where it is: the clear draw's depth
     // writes are off (see depthStencilState).
     [encoder setViewport:viewport];
-    [encoder setScissorRect:MTLScissorRect{d.scissor[0], d.scissor[1], d.scissor[2] - d.scissor[0], d.scissor[3] - d.scissor[1]}];
+    traceExit.stage = "passe ouverte";
+    {
+        // Inside the attachments: a depth-only draw may keep a depth texture
+        // smaller than its buffer (depthTexture).
+        id<MTLTexture> sized = target.texture ? target.texture : depth ? depth->texture : nil;
+        const NSUInteger right = sized ? std::min<NSUInteger>(d.scissor[2], sized.width) : d.scissor[2];
+        const NSUInteger bottom = sized ? std::min<NSUInteger>(d.scissor[3], sized.height) : d.scissor[3];
+        if (right <= d.scissor[0] || bottom <= d.scissor[1]) {
+            if (!batching_) endPass(encoder, commands);
+            return true; // nothing inside
+        }
+        [encoder setScissorRect:MTLScissorRect{d.scissor[0], d.scissor[1], right - d.scissor[0], bottom - d.scissor[1]}];
+    }
     // Encoders are shared by draws: every draw sets its own depth and faces.
     unsigned stencilRef[2] = {0, 0};
     [encoder setDepthStencilState:depthStencilState(d, stencilRef)];
@@ -2198,18 +2381,79 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::array<std::uint32_t, 8> descriptors[slotsMax] = {};
         std::array<std::uint32_t, 4> samplerWords[slotsMax] = {};
         unsigned found = 0, enabled = 0, filtered = 0;
+        std::string traceMiss[8];
         if (scanner_.images().empty()) ++nativeMisses[0];
         if (commands != viewsOwner_) { views_.clear(); viewsOwner_ = commands; }
-        for (std::size_t k = 0; k < scanner_.images().size() && found < slotsMax; ++k) {
-            const auto& t = scanner_.images()[k];
+        // The T#s the scan's pixel sampled, then those the program's scalar
+        // loads read into its site table (eight words of an image type) on a
+        // path that pixel did not take: Sleeping Dogs' city lights sample their
+        // scene that way, which read as zero, without a native texture.
+        siteImages_.assign(scanner_.images().begin(), scanner_.images().end());
+        siteSamplers_.assign(scanner_.samplers().begin(), scanner_.samplers().end());
+        if (sites != scalarSites_.end() && sites->second.words && siteTable_.size() == sites->second.words) {
+            const auto& list = sites->second.list;
+            for (std::size_t n = 0; n < list.size() && siteImages_.size() < slotsMax; ++n) {
+                if (list[n].count != 8 || list[n].offset + 10 > siteTable_.size()) continue;
+                std::array<std::uint32_t, 8> t;
+                std::copy_n(siteTable_.begin() + list[n].offset + 2, 8, t.begin());
+                const unsigned type = t[3] >> 28;
+                if (type < 8 || type > 13 || !t[0] || !((t[1] >> 20) & 63)) continue;
+                if (std::find(siteImages_.begin(), siteImages_.end(), t) != siteImages_.end()) continue;
+                // Its S#: the next four-word load, as the program pairs them.
+                std::array<std::uint32_t, 4> sampler{};
+                for (std::size_t m = n + 1; m < list.size(); ++m)
+                    if (list[m].count == 4 && list[m].offset + 6 <= siteTable_.size()) {
+                        std::copy_n(siteTable_.begin() + list[m].offset + 2, 4, sampler.begin());
+                        break;
+                    }
+                siteImages_.push_back(t);
+                siteSamplers_.push_back(sampler);
+                ++siteImagesAdded;
+            }
+        }
+        for (std::size_t k = 0; k < siteImages_.size() && found < slotsMax; ++k) {
+            const auto& t = siteImages_[k];
             Stopwatch lookupWatch{nativeLookupMs};
-            if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) continue;
-            samplerWords[found] = scanner_.samplers()[k];
+            if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) {
+                if (k < 8) traceMiss[k] = nativeLastMiss;
+                continue;
+            }
+            if (k < 8) traceMiss[k] = "lue";
+            samplerWords[found] = siteSamplers_[k];
             enabled |= 1u << (found < 4 ? found : found + 4);
             if (!refuseNativeSamplers && (samplers[found] = nativeSampler(samplerWords[found]))) { enabled |= 1u << (found < 4 ? found + 4 : found + 8); ++filtered; }
             descriptors[found++] = t;
         }
         nativeBound_ = found; nativeFiltered_ = filtered;
+        // MAXPS4_TRACE_PS=<adresse> : les T# d'un programme de pixels, lues ou refusées, et sa table de sites.
+        // MAXPS4_TRACE_TARGET=<adresse> : de même pour chaque dessin dans cette cible de couleur.
+        static const std::uint64_t tracePs = [] { const char* v = std::getenv("MAXPS4_TRACE_PS"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        static const std::uint64_t traceTarget = [] { const char* v = std::getenv("MAXPS4_TRACE_TARGET"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        if ((tracePs && d.ps == tracePs) || (traceTarget && d.colour && d.target == traceTarget)) {
+            std::fprintf(stderr, "[trace-ps 0x%llx] %zu T# vues par l'analyse, %u liées, erreur PS « %s »\n", (unsigned long long)d.ps,
+                         scanner_.images().size(), found, scanner_.pixelError().c_str());
+            for (std::size_t k = 0; k < siteImages_.size() && k < 8; ++k) {
+                const auto& t = siteImages_[k];
+                const auto& sm = siteSamplers_[k];
+                const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+                std::fprintf(stderr, "  T#%zu base 0x%llx dfmt %u nfmt %u tiling %u type %u %ux%u : %s | S# %08x %08x %08x %08x | cible %s\n", k,
+                             (unsigned long long)base, (t[1] >> 20) & 63, (t[1] >> 26) & 15, (t[3] >> 20) & 31, t[3] >> 28,
+                             (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, traceMiss[k].c_str(), sm[0], sm[1], sm[2], sm[3],
+                             targets_.count(base) ? "oui" : depthCopies_.count(base) || depthParts_.count(base) ? "profondeur" : "non");
+            }
+            std::fprintf(stderr, "  cible 0x%llx fmt %u/%u %ux%u masque %x blend %08x | profondeur 0x%llx %ux%u test %d écrit %d func %u | stencil %d "
+                                 "func %u/%u ref %u/%u masque %x/%x ops %u.%u.%u | cull %u cw %d | prim %u %zu index x%u | ciseaux %u,%u-%u,%u | vp %.1f %.1f %.1f %.1f %.3f %.3f\n",
+                         (unsigned long long)d.target, d.format, d.number, d.pitch, d.height, d.mask, d.blend,
+                         (unsigned long long)d.depthTarget, d.depthWidth, d.depthHeight, d.depthTest, d.depthWrite, d.depthFunc,
+                         d.stencilTest, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref, d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask,
+                         d.stencil[0].fail, d.stencil[0].zpass, d.stencil[0].zfail, d.cull, d.frontClockwise, d.primitive, d.indices.size(), d.instances,
+                         d.scissor[0], d.scissor[1], d.scissor[2], d.scissor[3], d.viewport[0], d.viewport[1], d.viewport[3], d.viewport[4], d.viewport[2], d.viewport[5]);
+            std::fprintf(stderr, "  fast clear %d mots %08x %08x · relevé de la cible :%s\n", d.fastClear, d.clearWords[0], d.clearWords[1],
+                         drawsInto(d.target).c_str());
+            std::fprintf(stderr, "  sites (%zu mots) :", siteTable_.size());
+            for (std::size_t k = 0; k < siteTable_.size(); ++k) std::fprintf(stderr, " %08x", siteTable_[k]);
+            std::fprintf(stderr, "\n");
+        }
         if (encoder != usedEncoder_) { usedEncoder_ = encoder; usedTextures_.clear(); }
         auto use = [&](id<MTLTexture> image) {
             if (image && usedTextures_.insert((__bridge const void*)image).second)
@@ -2291,6 +2535,43 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
               instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     if (!batching_) endPass(encoder, commands);
+    traceExit.drawn = true;
+    // MAXPS4_TRACE_DEPTH : après chaque dessin sur ce tampon, la profondeur et le stencil
+    // de quelques pixels (centre, quarts), lus sur le GPU à la fin du lot.
+    if (traceDepth && d.depthTarget == traceDepth && depth && depth->texture) {
+        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        id<MTLTexture> probed = depth->texture;
+        static unsigned traced = 0;
+        const unsigned number = ++traced;
+        constexpr unsigned points = 5;
+        id<MTLBuffer> readings = [device_ newBufferWithLength:points * 8 options:MTLResourceStorageModeShared];
+        id<MTLBlitCommandEncoder> blit = readings ? [commands blitCommandEncoder] : nil;
+        if (blit) {
+            const NSUInteger w = probed.width, h = probed.height;
+            const NSUInteger xs[points] = {w / 2, w / 4, 3 * w / 4, w / 4, 3 * w / 4}, ys[points] = {h / 2, h / 4, h / 4, 3 * h / 4, 3 * h / 4};
+            for (unsigned k = 0; k < points; ++k) {
+                [blit copyFromTexture:probed sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(xs[k], ys[k], 0) sourceSize:MTLSizeMake(1, 1, 1)
+                             toBuffer:readings destinationOffset:8 * k destinationBytesPerRow:4 destinationBytesPerImage:4
+                              options:MTLBlitOptionDepthFromDepthStencil];
+                [blit copyFromTexture:probed sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(xs[k], ys[k], 0) sourceSize:MTLSizeMake(1, 1, 1)
+                             toBuffer:readings destinationOffset:8 * k + 4 destinationBytesPerRow:1 destinationBytesPerImage:1
+                              options:MTLBlitOptionStencilFromDepthStencil];
+            }
+            [blit endEncoding];
+            const unsigned long long ps = d.ps;
+            [commands addCompletedHandler:^(id<MTLCommandBuffer>) {
+                const auto* bytes = static_cast<const std::uint8_t*>(readings.contents);
+                std::string line;
+                char text[48];
+                for (unsigned k = 0; k < points; ++k) {
+                    float z; std::memcpy(&z, bytes + 8 * k, 4);
+                    std::snprintf(text, sizeof text, " (%.4f s%u)", z, bytes[8 * k + 4]);
+                    line += text;
+                }
+                std::fprintf(stderr, "[trace-stencil] %u PS 0x%llx :%s\n", number, ps, line.c_str());
+            }];
+        }
+    }
     // The GPU's own result: a flipped buffer's centre pixel right after each
     // draw into it. The pass ends here (the next draw reopens it, loading what
     // is there) and a blit copies the pixel to a ring the report reads.
@@ -2722,7 +3003,9 @@ id<MTLDepthStencilState> PM4MetalRenderer::depthStencilState(const PM4Draw& d, u
     const bool write = d.depthClear || (d.depthTest && d.depthWrite);
     // A stencil clear replaces the stencil with DB_STENCIL_CLEAR wherever the draw covers.
     PM4Draw::StencilFace faces[2] = {d.stencil[0], d.stencil[1]};
-    const bool stencil = d.stencilTest || d.stencilClear;
+    // MAXPS4_NO_STENCIL=1 (diagnostic) : le stencil ignoré, comme le GPU logiciel.
+    static const bool noStencil = std::getenv("MAXPS4_NO_STENCIL") != nullptr;
+    const bool stencil = !noStencil && (d.stencilTest || d.stencilClear);
     if (d.stencilClear) for (auto& face : faces) face = {7, 3, 3, 3, d.stencilClearValue, 0xff, 0xff, d.stencilClearValue};
     ref[0] = stencil ? faces[0].ref : 0; ref[1] = stencil ? faces[1].ref : 0;
     // The key packs both faces; an ONES operation also changes the reference.
@@ -2852,6 +3135,12 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
 PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     Target& depth = depthTargets_[d.depthTarget];
     if (depth.texture && depth.texture.width == d.pitch && depth.texture.height == d.height) return &depth;
+    // A draw without colour (a stencil mark, a depth pre-pass) has no target
+    // to match: it keeps the texture as the colour draws sized it. Sized at
+    // the buffer's 2048x1152 instead, each of Sleeping Dogs' light volumes
+    // (clear, mark at 2048x1152, light at 1920x1088) swapped the texture
+    // twice, the stencil marks were lost and the city's lights were rejected.
+    if (!d.colour && depth.texture && !depth.fresh) return &depth;
     MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
                                                                                           width:d.pitch height:d.height mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; // read by copyDepth

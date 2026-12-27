@@ -1,4 +1,5 @@
 #pragma once
+#include "maxps4_gpu_labels.h"
 #include "maxps4_ps4_threads.h"
 #include "maxps4_ps4_videoout_abi.h"
 #include <algorithm>
@@ -132,11 +133,32 @@ public:
         return 0;
     }
     // sceVideoOutSetFlipRate: 0, 1 or 2 for 60, 30 or 20 flips per second.
+    // With the rate unlocked (host option) the game's choice is recorded for
+    // the report but flips stay paced at 60: a game capped at 30 by this call
+    // (Sleeping Dogs targets 30 on PS4) can then show twice as many images.
     int64_t set_flip_rate(uint64_t port, int32_t rate) {
         std::lock_guard<std::mutex> lock(guard_);
         if (!valid(port)) return error(11);
         if (rate < 0 || rate > 2) return error(0x14);
-        flip_rate_ = uint32_t(rate); return 0;
+        requested_rate_ = uint32_t(rate); ++rate_calls_;
+        flip_rate_ = unlocked_ ? 0 : requested_rate_; return 0;
+    }
+    // Host option, kept across reset like the output resolution: ignore the
+    // game's flip rate and pace every flip at the next vblank.
+    void set_rate_unlocked(bool unlocked) {
+        std::lock_guard<std::mutex> lock(guard_);
+        unlocked_ = unlocked; flip_rate_ = unlocked_ ? 0 : requested_rate_; paced_.notify_all();
+    }
+    // The flip rate the game asked for, for the session report.
+    std::string rate_report() {
+        std::lock_guard<std::mutex> lock(guard_);
+        if (!rate_calls_) return unlocked_ ? "Cadence de flip : le jeu n'a pas appelé sceVideoOutSetFlipRate (déblocage 60 i/s sans effet)\n" : std::string();
+        static constexpr unsigned per_second[] = {60, 30, 20};
+        char line[160];
+        std::snprintf(line, sizeof line, "Cadence de flip demandée par le jeu : %u i/s (sceVideoOutSetFlipRate %u, %llu appel(s))%s\n",
+                      per_second[requested_rate_], requested_rate_, (unsigned long long)rate_calls_,
+                      unlocked_ && requested_rate_ ? ", débloquée à 60 i/s" : "");
+        return line;
     }
     // A vsync flip happens at a vblank, at most one per 1 + flip rate vblanks:
     // the caller (the game's flip) waits for that vblank, which is what holds
@@ -357,7 +379,9 @@ private:
     std::array<Group, group_limit> groups_{}; std::array<Buffer, buffer_limit> buffers_{};
     uint64_t port_ = 0, next_port_ = 1, next_frame_ = 1, flip_count_ = 0, vblank_count_ = 0, dropped_ = 0;
     uint64_t last_argument_ = UINT64_MAX, flip_time_ = 0, vblank_time_ = 0, paced_vblank_ = 0;
-    uint32_t flip_rate_ = 0;
+    uint32_t flip_rate_ = 0, requested_rate_ = 0;
+    uint64_t rate_calls_ = 0;
+    bool unlocked_ = false; // Kept across clear(), set by the host.
     int32_t current_buffer_ = -1;
     uint32_t output_width_ = 1920, output_height_ = 1080;
     maxps4_videoout_frame frame_{}; std::vector<uint8_t> pixels_; Deferred deferred_{};
@@ -384,6 +408,7 @@ private:
         retired_at_ = now();
         uint8_t value[4]; ps4::put_le(value, 0, flip.value, 4);
         const bool written = !flip.label || memory_.write(flip.address, value, sizeof(value));
+        if (flip.label && written) gpu_labels().record(flip.address, flip.value, 4, PS4GpuLabels::flip);
         if (flip.interrupt) events_.graphics_interrupt();
         return written;
     }
@@ -393,7 +418,7 @@ private:
     void clear() {
         if (port_) events_.video_event_remove_source(port_);
         port_ = 0; frame_ = {}; pixels_.clear(); groups_.fill({}); buffers_.fill({}); deferred_ = {}; taken_ = false;
-        flip_count_ = vblank_count_ = flip_time_ = vblank_time_ = dropped_ = paced_vblank_ = replaced_ = flip_returned_ = retired_at_ = 0; stopping_ = false; flip_rate_ = 0;
+        flip_count_ = vblank_count_ = flip_time_ = vblank_time_ = dropped_ = paced_vblank_ = replaced_ = flip_returned_ = retired_at_ = 0; stopping_ = false; flip_rate_ = requested_rate_ = 0; rate_calls_ = 0;
         refused_ = 0; last_refusal_ = 0;
         last_argument_ = UINT64_MAX; current_buffer_ = -1; paced_.notify_all();
     }

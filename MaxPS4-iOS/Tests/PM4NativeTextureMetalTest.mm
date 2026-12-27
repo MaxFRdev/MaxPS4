@@ -274,7 +274,9 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
             assert(mapped.encode(d, command));
             [command commit]; [command waitUntilCompleted];
             assert(command.status == MTLCommandBufferStatusCompleted && !command.error);
-            assert(mapped.rangesShared == shared && mapped.rangesMapped == shared);
+            // Read in place, 5_6_5's 512 KiB range is shared too (an image of
+            // 64 KiB or more, sharedImageBytes): no copy into the draw's buffer.
+            assert(mapped.rangesShared == 1 && mapped.rangesMapped == 1);
             assert(pixels(mapped.target(target)) == natively);
         }
         std::puts("PASS native textures through PM4MetalRenderer: 1920x1080 pixels within 2 levels, also read in place; timings are CI GPU, not iPhone game FPS");

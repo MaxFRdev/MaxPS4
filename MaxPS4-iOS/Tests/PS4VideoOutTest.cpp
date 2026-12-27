@@ -203,12 +203,40 @@ int main() {
     assert(read(events + 8, 2) != 0xfff3 && read(events + 32 + 8, 2) != 0xfff3);
     const int64_t reopened = video.open(0, 0, 0);
     assert(reopened > 0 && uint64_t(reopened) != port && video.vblank(port) == PS4VideoOut::error(11));
+    // Unlocked rate: the game's sceVideoOutSetFlipRate(1) is reported but
+    // flips pace at every vblank, not every other one; kept across reset.
+    const uint64_t again = uint64_t(reopened);
+    assert(video.rate_report().empty());
+    video.set_rate_unlocked(true);
+    assert(video.rate_report().find("sans effet") != std::string::npos);
+    assert(video.set_flip_rate(again, 1) == 0);
+    assert(video.rate_report() == "Cadence de flip demandée par le jeu : 30 i/s (sceVideoOutSetFlipRate 1, 1 appel(s)), débloquée à 60 i/s\n");
+    assert(video.vblank(again) == 0);
+    video.pace();
+    std::atomic<bool> unlocked_paced{false};
+    std::thread unlocked_pacer([&] { video.pace(); unlocked_paced = true; });
+    assert(video.vblank(again) == 0);
+    unlocked_pacer.join();
+    assert(unlocked_paced);
+    // Locked again, the same rate needs two vblanks.
+    video.set_rate_unlocked(false);
+    assert(video.rate_report() == "Cadence de flip demandée par le jeu : 30 i/s (sceVideoOutSetFlipRate 1, 1 appel(s))\n");
+    std::atomic<bool> locked_paced{false};
+    std::thread locked_pacer([&] { video.pace(); locked_paced = true; });
+    assert(video.vblank(again) == 0);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    assert(!locked_paced);
+    assert(video.vblank(again) == 0);
+    locked_pacer.join();
+    video.set_rate_unlocked(true);
     // A refused flip (not a pending one) is counted for the stop report; reset forgets it.
     assert(video.refused_report().empty());
     video.count_refused(PS4VideoOut::error(10)); video.count_refused(PS4VideoOut::error(6));
     assert(video.refused_report() == "Flips refusés par VideoOut : 2 (dernière erreur 0x80290006), labels de flip écrits quand même\n");
     video.reset();
     assert(video.refused_report().empty());
+    assert(video.rate_report().find("sans effet") != std::string::npos); // Option kept, game rate forgotten.
+    video.set_rate_unlocked(false);
     assert(video.pending(uint64_t(reopened)) == PS4VideoOut::error(11));
     std::puts("PASS linear VideoOut: checked buffers, owned pixels, explicit presentation/vblank, status, events, cancellation and stale handles");
 }
