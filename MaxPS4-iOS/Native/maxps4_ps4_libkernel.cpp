@@ -3534,12 +3534,15 @@ int64_t PS4Libkernel::extended(PS4KernelService service, const PS4KernelCall& c,
         // and spins forever on the prepareFlip label (Sonic Mania after its
         // first flip on the iPhone).
         if (shown == PS4VideoOut::error(0x12)) videoout_.count_dropped();
-        else if (shown) return shown;
+        else if (shown) videoout_.count_refused(shown);
         // The work is already retired: what prepareFlip asks for happens at
-        // the flip's vblank.
+        // the flip's vblank, even for a flip VideoOut refused (a bad buffer
+        // index or mode): its error is returned, but a game that ignores it
+        // and spins on the label (Sleeping Dogs' render thread polls a label
+        // between usleeps) would otherwise wait forever.
         if (!videoout_.flip_at_vblank(prepared.label, prepared.address, prepared.value, prepared.interrupt))
             return PS4GnmQueue::error(0x1000);
-        return 0;
+        return shown && shown != PS4VideoOut::error(0x12) ? shown : 0;
     }
     case S::gnm_allowed: return graphics_.allowed();
     case S::gnm_done: return graphics_.done();
