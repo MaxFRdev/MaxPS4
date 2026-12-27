@@ -28,7 +28,8 @@ jobs:
     strategy:
       matrix:
         os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # The macOS entry follows MACOS_RUNNER like the fixed macOS jobs.
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: Execute loaded ELF with memory checks

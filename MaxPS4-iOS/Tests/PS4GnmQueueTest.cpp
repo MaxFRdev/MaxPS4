@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <thread>
+#include <unistd.h>
 using namespace maxps4;
 namespace {
 void benchmark(bool withSync) {
@@ -194,14 +195,24 @@ int main(int argc, char** argv) {
         0xc0033700,5U<<8,uint32_t(labels+16),0,0x55,
         0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77,
         0xc0044000,5U|5U<<8,0xfeed,0,uint32_t(labels+40),0,
-        0xc0044000,1U|5U<<8,uint32_t(labels+16),0,uint32_t(labels+48),0};
+        0xc0044000,1U|5U<<8,uint32_t(labels+16),0,uint32_t(labels+48),0,
+        // MEM_SEMAPHORE: signal labels+56 twice, wait on it once, then wait
+        // on labels+64 at 0 (a wait the CPU never signalled), then write 1
+        // to labels+72 (SIGNAL_TYPE write).
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),7U<<29,
+        0xc0013900,uint32_t(labels+64),7U<<29,
+        0xc0013900,uint32_t(labels+72),(6U<<29)|(1U<<20)};
     for(size_t i=0;i<sizeof(sync)/4;++i) put(base+28+4*i,sync[i],4);
+    put(labels+56,0,8); put(labels+64,0,8); put(labels+72,5,8);
     put(sizes,28+sizeof(sync),4);
     uint32_t interrupts=9;
     assert(queue.submit(1,addresses,sizes,addresses,sizes,&interrupts)==0 && interrupts==1);
     auto get=[&](uint64_t at,size_t bytes) { uint8_t wire[8]{}; assert(memory.read(at,wire,bytes)); return ps4::get_le(wire,bytes); };
     assert(get(labels,4)==0x1234 && get(labels+8,8)==0x0123456789abcdefULL && get(labels+16,4)==0x55 && get(labels+24,4)==0x77);
     assert(get(labels+40,4)==0xfeed && get(labels+48,4)==0x55);
+    assert(get(labels+56,8)==1 && get(labels+64,8)==0 && get(labels+72,8)==1);
     // Each retired label is recorded for the stop report, with its source.
     {
         maxps4::PS4GpuLabels::Entry e;
@@ -243,6 +254,27 @@ int main(int argc, char** argv) {
     assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0 && interrupts==1);
     const auto stats=queue.software_stats();
     assert(stats.draws==1 && stats.skipped==1 && stats.failed==0 && stats.error.empty());
+    // A capture of the software backend (boot probe): armed, it starts at the
+    // next displayed frame, records the collector state, each submission and
+    // each flip, and ends after the frames asked for.
+    {
+        const std::string path="/tmp/maxps4-gnm-queue-capture-"+std::to_string(getpid())+".mxcap";
+        assert(queue.capture_start("",1)==-EINVAL && queue.capture_start(path,0)==-EINVAL);
+        assert(queue.capture_flip(0x500000,16,8).empty()); // nothing armed
+        assert(queue.capture_start(path,1)==0);
+        assert(queue.capture_flip(0x500000,16,8)=="en cours");
+        assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0 && interrupts==1);
+        assert(queue.capture_flip(0x500000,16,8).rfind("terminée : ",0)==0);
+        assert(queue.submit(1,addresses,sizes,0,0,&interrupts)==0); // after the end: not recorded
+        const auto capture=gpu::PM4Capture::load(path);
+        assert(capture.error.empty());
+        std::vector<uint32_t> kinds;
+        for(const auto& r:capture.records) if(r.kind!=3 && r.kind!=6) kinds.push_back(r.kind);
+        assert((kinds==std::vector<uint32_t>{1,4,2,4}));
+        assert(capture.records[1].b==0x500000 && capture.records[1].a==(16U|8U<<16));
+        std::remove(path.c_str());
+        std::puts("PASS GNM software backend capture: state, submissions and flips between two displayed frames");
+    }
     assert(queue.backend(PS4GnmQueue::diagnostic)==0 && !queue.null_backend() && queue.software_stats().draws==0);
     // Host completion precedes synchronization retirement, and a failed GPU
     // submission must not publish labels/events or accept further work.
