@@ -635,6 +635,20 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         return 0;
     }
 }
+- (id<MTLTexture>)finishedTargetAtAddress:(uint64_t)address {
+    auto& s = *state_;
+    id<MTLTexture> target = nil;
+    id<MTLCommandBuffer> after = nil;
+    {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        target = s.renderer.target(address);
+        // Committed after every submission's command buffers, on their queue.
+        after = [s.queue commandBuffer];
+        [after commit];
+    }
+    [after waitUntilCompleted];
+    return target;
+}
 - (id<MTLTexture>)copyTargetAtAddress:(uint64_t)address width:(uint32_t)width height:(uint32_t)height {
     auto& s = *state_;
     // Submissions hold the lock only while encoding (a few milliseconds):
