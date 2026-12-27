@@ -1,4 +1,9 @@
 # Included only by the pinned vendored Darwin project's top-level project().
+# The pinned range-v3 forward-declares std containers with libc++'s
+# _LIBCPP_TEMPLATE_VIS, which Xcode 27's libc++ no longer defines: every
+# declaration then names a different kind of symbol ("redefinition of
+# 'allocator'"). Its own switch makes it include the real headers instead.
+add_compile_definitions(META_NO_STD_FORWARD_DECLARATIONS)
 # The upstream shared target contains the core objects but omits its base archive.
 function(maxps4_complete_fexcore_linkage)
   set(NATIVE "${MAXPS4_ROOT}/MaxPS4-iOS/Native")
