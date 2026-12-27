@@ -3444,6 +3444,11 @@ extern "C" int32_t maxps4_fex_engine_videoout_output(maxps4_fex_engine* engine, 
     if (!engine) return -EINVAL;
     return engine->libkernel.videoout().set_output(width, height) ? 0 : -EINVAL;
 }
+extern "C" int32_t maxps4_fex_engine_videoout_unlock_rate(maxps4_fex_engine* engine, uint32_t unlocked) {
+    if (!engine || unlocked > 1) return -EINVAL;
+    engine->libkernel.videoout().set_rate_unlocked(unlocked != 0);
+    return 0;
+}
 extern "C" uint64_t maxps4_fex_engine_videoout_requested(maxps4_fex_engine* engine) {
     return engine ? engine->libkernel.videoout().requested() : 0;
 }
@@ -3840,6 +3845,7 @@ extern "C" int32_t maxps4_fex_engine_thread_activity(maxps4_fex_engine* engine, 
     }
     // Every live event flag: a game whose threads all wait on flags nobody
     // sets (a loading screen that never ends) shows which one and who set it last.
+    out += engine->libkernel.videoout().rate_report();
     out += engine->libkernel.videoout().refused_report();
     if (const std::string flags = engine->libkernel.threads().describe_flags(); !flags.empty())
         out += "Event flags (motif, attentes, dernière modification) :\n" + flags;

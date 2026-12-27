@@ -238,6 +238,8 @@ struct MaxPS4GameView: View {
     @AppStorage("maxps4.fex.tso") private var tso = true
     @AppStorage("maxps4.display.scaling") private var scaling = "fit"
     @AppStorage("maxps4.video.height") private var outputHeight = 1080
+    // Ignore a game's 30 (or 20) images-per-second flip rate.
+    @AppStorage("maxps4.video.unlockedRate") private var unlockedRate = false
     @AppStorage("maxps4.fex.profile") private var profiling = false
     @AppStorage("maxps4.metal.frameTiming") private var frameTiming = false
     // The images-per-second counter in the top right corner (all games).
@@ -485,7 +487,7 @@ struct MaxPS4GameView: View {
         // (Sonic Mania stutters without TSO), the profiler off.
         session.start(url: directory, update: update, addons: addons, device: device,
                       nativeTextures: !developer || nativeTextures, tso: !developer || tso,
-                      outputHeight: outputHeight, profiling: developer && profiling,
+                      outputHeight: outputHeight, unlockedRate: unlockedRate, profiling: developer && profiling,
                       frameTiming: developer && frameTiming)
     }
     // Start, end-of-session outcome and per-game settings, shown while no game runs.
@@ -523,6 +525,10 @@ struct MaxPS4GameView: View {
                 Text("720p").tag(720)
             }.pickerStyle(.segmented).frame(maxWidth: 320)
             Text("Résolution annoncée au jeu : 720p peut alléger le rendu si le jeu s’y adapte.")
+                .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 320)
+            Toggle("Débloquer 60 images/s", isOn: $unlockedRate)
+                .font(.footnote).frame(maxWidth: 320)
+            Text("Pour les jeux limités à 30 images/s par la PS4. Certains jeux peuvent alors tourner trop vite.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 320)
             if developer {
                 Toggle("Textures Metal natives (expérimental)", isOn: $nativeTextures)
