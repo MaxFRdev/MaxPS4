@@ -30,13 +30,34 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A run that ended with the app left a live report: keep it as a closure report.
         MaxPS4Reports.recoverClosures()
+        if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
+        if let seconds = MaxPS4MacLaunch.quitAfter {
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                FileHandle.standardError.write(Data("MaxPS4: --quit-after \(Int(seconds)) s reached, quitting\n".utf8))
+                NSApp.terminate(nil)
+            }
+        }
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
 
+// Test launches from the Terminal, so a run can be reproduced and its stderr
+// kept: `MaxPS4 --play <game folder> [--quit-after <seconds>]` starts the
+// game at once and quits after that many seconds (the live report stays in
+// ~/Documents/MaxPS4/Rapports).
+enum MaxPS4MacLaunch {
+    static func value(after flag: String) -> String? {
+        let arguments = CommandLine.arguments
+        guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
+        return arguments[index + 1]
+    }
+    static let game: URL? = value(after: "--play").map { URL(fileURLWithPath: $0, isDirectory: true) }
+    static let quitAfter: Double? = value(after: "--quit-after").flatMap(Double.init)
+}
+
 // The library, or the game being played in the same window.
 struct MaxPS4MacRootView: View {
-    @State private var playing: URL?
+    @State private var playing: URL? = MaxPS4MacLaunch.game
     var body: some View {
         if let playing {
             MaxPS4MacGameView(directory: playing) { self.playing = nil }
