@@ -1249,6 +1249,7 @@ private:
         const bool array = (w >> 14) & 1;
         if (array && op >= 32 && op < 64 && vaddr + first + 2 < 256) res += "t = gcn_slice(t, gf(" + v(vaddr + first + 2) + ")); ";
         else if (array && op <= 2 && vaddr + 2 < 256) res += "t = gcn_slice(t, float(" + v(vaddr + 2) + ")); ";
+        if (options_.stage == GCNStage::compute && (gather || (op >= 32 && op < 64))) res += "t = gcn_compute_linear(t); ";
         std::string call;
         if (gather) {
             unsigned component = 0;
