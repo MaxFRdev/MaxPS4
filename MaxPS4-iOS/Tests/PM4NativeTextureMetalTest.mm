@@ -348,14 +348,16 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
         // 3b. A T# narrower than the colour target it reads, as Mortal Kombat's
         //     1332 wide T# on a 1344 wide target: Metal's sampler must filter it
         //     (a software read here cost the iPhone 25 ms a frame), stopping at
-        //     the T#'s last texel. Depth compare bits refuse the sampler: that
-        //     renderer filters the same draw in software, the reference.
+        //     the T#'s last texel. With its Metal samplers refused
+        //     (refuseNativeSamplers), a renderer filters the same draw in
+        //     software, the reference; native-only, it reads zero.
         {
             const uint32_t linear[12] = {std::uint32_t(image >> 8), 10u << 20, (imageW - 1) | ((imageH - 1) << 14), 0x90800facu,
                                          (imageW - 1) << 13, 0, 0, 0, 0, 0, 0x500000, 0};
-            auto narrow = [&](bool nativeOnly, uint32_t sampler) {
+            auto narrow = [&](bool nativeOnly, uint32_t sampler, bool refuse = false) {
                 PM4MetalRenderer renderer(device, arena.memory, nil, 0, true);
                 renderer.nativeSamplesOnly = nativeOnly;
+                renderer.refuseNativeSamplers = refuse;
                 std::memcpy(d.psUser, linear, sizeof linear);
                 id<MTLCommandBuffer> layerCommands = [queue commandBuffer];
                 assert(renderer.encode(d, layerCommands));
@@ -374,8 +376,8 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
                 return pixels(renderer.target(c.target));
             };
             const auto fast = narrow(true, 2 | (2 << 3));
-            const auto slow = narrow(false, 2 | (2 << 3) | (1 << 12));
-            const auto refused = narrow(true, 2 | (2 << 3) | (1 << 12));
+            const auto slow = narrow(false, 2 | (2 << 3), true);
+            const auto refused = narrow(true, 2 | (2 << 3), true);
             assert(fast.size() == slow.size() && slow.size() == refused.size());
             unsigned worst = 0;
             for (std::size_t k = 0; k < fast.size(); ++k)
@@ -385,12 +387,13 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
             std::puts("PASS a T# narrower than its colour target is filtered by Metal's sampler");
         }
         // 3c. Clamping to a transparent black border, as Sonic Mania samples its
-        //     picture: Metal's sampler filters it. Depth compare bits refuse the
-        //     sampler, as in 3b.
+        //     picture: Metal's sampler filters it. Reference and refused
+        //     samplers as in 3b.
         {
-            auto bordered = [&](bool nativeOnly, uint32_t sampler) {
+            auto bordered = [&](bool nativeOnly, uint32_t sampler, bool refuse = false) {
                 PM4MetalRenderer renderer(device, arena.memory, nil, 0, true);
                 renderer.nativeSamplesOnly = nativeOnly;
+                renderer.refuseNativeSamplers = refuse;
                 const uint32_t linear[12] = {std::uint32_t(image >> 8), 10u << 20, (imageW - 1) | ((imageH - 1) << 14), 0x90800facu,
                                              (imageW - 1) << 13, 0, 0, 0, sampler, 0, 0x500000, 0};
                 std::memcpy(d.psUser, linear, sizeof linear);
@@ -402,8 +405,8 @@ kernel void compare_samples(device const uchar* mem [[buffer(0)]], constant GCND
             };
             const uint32_t border = 6 | (6 << 3);
             const auto fast = bordered(true, border);
-            const auto slow = bordered(false, border | (1 << 12));
-            const auto refused = bordered(true, border | (1 << 12));
+            const auto slow = bordered(false, border, true);
+            const auto refused = bordered(true, border, true);
             assert(fast.size() == slow.size());
             unsigned worst = 0;
             for (std::size_t k = 0; k < fast.size(); ++k)
