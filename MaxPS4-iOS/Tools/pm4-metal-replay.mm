@@ -285,7 +285,15 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
                 bool softOk = f.bytes && !f.integer() && t.pitch && t.height;
                 if (softOk) {
                     std::vector<std::uint8_t> bytes(std::size_t(t.pitch) * t.height * f.bytes);
-                    softOk = softMemory.read(base, bytes.data(), bytes.size());
+                    // A target written without being read first has missing or partly known
+                    // pages in the captured memory: read what the software GPU wrote, zeros elsewhere.
+                    for (std::size_t done = 0; done < bytes.size();) {
+                        const std::uint64_t at = base + done, page = PM4CapturedMemory::page;
+                        const std::size_t chunk = std::min<std::size_t>(bytes.size() - done, page - (at & (page - 1)));
+                        const auto found = softMemory.pages.find(at & ~(page - 1));
+                        if (found != softMemory.pages.end()) std::memcpy(bytes.data() + done, found->second.data() + (at & (page - 1)), chunk);
+                        done += chunk;
+                    }
                     for (std::size_t k = 0; softOk && k < std::size_t(t.pitch) * t.height; ++k) {
                         float c[4]; std::uint32_t raw[4];
                         f.load(bytes.data() + k * f.bytes, c, raw);
