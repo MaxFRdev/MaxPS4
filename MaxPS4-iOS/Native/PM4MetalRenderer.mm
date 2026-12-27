@@ -130,7 +130,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::pipeline(const PM4Draw& d, MTLPixel
     id<MTLRenderPipelineState> state = findPipeline(d, format, depth, depthOnly);
     // Kept only if findPipeline would choose the same now: a depth-only draw
     // whose pixel program was translated just now takes the shared pipeline next.
-    bool now = !d.colour && !d.ps;
+    bool now = !d.ps;
     if (!d.colour && d.ps) {
         const auto known = psMayKill_.find(d.ps);
         now = known != psMayKill_.end() && !known->second;
@@ -145,14 +145,20 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     // pixel program unless it may discard: its pipeline is the vertex
     // program's alone, one for all its pixel programs. Known after the
     // program's first translation; until then the draw builds as before.
-    bool depthOnly = !d.colour && !d.ps;
+    // Gnm's null PS (address 0) writes no colour even with a target bound:
+    // its clears of depth and stencil carry one. Translated at address 0, it
+    // was refused, and the refusal of {VS, 0} then took every depth and
+    // stencil clear with that VS too (Sleeping Dogs: the light volumes'
+    // stencil was never cleared and the city stayed black).
+    bool depthOnly = !d.ps;
     if (!d.colour && d.ps) {
         const auto known = psMayKill_.find(d.ps);
         depthOnly = known != psMayKill_.end() && !known->second;
     }
     if (depthOnly) ++depthOnlyShared;
     depthOnlyOut = depthOnly;
-    const PipelineKey key = depthOnly ?
+    // With a colour target (a null PS), the full key: its targets' formats.
+    const PipelineKey key = depthOnly && !d.colour ?
         PipelineKey{d.vs, 0, d.vsUser[0], d.vsUser[1], 0, d.primitive == 1 ? std::to_string(d.pointSize) : std::string(), unsigned(format), 0u, 0u, unsigned(depth)} :
         PipelineKey{d.vs, d.ps, d.vsUser[0], d.vsUser[1], d.psInputAddr, inputKey(d), unsigned(format),
                     effectiveBlend(d.blend), d.mask, unsigned(depth)};
@@ -328,7 +334,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         color.sourceAlphaBlendFactor = as; color.destinationAlphaBlendFactor = ad;
         return true;
     };
-    if (!attach(0, format, d.mask, d.blend, true)) return nil;
+    if (!attach(0, format, d.mask, d.blend, d.ps != 0)) return nil;
     for (unsigned k = 1; k < 8; ++k) {
         const auto& t = d.more[k - 1];
         if (t.base && !attach(k, targetFormat(t.format, t.number, t.swap), t.mask, t.blend, (ps.colors >> k) & 1)) return nil;
