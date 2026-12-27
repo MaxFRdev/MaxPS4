@@ -2098,8 +2098,13 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 if (own[k]) continue;
                 if (reuse) {
                     const auto found = arenaRanges_.find({ranges[k].base, ranges[k].size});
-                    if (found != arenaRanges_.end() &&
-                        sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size)) {
+                    bool same = false;
+                    if (found != arenaRanges_.end()) {
+                        Stopwatch compareWatch{compareMs};
+                        comparedBytes += ranges[k].size;
+                        same = sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size);
+                    }
+                    if (same) {
                         placedAt[k] = found->second; kept[k] = true; ++keptCount;
                         continue;
                     }
@@ -2154,6 +2159,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             Stopwatch watch{copyMs};
             copyGuest(ranges[k].base, bytes + placedAt[k], ranges[k].size);
             copiedBytes += ranges[k].size; ++copiedRanges;
+            if (holdsImage(ranges[k])) copiedImageBytes += ranges[k].size;
             arenaRanges_[{ranges[k].base, ranges[k].size}] = placedAt[k];
         }
         if (total) {

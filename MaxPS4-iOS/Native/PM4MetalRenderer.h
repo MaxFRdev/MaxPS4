@@ -248,6 +248,8 @@ public:
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned rangesKeptInArena = 0; // ranges a draw read from an earlier draw's copy in the arena
     unsigned copiesReused = 0; // draws whose small ranges were all in the arena already (no write since)
+    std::uint64_t copiedImageBytes = 0, comparedBytes = 0; // of copiedBytes, in ranges holding a T#; bytes compared to reuse a copy
+    double compareMs = 0; // comparing arena copies with guest memory (inside copyMs)
     std::uint64_t copiedBytes = 0, copiedRanges = 0; // guest bytes and ranges copied into draws' buffers
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
