@@ -1892,8 +1892,9 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // MAXPS4_TRACE_DEPTH=<adresse> (diagnostic) : une ligne par dessin sur ce tampon de profondeur.
     static const std::uint64_t traceDepth = [] { const char* v = std::getenv("MAXPS4_TRACE_DEPTH"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
     if (traceDepth && d.depthTarget == traceDepth)
-        std::fprintf(stderr, "[trace-depth] PS 0x%llx couleur 0x%llx | z test %d écrit %d func %u clear %d (%.3f) | stencil test %d clear %d (%u) "
+        std::fprintf(stderr, "[trace-depth] %ux%u cible %ux%u | PS 0x%llx couleur 0x%llx | z test %d écrit %d func %u clear %d (%.3f) | stencil test %d clear %d (%u) "
                              "func %u/%u ref %u/%u masque %x/%x écriture %x/%x ops %u.%u.%u/%u.%u.%u | cull %u | %zu index\n",
+                     d.depthWidth, d.depthHeight, d.pitch, d.height,
                      (unsigned long long)d.ps, (unsigned long long)(d.colour ? d.target : 0), d.depthTest, d.depthWrite, d.depthFunc, d.depthClear,
                      d.depthClearValue, d.stencilTest, d.stencilClear, d.stencilClearValue, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref,
                      d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask, d.stencil[0].writeMask, d.stencil[1].writeMask, d.stencil[0].fail,
