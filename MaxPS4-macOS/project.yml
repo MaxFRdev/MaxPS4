@@ -1,0 +1,60 @@
+# The playable macOS app (Apple silicon): the iPhone app's engine, game
+# session and Metal display, with a Mac library, window and controls.
+# Built by scripts/build-maxps4-mac.sh, which first builds the runtime into
+# build/mac-runtime and embeds it in MaxPS4.app.
+name: MaxPS4-macOS
+options:
+  developmentLanguage: fr
+  deploymentTarget:
+    macOS: '15.0'
+settings:
+  base:
+    SWIFT_VERSION: '5.0'
+    CLANG_CXX_LANGUAGE_STANDARD: 'c++17'
+    CLANG_ENABLE_OBJC_ARC: YES
+    ARCHS: arm64
+    CODE_SIGNING_ALLOWED: NO
+    ENABLE_HARDENED_RUNTIME: NO
+    SWIFT_ACTIVE_COMPILATION_CONDITIONS: '$(inherited) MAXPS4_FEX_APP'
+    SWIFT_OBJC_BRIDGING_HEADER: Sources/MaxPS4-macOS-Bridging-Header.h
+    HEADER_SEARCH_PATHS: '$(inherited) $(SRCROOT)/../MaxPS4-iOS/Native'
+    LIBRARY_SEARCH_PATHS: '$(inherited) $(SRCROOT)/../build/mac-runtime'
+    OTHER_LDFLAGS: '$(inherited) -lMaxPS4FEXRuntime -lc++'
+    LD_RUNPATH_SEARCH_PATHS: '$(inherited) @executable_path/../Frameworks'
+targets:
+  MaxPS4:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources
+      - path: ../MaxPS4-iOS/Sources/MaxPS4GameSession.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4GameDisplay.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4GameLibrary.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4VideoOutMetal.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4VideoOutClock.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4Entitlements.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4Language.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4FEXMetalState.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4SyntheticELFFEXBridge.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4CPUPrototype.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4ELFLoader.swift
+      - path: ../MaxPS4-iOS/Sources/MaxPS4GuestMemory.swift
+      - path: ../MaxPS4-iOS/Native/PM4GameMetalBridge.mm
+      - path: ../MaxPS4-iOS/Native/PM4MetalRenderer.mm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.enermaxfr.maxps4.mac
+        PRODUCT_NAME: MaxPS4
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: MaxPS4
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.games
+        INFOPLIST_KEY_NSHumanReadableCopyright: 'GPL-2.0'
+        MARKETING_VERSION: '0.5.3'
+        CURRENT_PROJECT_VERSION: '3000001'
+    dependencies:
+      - sdk: GameController.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
+      - sdk: AVFoundation.framework
+    scheme:
+      gatherCoverageData: false

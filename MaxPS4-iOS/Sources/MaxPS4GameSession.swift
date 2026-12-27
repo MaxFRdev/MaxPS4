@@ -816,7 +816,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
     // Fichiers › MaxPS4 › Captures, to replay away from the device.
     func startCapture(game: URL) -> URL? {
         guard let worker else { return nil }
-        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = MaxPS4Storage.documents
             .appendingPathComponent("Captures", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let stamp = DateFormatter(); stamp.dateFormat = "yyyyMMdd-HHmmss"; stamp.locale = Locale(identifier: "en_US_POSIX")

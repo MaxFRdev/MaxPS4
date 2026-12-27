@@ -4,3 +4,4 @@ build/
 scripts/__pycache__/
 MaxPS4-iOS/MaxPS4.xcodeproj/
 MaxPS4-iOS/Resources/Assets.xcassets/
+MaxPS4-macOS/MaxPS4-macOS.xcodeproj/

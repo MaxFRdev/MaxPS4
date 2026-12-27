@@ -46,6 +46,13 @@ enum MaxPS4Entitlements {
         ]
     }
 
-    // RAM the app can still use before iOS closes it (0 when unknown).
-    static func availableMemory() -> UInt64 { UInt64(os_proc_available_memory()) }
+    // RAM the app can still use before iOS closes it (0 when unknown, and
+    // on macOS, which has no such limit).
+    static func availableMemory() -> UInt64 {
+#if os(iOS)
+        UInt64(os_proc_available_memory())
+#else
+        0
+#endif
+    }
 }

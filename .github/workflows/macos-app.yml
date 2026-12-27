@@ -1,0 +1,55 @@
+name: MaxPS4 macOS app
+on:
+  workflow_dispatch:
+  push:
+    branches: ['main']
+  pull_request:
+    # Unlike the other macOS jobs, this one also runs for drafts: a draft
+    # that changes the Mac app builds only the app on the Mac.
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'MaxPS4-macOS/**'
+      - 'MaxPS4-iOS/Sources/**'
+      - 'MaxPS4-iOS/Native/**'
+      - 'scripts/build-maxps4-mac.sh'
+      - 'scripts/build-fexcore-darwin-ios.sh'
+      - 'scripts/patch-fexcore-*.py'
+      - 'cmake/FEXCoreIOSLinkage.cmake'
+      - '.github/workflows/macos-app.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  application:
+    # MACOS_RUNNER (a repository variable, e.g. self-hosted): the owner's Mac;
+    # pull requests from forks always stay on GitHub's runners.
+    runs-on: ${{ vars.MACOS_RUNNER != '' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER || 'macos-15' }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout coherent pinned runtime
+        timeout-minutes: 5
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/Leviidev/AetherPS4.git build/aether-app
+          git -C build/aether-app sparse-checkout set runtime/sources/fexcore-darwin src/core/guest_cpu src/core/ios
+          git -C build/aether-app checkout 3347fc13f19860855ce91b66356940989ea6b6a6
+          brew install ninja xcodegen
+      - name: Build MaxPS4.app for macOS
+        timeout-minutes: 40
+        run: bash scripts/build-maxps4-mac.sh build/aether-app
+      # Unzipped by the download: the zip holds MaxPS4.app itself.
+      - uses: actions/upload-artifact@v7.0.0
+        with:
+          path: build/MaxPS4-macOS.zip
+          archive: false
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: MaxPS4-macOS-diagnostics
+          path: build/diagnostics/
+          if-no-files-found: ignore
+          retention-days: 14
