@@ -1754,7 +1754,11 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
 MTLSamplerDescriptor* PM4MetalRenderer::nativeSamplerDescriptor(const std::array<std::uint32_t, 4>& s) {
     // S# CLAMP_X/Y: wrap, mirror, clamp to last texel, or to a transparent black
     // border (BORDER_COLOR_TYPE 0); XY_MAG/MIN_FILTER: point, bilinear
-    // (anisotropic filters read as bilinear); DEPTH_COMPARE.
+    // (anisotropic filters read as bilinear). DEPTH_COMPARE_FUNC is left out:
+    // only image_sample_c and gather4_c compare, and they filter in software
+    // (gcn_sample_compare), never through this sampler. Refusing an S# that
+    // names one (Sleeping Dogs' legal screen: ALWAYS, read by image_sample)
+    // left native-only programs drawing transparent black.
     auto mode = [&s](std::uint32_t clamp, MTLSamplerAddressMode& out) {
         if (clamp == 6 && !(s[3] >> 30)) { out = MTLSamplerAddressModeClampToZero; return true; }
         if (clamp > 2) return false;
@@ -1762,7 +1766,7 @@ MTLSamplerDescriptor* PM4MetalRenderer::nativeSamplerDescriptor(const std::array
         return true;
     };
     MTLSamplerAddressMode x, y;
-    if (!mode(s[0] & 7, x) || !mode((s[0] >> 3) & 7, y) || ((s[0] >> 12) & 7)) return nil;
+    if (!mode(s[0] & 7, x) || !mode((s[0] >> 3) & 7, y)) return nil;
     MTLSamplerDescriptor* descriptor = [MTLSamplerDescriptor new];
     descriptor.sAddressMode = x; descriptor.tAddressMode = y;
     descriptor.magFilter = ((s[2] >> 20) & 3) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
@@ -2202,7 +2206,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) continue;
             samplerWords[found] = scanner_.samplers()[k];
             enabled |= 1u << (found < 4 ? found : found + 4);
-            if ((samplers[found] = nativeSampler(samplerWords[found]))) { enabled |= 1u << (found < 4 ? found + 4 : found + 8); ++filtered; }
+            if (!refuseNativeSamplers && (samplers[found] = nativeSampler(samplerWords[found]))) { enabled |= 1u << (found < 4 ? found + 4 : found + 8); ++filtered; }
             descriptors[found++] = t;
         }
         nativeBound_ = found; nativeFiltered_ = filtered;

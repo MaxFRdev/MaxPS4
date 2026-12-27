@@ -66,6 +66,9 @@ typedef const void* _Nullable (^MaxPS4GameMemoryView)(uint64_t, size_t);
 - (void)startCaptureAtPath:(NSString*)path frames:(uint32_t)frames NS_SWIFT_NAME(startCapture(path:frames:));
 // "", waiting, recording, or done with its size.
 @property(nonatomic, readonly, copy) NSString* captureState;
+// Replaying a capture (Tools/pm4-metal-replay): the collector's register state
+// as it was recorded (PM4DrawCollector::persistentState). NO if its size differs.
+- (BOOL)restoreCollectorState:(const uint32_t*)words count:(size_t)count;
 @end
 NS_ASSUME_NONNULL_END
 #endif

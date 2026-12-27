@@ -368,6 +368,11 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
     s.captureArmed = true;
     s.captureState = "en attente de la prochaine image";
 }
+- (BOOL)restoreCollectorState:(const uint32_t*)words count:(size_t)count {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    return words && s.collector.restoreState(std::vector<uint32_t>(words, words + count)) ? YES : NO;
+}
 - (NSString*)captureState {
     auto& s = *state_;
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -376,7 +381,10 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
 - (int32_t)submit:(const uint32_t*)words count:(size_t)count {
     @autoreleasepool {
         auto& s = *state_;
-        if (!words || !count || count > 65536) return -EINVAL;
+        // As many words as the GNM queue accepts (PS4GnmQueue::word_limit):
+        // Sleeping Dogs' first city frame is one 74,065-word buffer, and a
+        // refusal here stops the queue for good (the game then waits forever).
+        if (!words || !count || count > kPM4MaxWords) return -EINVAL;
         const auto started = Clock::now();
         // The game does not wait for its work's GPU completion: every byte a
         // draw reads, large textures excepted (read in place), is copied while
