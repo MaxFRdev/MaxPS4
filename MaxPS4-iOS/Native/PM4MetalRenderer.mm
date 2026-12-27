@@ -2377,8 +2377,10 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         }
         nativeBound_ = found; nativeFiltered_ = filtered;
         // MAXPS4_TRACE_PS=<adresse> : les T# d'un programme de pixels, lues ou refusées, et sa table de sites.
+        // MAXPS4_TRACE_TARGET=<adresse> : de même pour chaque dessin dans cette cible de couleur.
         static const std::uint64_t tracePs = [] { const char* v = std::getenv("MAXPS4_TRACE_PS"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
-        if (tracePs && d.ps == tracePs) {
+        static const std::uint64_t traceTarget = [] { const char* v = std::getenv("MAXPS4_TRACE_TARGET"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        if ((tracePs && d.ps == tracePs) || (traceTarget && d.colour && d.target == traceTarget)) {
             std::fprintf(stderr, "[trace-ps 0x%llx] %zu T# vues par l'analyse, %u liées, erreur PS « %s »\n", (unsigned long long)d.ps,
                          scanner_.images().size(), found, scanner_.pixelError().c_str());
             for (std::size_t k = 0; k < siteImages_.size() && k < 8; ++k) {
