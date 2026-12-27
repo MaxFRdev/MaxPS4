@@ -281,7 +281,7 @@ private:
     // can write to guest memory or raise an interrupt at retirement.
     bool collect_retirement(const std::vector<uint32_t>& words) {
         return gpu::decodePM4Type3IntoIf(words.data(),words.size(),retire_packets_,[](const gpu::PM4Packet& packet) {
-            return packet.opcode==0x37 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
+            return packet.opcode==0x37 || packet.opcode==0x39 || packet.opcode==0x47 || packet.opcode==0x48 || packet.opcode==0x49;
         })==gpu::PM4Error::none;
     }
     // Apply the stored packets' effects in order, after the consumer.
@@ -314,6 +314,18 @@ private:
                 const uint32_t dst=(p[0]>>8)&0xf;
                 if (dst==1 || dst==2 || dst==5)
                     for (size_t i=3;ok && i<n;++i) ok=store((p[1]|uint64_t(p[2])<<32)+4*(i-3),p[i],4);
+            }
+            else if (packet.opcode==0x39 && n>=2) { // MEM_SEMAPHORE: a 64-bit counter
+                // SEM_SEL 6 signals (+1, or 1 with SIGNAL_TYPE write), 7 waits
+                // (-1 once above 0; at 0 the GPU would wait for the CPU's
+                // signal: work here retires at submission, so it goes on).
+                const uint64_t at=(p[0]&~7U)|uint64_t(p[1]&0xff)<<32;
+                const uint32_t select=p[1]>>29;
+                uint8_t wire[8]{};
+                if ((select==6 || select==7) && !memory_.read(at,wire,8)) return -1;
+                const uint64_t count=ps4::get_le(wire,8);
+                if (select==6) ok=store(at,(p[1]>>20)&1 ? 1 : count+1,8);
+                else if (select==7 && count) ok=store(at,count-1,8);
             }
             if (!ok) return -1;
         }

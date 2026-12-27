@@ -191,13 +191,23 @@ int main(int argc, char** argv) {
         0xc0044700,0x504,uint32_t(labels),(1U<<29)|(2U<<24),0x1234,0,
         0xc0054900,0x504,2U<<29,uint32_t(labels+8),0,0x89abcdef,0x01234567,
         0xc0033700,5U<<8,uint32_t(labels+16),0,0x55,
-        0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77};
+        0xc0034800,0x504,uint32_t(labels+24),2U<<29,0x77,
+        // MEM_SEMAPHORE: signal labels+56 twice, wait on it once, then wait
+        // on labels+64 at 0 (a wait the CPU never signalled), then write 1
+        // to labels+72 (SIGNAL_TYPE write).
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),6U<<29,
+        0xc0013900,uint32_t(labels+56),7U<<29,
+        0xc0013900,uint32_t(labels+64),7U<<29,
+        0xc0013900,uint32_t(labels+72),(6U<<29)|(1U<<20)};
     for(size_t i=0;i<sizeof(sync)/4;++i) put(base+28+4*i,sync[i],4);
+    put(labels+56,0,8); put(labels+64,0,8); put(labels+72,5,8);
     put(sizes,28+sizeof(sync),4);
     uint32_t interrupts=9;
     assert(queue.submit(1,addresses,sizes,addresses,sizes,&interrupts)==0 && interrupts==1);
     auto get=[&](uint64_t at,size_t bytes) { uint8_t wire[8]{}; assert(memory.read(at,wire,bytes)); return ps4::get_le(wire,bytes); };
     assert(get(labels,4)==0x1234 && get(labels+8,8)==0x0123456789abcdefULL && get(labels+16,4)==0x55 && get(labels+24,4)==0x77);
+    assert(get(labels+56,8)==1 && get(labels+64,8)==0 && get(labels+72,8)==1);
     assert(queue.snapshot(info,nullptr,0)==-EAGAIN && queue.allowed()==1 && queue.done()==0 && queue.allowed()==1);
     // A flip needs the trailing 64-dword prepareFlip NOP; it reports its label.
     PS4GnmQueue::PreparedFlip flip;
