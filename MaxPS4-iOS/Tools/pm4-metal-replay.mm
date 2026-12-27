@@ -11,15 +11,25 @@
 //   xcrun clang++ -std=c++17 -O2 -fobjc-arc -I MaxPS4-iOS MaxPS4-iOS/Native/PM4MetalRenderer.mm \
 //     MaxPS4-iOS/Native/PM4GameMetalBridge.mm MaxPS4-iOS/Tools/pm4-metal-replay.mm \
 //     -framework Foundation -framework Metal -o pm4-metal-replay
-//   pm4-metal-replay capture.mxcap <image directory> [--native both|on|off] [--report]
+//   pm4-metal-replay capture.mxcap <image directory> [--native both|on|off] [--report] [--passes]
+//
+// --passes: the capture also runs through the software GPU (PM4SoftwareRenderer,
+// the boot probe's renderer), and after each submission every colour target
+// drawn in it is compared, as its average colour, between the software GPU
+// and Metal: the first target that differs shows the pass where Metal loses
+// the image (Sleeping Dogs' city: lit in software, nearly black in Metal).
+// The software GPU is slow: a city frame takes minutes.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "Native/PM4CapturedMemory.hpp"
 #include "Native/PM4GameMetalBridge.h"
+#include "Native/PM4SoftwareRenderer.hpp"
 #include "StoredPNG.hpp"
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -166,19 +176,156 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
     if (memory.misses) std::printf("lectures hors capture : %llu\n", (unsigned long long)memory.misses);
     return true;
 }
+
+// The average of a colour target's texels as Metal reads them (texture2d<float>),
+// or false for a format it does not read as floats.
+bool metalMean(id<MTLDevice> device, id<MTLCommandQueue> queue, id<MTLTexture> texture, double mean[4]) {
+    switch (texture.pixelFormat) {
+    case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm: case MTLPixelFormatBGRA8Unorm_sRGB:
+    case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG11B10Float: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatBGR10A2Unorm:
+    case MTLPixelFormatR32Float: case MTLPixelFormatRG32Float: case MTLPixelFormatRGBA32Float: case MTLPixelFormatRG16Float:
+    case MTLPixelFormatR16Float: case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm: break;
+    default: return false;
+    }
+    static id<MTLComputePipelineState> rows = nil;
+    if (!rows) {
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "kernel void rows(texture2d<float, access::read> t [[texture(0)]], device float4* out [[buffer(0)]], uint y [[thread_position_in_grid]]) {\n"
+            "    if (y >= t.get_height()) return;\n"
+            "    float4 s = 0.0f;\n"
+            "    for (uint x = 0; x < t.get_width(); ++x) { float4 v = t.read(uint2(x, y)); s += select(v, float4(0.0f), isnan(v) || isinf(v)); }\n"
+            "    out[y] = s;\n}\n" options:nil error:&error];
+        if (!library) { std::fprintf(stderr, "kernel de moyenne : %s\n", error.localizedDescription.UTF8String); return false; }
+        rows = [device newComputePipelineStateWithFunction:[library newFunctionWithName:@"rows"] error:&error];
+        if (!rows) return false;
+    }
+    const NSUInteger height = texture.height;
+    id<MTLBuffer> sums = [device newBufferWithLength:height * 16 options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> command = [queue commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:rows];
+    [encoder setTexture:texture atIndex:0];
+    [encoder setBuffer:sums offset:0 atIndex:0];
+    [encoder dispatchThreads:MTLSizeMake(height, 1, 1) threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(64, height), 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) return false;
+    const auto* row = static_cast<const float*>(sums.contents);
+    for (int c = 0; c < 4; ++c) mean[c] = 0;
+    for (NSUInteger y = 0; y < height; ++y) for (int c = 0; c < 4; ++c) mean[c] += row[4 * y + c];
+    const double count = double(texture.width) * double(height);
+    for (int c = 0; c < 4; ++c) mean[c] /= count;
+    return true;
+}
+
+// The capture through the software GPU and Metal side by side (--passes).
+bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native) {
+    PM4CapturedMemory softMemory, metalMemory;
+    const std::vector<std::uint8_t> zeros(PM4CapturedMemory::page, 0);
+    for (const auto& r : capture.records) {
+        if (r.kind == 3) { softMemory.put(r.b, r.payload.data(), r.payload.size()); metalMemory.put(r.b, r.payload.data(), r.payload.size()); }
+        else if (r.kind == 6) { softMemory.put(r.b, zeros.data(), zeros.size()); metalMemory.put(r.b, zeros.data(), zeros.size()); }
+    }
+    PM4CapturedMemory* soft = &softMemory;
+    GCNMemory gcn{[soft](std::uint64_t a, void* d, std::size_t n) { return soft->read(a, d, n); },
+                  [soft](std::uint64_t a, const void* d, std::size_t n) { return soft->write(a, d, n); }};
+    PM4SoftwareRenderer software(gcn);
+    // The colour targets each submission drew into: format and size, draws, programs.
+    struct Drawn { unsigned format = 0, number = 0, swap = 0, pitch = 0, height = 0, draws = 0; std::uint64_t firstPS = 0, lastPS = 0; };
+    std::map<std::uint64_t, Drawn> drawn;
+    auto note = [&](std::uint64_t base, unsigned format, unsigned number, unsigned swap, const PM4Draw& d) {
+        if (!base) return;
+        Drawn& t = drawn[base];
+        if (!t.draws) t.firstPS = d.ps;
+        t.format = format; t.number = number; t.swap = swap; t.pitch = d.pitch; t.height = d.height; t.lastPS = d.ps; ++t.draws;
+    };
+    software.onDraw = [&](const PM4Draw& d) {
+        if (!d.colour) return;
+        note(d.target, d.format, d.number, d.swap, d);
+        for (const auto& more : d.more) note(more.base, more.format, more.number, more.swap, d);
+    };
+    PM4CapturedMemory* held = &metalMemory;
+    MaxPS4GameMemoryReader reader = ^BOOL(uint64_t a, void* d, size_t n) { return held->read(a, d, n) ? YES : NO; };
+    MaxPS4GameMemoryWriter writer = ^int32_t(uint64_t a, const void* d, size_t n, uint64_t* failed) {
+        if (failed) *failed = 0;
+        return held->write(a, d, n) ? 0 : -14;
+    };
+    MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:nil
+                                                                   nativeTextures:native ? YES : NO];
+    if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
+    bridge.asynchronousPipelines = NO;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    std::printf("\n== passes : GPU logiciel contre Metal (textures %s), couleur moyenne RVBA par cible ==\n", native ? "natives" : "décodées");
+    unsigned submission = 0, flip = 0, differing = 0;
+    for (const auto& r : capture.records) {
+        if (r.kind == 1) {
+            const std::vector<std::uint32_t> words(reinterpret_cast<const std::uint32_t*>(r.payload.data()),
+                                                   reinterpret_cast<const std::uint32_t*>(r.payload.data()) + r.payload.size() / 4);
+            software.restoreState(words);
+            [bridge restoreCollectorState:words.data() count:words.size()];
+        } else if (r.kind == 4) {
+            std::printf("-- image %u affichée : 0x%llx\n", ++flip, (unsigned long long)r.b);
+        } else if (r.kind == 2) {
+            ++submission;
+            drawn.clear();
+            const auto* words = reinterpret_cast<const std::uint32_t*>(r.payload.data());
+            const std::size_t count = r.payload.size() / 4;
+            const auto started = std::chrono::steady_clock::now();
+            software.execute(words, count);
+            const double softSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+            const int32_t status = [bridge submit:words count:count];
+            std::printf("soumission %u : %zu mots, %zu cibles, logiciel %.1f s%s%s\n", submission, count, drawn.size(), softSeconds,
+                        status ? " · Metal refusée : " : "", status && bridge.failure ? bridge.failure.UTF8String : "");
+            for (const auto& [base, t] : drawn) {
+                double sm[4] = {0, 0, 0, 0}, mm[4] = {0, 0, 0, 0};
+                const PM4SurfaceFormat f = PM4SurfaceFormat::make(t.format, t.number, t.swap);
+                bool softOk = f.bytes && !f.integer() && t.pitch && t.height;
+                if (softOk) {
+                    std::vector<std::uint8_t> bytes(std::size_t(t.pitch) * t.height * f.bytes);
+                    softOk = softMemory.read(base, bytes.data(), bytes.size());
+                    for (std::size_t k = 0; softOk && k < std::size_t(t.pitch) * t.height; ++k) {
+                        float c[4]; std::uint32_t raw[4];
+                        f.load(bytes.data() + k * f.bytes, c, raw);
+                        for (int i = 0; i < 4; ++i) sm[i] += std::isfinite(c[i]) ? c[i] : 0;
+                    }
+                    for (int i = 0; softOk && i < 4; ++i) sm[i] /= double(t.pitch) * t.height;
+                }
+                id<MTLTexture> texture = [bridge finishedTargetAtAddress:base];
+                const bool metalOk = texture && metalMean(device, queue, texture, mm);
+                double gap = 0;
+                for (int i = 0; i < 3; ++i) gap = std::max(gap, std::fabs(sm[i] - mm[i]));
+                const bool differs = softOk && metalOk && gap > 0.05;
+                differing += differs;
+                std::printf("  %s 0x%llx %ux%u format %u/%u, %u dessins (PS 0x%llx .. 0x%llx) : logiciel %s(%.3f %.3f %.3f %.3f) · Metal %s(%.3f %.3f %.3f %.3f)%s\n",
+                            differs ? "≠" : " ", (unsigned long long)base, t.pitch, t.height, t.format, t.number, t.draws,
+                            (unsigned long long)t.firstPS, (unsigned long long)t.lastPS, softOk ? "" : "illisible ", sm[0], sm[1], sm[2], sm[3],
+                            metalOk ? "" : texture ? "format non lu " : "sans cible ", mm[0], mm[1], mm[2], mm[3], differs ? " · ÉCART" : "");
+            }
+            if (status) break;
+        }
+    }
+    std::printf("passes comparées : %u soumissions, %u cibles en écart (plus de 0,05 sur R, V ou B) · logiciel : %u dessins rendus, %u échecs%s%s\n",
+                submission, differing, software.stats.rendered, software.stats.failed,
+                software.stats.error.empty() ? "" : ", dernier : ", software.stats.error.c_str());
+    return true;
+}
 } // namespace
 
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes]\n", argv[0]);
             return 2;
         }
         std::string native = "both";
-        bool fullReport = false;
+        bool fullReport = false, passes = false;
         for (int k = 3; k < argc; ++k) {
             if (!std::strcmp(argv[k], "--native") && k + 1 < argc) native = argv[++k];
             else if (!std::strcmp(argv[k], "--report")) fullReport = true;
+            else if (!std::strcmp(argv[k], "--passes")) passes = true;
             else { std::fprintf(stderr, "option inconnue : %s\n", argv[k]); return 2; }
         }
         if (native != "both" && native != "on" && native != "off") { std::fprintf(stderr, "--native : both, on ou off\n"); return 2; }
@@ -201,6 +348,7 @@ int main(int argc, char** argv) {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         if (!device) { std::fprintf(stderr, "aucun GPU Metal\n"); return 1; }
         std::printf("GPU : %s\n", device.name.UTF8String);
+        if (passes) return comparePasses(capture, device, native != "off") ? 0 : 1;
         Totals on, off;
         bool ok = true;
         if (native != "off") ok = replay(capture, device, true, directory, fullReport, on) && ok;

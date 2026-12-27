@@ -43,6 +43,8 @@ public:
     std::uint32_t context(unsigned offset) const { return collector_.context(offset); }
     // The collector's state between submissions (PM4DrawCollector::persistentState).
     std::vector<std::uint32_t> persistentState() const { return collector_.persistentState(); }
+    // A capture's collector state, before replaying it (PM4DrawCollector::restoreState).
+    bool restoreState(const std::vector<std::uint32_t>& words) { return collector_.restoreState(words); }
 
 private:
     struct Vertex { float pos[4] = {0, 0, 0, 1}; std::array<std::array<float, 4>, 32> param{}; };
