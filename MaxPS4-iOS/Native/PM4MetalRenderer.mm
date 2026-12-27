@@ -2335,15 +2335,42 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         std::string traceMiss[8];
         if (scanner_.images().empty()) ++nativeMisses[0];
         if (commands != viewsOwner_) { views_.clear(); viewsOwner_ = commands; }
-        for (std::size_t k = 0; k < scanner_.images().size() && found < slotsMax; ++k) {
-            const auto& t = scanner_.images()[k];
+        // The T#s the scan's pixel sampled, then those the program's scalar
+        // loads read into its site table (eight words of an image type) on a
+        // path that pixel did not take: Sleeping Dogs' city lights sample their
+        // scene that way, which read as zero, without a native texture.
+        siteImages_.assign(scanner_.images().begin(), scanner_.images().end());
+        siteSamplers_.assign(scanner_.samplers().begin(), scanner_.samplers().end());
+        if (sites != scalarSites_.end() && sites->second.words && siteTable_.size() == sites->second.words) {
+            const auto& list = sites->second.list;
+            for (std::size_t n = 0; n < list.size() && siteImages_.size() < slotsMax; ++n) {
+                if (list[n].count != 8 || list[n].offset + 10 > siteTable_.size()) continue;
+                std::array<std::uint32_t, 8> t;
+                std::copy_n(siteTable_.begin() + list[n].offset + 2, 8, t.begin());
+                const unsigned type = t[3] >> 28;
+                if (type < 8 || type > 13 || !t[0] || !((t[1] >> 20) & 63)) continue;
+                if (std::find(siteImages_.begin(), siteImages_.end(), t) != siteImages_.end()) continue;
+                // Its S#: the next four-word load, as the program pairs them.
+                std::array<std::uint32_t, 4> sampler{};
+                for (std::size_t m = n + 1; m < list.size(); ++m)
+                    if (list[m].count == 4 && list[m].offset + 6 <= siteTable_.size()) {
+                        std::copy_n(siteTable_.begin() + list[m].offset + 2, 4, sampler.begin());
+                        break;
+                    }
+                siteImages_.push_back(t);
+                siteSamplers_.push_back(sampler);
+                ++siteImagesAdded;
+            }
+        }
+        for (std::size_t k = 0; k < siteImages_.size() && found < slotsMax; ++k) {
+            const auto& t = siteImages_[k];
             Stopwatch lookupWatch{nativeLookupMs};
             if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) {
                 if (k < 8) traceMiss[k] = nativeLastMiss;
                 continue;
             }
             if (k < 8) traceMiss[k] = "lue";
-            samplerWords[found] = scanner_.samplers()[k];
+            samplerWords[found] = siteSamplers_[k];
             enabled |= 1u << (found < 4 ? found : found + 4);
             if (!refuseNativeSamplers && (samplers[found] = nativeSampler(samplerWords[found]))) { enabled |= 1u << (found < 4 ? found + 4 : found + 8); ++filtered; }
             descriptors[found++] = t;
@@ -2354,9 +2381,9 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (tracePs && d.ps == tracePs) {
             std::fprintf(stderr, "[trace-ps 0x%llx] %zu T# vues par l'analyse, %u liées, erreur PS « %s »\n", (unsigned long long)d.ps,
                          scanner_.images().size(), found, scanner_.pixelError().c_str());
-            for (std::size_t k = 0; k < scanner_.images().size() && k < 8; ++k) {
-                const auto& t = scanner_.images()[k];
-                const auto& sm = scanner_.samplers()[k];
+            for (std::size_t k = 0; k < siteImages_.size() && k < 8; ++k) {
+                const auto& t = siteImages_[k];
+                const auto& sm = siteSamplers_[k];
                 const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
                 std::fprintf(stderr, "  T#%zu base 0x%llx dfmt %u nfmt %u tiling %u type %u %ux%u : %s | S# %08x %08x %08x %08x | cible %s\n", k,
                              (unsigned long long)base, (t[1] >> 20) & 63, (t[1] >> 26) & 15, (t[3] >> 20) & 31, t[3] >> 28,

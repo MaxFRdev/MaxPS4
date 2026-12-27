@@ -266,6 +266,7 @@ public:
     unsigned targetReads = 0; // of which, a colour target an earlier draw rendered
     // T#s refused: none captured (per draw), format/tiling, outside the copied
     // ranges, alignment, Metal view refused; and the last refused T#.
+    unsigned siteImagesAdded = 0; // T#s bound from a draw's site table that its scan did not sample
     unsigned targetsResizedKept = 0; // colour targets drawn at another height, their rows kept
     unsigned nativeMisses[5] = {};
     std::string nativeLastMiss;
@@ -351,6 +352,8 @@ private:
     struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
+    std::vector<std::array<std::uint32_t, 8>> siteImages_;
+    std::vector<std::array<std::uint32_t, 4>> siteSamplers_;
     // Translations by program and options (translateCached), each with the
     // user SGPRs it read and its callees' first words; emptied past 48 MB.
     struct Translated { GCNTranslation made; std::uint32_t user[16]; std::vector<std::uint32_t> callees; };
