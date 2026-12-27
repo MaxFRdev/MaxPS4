@@ -8,6 +8,8 @@ on:
       - 'MaxPS4-iOS/Native/GCN*'
       - 'MaxPS4-iOS/Tests/GCN*'
       - 'MaxPS4-iOS/Tools/gcn-shader-inventory.cpp'
+      - 'MaxPS4-iOS/Tools/pm4-*'
+      - 'MaxPS4-iOS/Tools/StoredPNG.hpp'
       - 'MaxPS4-iOS/Native/maxps4_ps4_gnm*'
       - 'MaxPS4-iOS/Native/maxps4_gnm_submission_abi.h'
       - 'MaxPS4-iOS/Native/maxps4_guest_elf*'
@@ -147,6 +149,18 @@ jobs:
           xcrun clang++ -std=c++17 -O2 -Wall -Wextra -Werror -pedantic MaxPS4-iOS/Tests/PM4DrawCollectorTest.cpp \
             -o build/pm4/collector-benchmark
           build/pm4/collector-benchmark --benchmark
+      - name: Replay a capture with the Metal renderer (pm4-metal-replay)
+        run: |
+          set -euo pipefail
+          xcrun clang++ -std=c++17 -Wall -Wextra -Werror -pedantic MaxPS4-iOS/Tests/PM4CaptureTest.cpp -o build/pm4/capture-test
+          build/pm4/capture-test build/pm4/capture-test.mxcap
+          xcrun clang++ -std=c++17 -O2 -fobjc-arc -Wall -Wextra -Werror -I MaxPS4-iOS MaxPS4-iOS/Native/PM4MetalRenderer.mm \
+            MaxPS4-iOS/Native/PM4GameMetalBridge.mm MaxPS4-iOS/Tools/pm4-metal-replay.mm \
+            -framework Foundation -framework Metal -o build/pm4/pm4-metal-replay
+          build/pm4/pm4-metal-replay build/pm4/capture-test.mxcap build/pm4/replay-images | tee build/pm4/metal-replay.txt
+          # The test's second flip shows the drawn target, in both modes.
+          test "$(grep -c '^image 2 : 0x11000 16x8' build/pm4/metal-replay.txt)" = 2
+          ls build/pm4/replay-images/metal-natives-0002.png build/pm4/replay-images/metal-decodees-0002.png
       - name: Compile actual bridge and Swift renderer for iPhone arm64
         run: |
           set -euo pipefail

@@ -4,6 +4,8 @@
 #include "maxps4_gnm_submission_abi.h"
 #include "PM4MetalDrawPlan.hpp"
 #include "PM4SoftwareRenderer.hpp"
+#include "PM4Capture.hpp"
+#include "PM4ResourceScan.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -41,7 +43,14 @@ public:
     }
     static int64_t error(uint32_t code) { return ps4::signed32(0x80d10000U|code); }
     explicit PS4GnmQueue(PS4GuestMemory& memory) : memory_(memory),
-        guest_{[this](uint64_t a, void* d, size_t n) { return memory_.read(a,d,n); },
+        guest_{[this](uint64_t a, void* d, size_t n) {
+                   const bool read=memory_.read(a,d,n);
+                   // A capture records each page as it was at its first read.
+                   if (read && capturing_.load(std::memory_order_relaxed)) {
+                       std::lock_guard<std::mutex> held(capture_lock_);
+                       if (capture_) capture_->touch(a,n);
+                   }
+                   return read; },
                [this](uint64_t a, const void* d, size_t n) { return memory_.write(a,d,n); }} {}
     int32_t backend(uint32_t kind) {
         if (kind>host) return -EINVAL;
@@ -62,6 +71,55 @@ public:
     gpu::PM4SoftwareRenderer::Stats software_stats() {
         std::lock_guard<std::mutex> lock(lock_);
         return renderer_ ? renderer_->stats : gpu::PM4SoftwareRenderer::Stats{};
+    }
+    // A capture of the software backend's work (PM4Capture.hpp), for the boot
+    // probe: armed here, it starts at the next displayed frame `capture_flip`
+    // reports and ends `frames` displayed frames later. Tools/pm4-metal-replay
+    // replays it with the Metal renderer on a Mac.
+    int32_t capture_start(const std::string& path, uint32_t frames) {
+        std::lock_guard<std::mutex> held(capture_lock_);
+        if (path.empty() || !frames) return -EINVAL;
+        capture_path_=path; capture_frames_=frames; capture_armed_=true; capture_state_="en attente";
+        return 0;
+    }
+    // A displayed buffer (VideoOut's flipped buffer address and size): starts
+    // an armed capture, or is recorded in the running one. The state text.
+    std::string capture_flip(uint64_t address, uint32_t width, uint32_t height) {
+        std::lock_guard<std::mutex> queue(lock_); // between submissions
+        std::lock_guard<std::mutex> held(capture_lock_);
+        if (capture_) {
+            capture_->flip(address,width,height);
+            if (++capture_flips_>=capture_frames_) end_capture("");
+            else if (capture_->full()) end_capture("limite de mémoire atteinte");
+        } else if (capture_armed_) {
+            capture_armed_=false;
+            capture_=std::make_unique<gpu::PM4CaptureWriter>(capture_path_,
+                [this](uint64_t a, void* d, size_t n) { return memory_.read(a,d,n); });
+            if (!capture_->ok()) { capture_.reset(); capture_state_="échouée : fichier impossible à créer"; return capture_state_; }
+            if (!renderer_) renderer_=std::make_unique<gpu::PM4SoftwareRenderer>(guest_);
+            capture_scanner_=std::make_unique<gpu::PM4ResourceScanner>(guest_,true);
+            capture_->state(renderer_->persistentState());
+            capture_->flip(address,width,height);
+            capture_flips_=0;
+            renderer_->onDraw=[this](const gpu::PM4Draw& d) {
+                std::unique_lock<std::mutex> held(capture_lock_);
+                if (!capture_) return;
+                capture_->program(d.vs); capture_->program(d.ps);
+                if (d.vsUserCount>=2) capture_->program(uint64_t(d.vsUser[0])|uint64_t(d.vsUser[1])<<32); // fetch shader
+                held.unlock(); // the scanner reads through guest_, which records
+                capture_scanner_->scan(d);
+            };
+            renderer_->onDispatch=[this](const gpu::PM4Dispatch& c) {
+                std::unique_lock<std::mutex> held(capture_lock_);
+                if (!capture_) return;
+                capture_->program(c.program);
+                held.unlock();
+                capture_scanner_->scan(c);
+            };
+            capturing_=true;
+            capture_state_="en cours";
+        }
+        return capture_state_;
     }
     int64_t allowed() {
         std::lock_guard<std::mutex> lock(lock_);
@@ -170,6 +228,10 @@ public:
                 if (kind_==software) {
                     // Draw before the work's labels and interrupts, as the GPU does.
                     if (!renderer_) renderer_=std::make_unique<gpu::PM4SoftwareRenderer>(guest_);
+                    if (capturing_.load(std::memory_order_relaxed)) {
+                        std::lock_guard<std::mutex> held(capture_lock_);
+                        if (capture_) capture_->submission(job.words.data(),job.words.size());
+                    }
                     renderer_->execute(job.words.data(),job.words.size());
                 }
                 set_stage(kind_==host ? 3 : 4);
@@ -323,8 +385,28 @@ private:
         }
         return interrupts;
     }
+    // Under capture_lock_ (with lock_ held too when the capture starts or ends).
+    void end_capture(const std::string& why) {
+        if (!capture_) return;
+        if (!why.empty()) capture_->note(why);
+        const bool ok=capture_->ok();
+        char text[160];
+        std::snprintf(text,sizeof text,"%s%.1f Mio, %u images%s%s",ok ? "terminée : " : "échouée (écriture) : ",
+                      double(capture_->bytes())/(1<<20),capture_flips_,why.empty() ? "" : ", ",why.c_str());
+        capture_state_=text;
+        capture_->close(); capture_.reset();
+        capturing_=false;
+        if (renderer_) { renderer_->onDraw=nullptr; renderer_->onDispatch=nullptr; }
+    }
     PS4GuestMemory& memory_;
     gpu::GCNMemory guest_;
+    std::mutex capture_lock_; // the renderer's worker threads read memory too
+    std::atomic<bool> capturing_{false};
+    std::unique_ptr<gpu::PM4CaptureWriter> capture_;
+    std::unique_ptr<gpu::PM4ResourceScanner> capture_scanner_;
+    std::string capture_path_, capture_state_;
+    uint32_t capture_frames_=0, capture_flips_=0;
+    bool capture_armed_=false;
     std::unique_ptr<gpu::PM4SoftwareRenderer> renderer_;
     std::mutex lock_;
     std::deque<Job> jobs_;
