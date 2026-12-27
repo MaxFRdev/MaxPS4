@@ -320,11 +320,16 @@ final class MaxPS4GameSource: @unchecked Sendable {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
+#if os(iOS)
         let available = MaxPS4Entitlements.availableMemory() / 1_048_576
-        guard result == KERN_SUCCESS else { return "Mémoire de l'app : encore \(available) Mio avant la limite d'iOS\n" }
+        let limit = " · encore \(available) Mio avant la limite d'iOS"
+#else
+        let limit = "" // macOS sets no such limit.
+#endif
+        guard result == KERN_SUCCESS else { return "Mémoire de l'app : inconnue\(limit)\n" }
         let footprint = UInt64(info.phys_footprint) / 1_048_576
         let peak = UInt64(max(info.ledger_phys_footprint_peak, 0)) / 1_048_576
-        return "Mémoire de l'app : \(footprint) Mio (au plus \(peak) Mio) · encore \(available) Mio avant la limite d'iOS\n"
+        return "Mémoire de l'app : \(footprint) Mio (au plus \(peak) Mio)\(limit)\n"
     }
     private func audioStatus(_ engine: OpaquePointer) -> String {
         if let audioFailure { return "Audio : sortie iOS indisponible (\(audioFailure))" }
