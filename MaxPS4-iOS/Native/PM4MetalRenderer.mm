@@ -726,9 +726,13 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     compiling = 0;
     if (!cs) { fail("CS translation: " + cs.error); return nil; }
     const unsigned ldsBytes = ((c.rsrc2 >> 15) & 0x1ff) * 512;
-    if (cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength)
+    if (cs.lds && ldsBytes > device_.maxThreadgroupMemoryLength)
         { fail("compute LDS of " + std::to_string(ldsBytes) + " bytes, over Metal's threadgroup memory"); return nil; }
-    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true), outline));
+    // An LDS that takes all of it (32 KiB) leaves no room for the group's
+    // vote: that goes to device memory instead (gcnDeviceVote).
+    const bool deviceVote = cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength;
+    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
+                                                             cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote), outline));
     // A dispatch waits for its kernel: the game's submission stops meanwhile
     // (CoD's mission: 5.9 s stuck on a kernel's compile behind the pipelines',
     // then closed by iOS). In game (asyncPipelines), it is built for size, which
@@ -773,6 +777,7 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     if (!state) { fail(std::string("compute pipeline: ") + (failure ? failure.localizedDescription.UTF8String : "unknown")); return nil; }
     ++kernelsBuilt;
     if (cs.lds) { ldsKernels_[key] = ldsBytes; ++ldsKernelsBuilt; }
+    if (deviceVote) voteKernels_.insert(key); else voteKernels_.erase(key);
     if (kernelsBuilt <= 4) listProgram("CS", c.program, c.user, c.userCount, true);
     kernels_[key] = state;
     remember.done = true;
@@ -1180,7 +1185,14 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     const auto lds = ldsKernels_.find(std::make_pair(c.program, c.rsrc2));
     if (lds != ldsKernels_.end()) {
         dispatchState.ldsBytes = lds->second;
-        [compute setThreadgroupMemoryLength:(16 + lds->second + 15) & ~15u atIndex:0];
+        if (voteKernels_.count(lds->first)) {
+            // The LDS alone in threadgroup memory; a vote word per group in buffer(3).
+            [compute setThreadgroupMemoryLength:(lds->second + 15) & ~15u atIndex:0];
+            const std::uint64_t groups = std::uint64_t(c.groups[0]) * c.groups[1] * c.groups[2];
+            id<MTLBuffer> votes = uploadBuffer(std::max<std::uint64_t>(4, groups * 4), commands);
+            if (!votes) { [compute endEncoding]; return fail("compute vote buffer"); }
+            [compute setBuffer:votes offset:0 atIndex:3];
+        } else [compute setThreadgroupMemoryLength:(16 + lds->second + 15) & ~15u atIndex:0];
     }
     [compute setBytes:&dispatchState length:sizeof dispatchState atIndex:1];
     [compute setBuffer:dirty offset:0 atIndex:2];

@@ -595,6 +595,7 @@ private:
     // Kernels using LDS (GCNTranslation::lds), with its size in bytes (from
     // COMPUTE_PGM_RSRC2.LDS_SIZE, 512-byte units): threadgroup memory 0.
     std::map<std::pair<std::uint64_t, std::uint32_t>, unsigned> ldsKernels_;
+    std::set<std::pair<std::uint64_t, std::uint32_t>> voteKernels_; // of those, with their votes in device memory
     id<MTLComputePipelineState> kernel(const PM4Dispatch& dispatch);
     // 0: not a fill; 1: Gnmx's table fill; 2: a fill with one value from a constant buffer.
     int fillProgram(std::uint64_t address);
