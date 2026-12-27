@@ -783,6 +783,16 @@ GCN_FN float4 gcn_image_load_linear(GCNMemory M, GCNRes8 t, uint x, uint y) {
     if (tiling != 8u && !gcn_micro_tiled(tiling)) t.d[3] = (t.d[3] & ~(0x1fu << 20)) | (8u << 20);
     return gcn_image_load(M, t, x, y);
 }
+// A compute program's sample or gather of a macro-tiled T#: read linear, as
+// gcn_image_load_linear. The colour targets a kernel reads are copied into its
+// buffer linear (and its stores land linear): through the tiled address,
+// Sleeping Dogs' lighting kernels read their inputs as zero and the city
+// stayed black.
+GCN_FN GCNRes8 gcn_compute_linear(GCNRes8 t) {
+    uint tiling = (t.d[3] >> 20) & 0x1fu;
+    if (tiling != 8u && !gcn_micro_tiled(tiling)) t.d[3] = (t.d[3] & ~(0x1fu << 20)) | (8u << 20);
+    return t;
+}
 // A GCN image load writes register words; integer texels must not pass
 // through float, even as a bit cast (e.g. 0xffffffff is a NaN bit pattern).
 GCN_OUTLINE uint4 gcn_image_load_words(GCNMemory M, GCNRes8 t, uint x, uint y, bool compute) {
