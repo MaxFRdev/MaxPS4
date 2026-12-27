@@ -1899,6 +1899,15 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                      d.depthClearValue, d.stencilTest, d.stencilClear, d.stencilClearValue, d.stencil[0].func, d.stencil[1].func, d.stencil[0].ref,
                      d.stencil[1].ref, d.stencil[0].mask, d.stencil[1].mask, d.stencil[0].writeMask, d.stencil[1].writeMask, d.stencil[0].fail,
                      d.stencil[0].zpass, d.stencil[0].zfail, d.stencil[1].fail, d.stencil[1].zpass, d.stencil[1].zfail, d.cull, d.indices.size());
+    // Where a traced draw stopped, if it was not drawn.
+    struct TraceExit {
+        bool on; const char* stage = "début"; bool drawn = false; std::uint64_t ps; const std::string* why;
+        ~TraceExit() {
+            if (on && !drawn)
+                std::fprintf(stderr, "[trace-exit] PS 0x%llx non dessiné, arrêté après : %s%s%s\n", (unsigned long long)ps, stage,
+                             why->empty() ? "" : " · erreur : ", why->c_str());
+        }
+    } traceExit{traceDepth && d.depthTarget == traceDepth, "début", false, d.ps, &error};
     if (!d.vs && !d.colour) {
         ++embeddedDepthDraws;
         if (!d.depthClear && !d.stencilClear) return true;
@@ -1912,6 +1921,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         ++depthVersion_[d.depthTarget];
         return true;
     }
+    traceExit.stage = "programme présent";
     if ((d.vte & 0x3f) != 0x3f) return fail("viewport without scale and offset");
     const MTLPixelFormat format = d.colour ? targetFormat(d.format, d.number, d.swap) : MTLPixelFormatInvalid;
     if (d.colour && format == MTLPixelFormatInvalid)
@@ -1933,8 +1943,10 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             return fail("blending into a 32-bit float colour target");
     }
     const MTLPixelFormat depthFormat = d.depthTarget ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatInvalid;
+    traceExit.stage = "viewport";
     if (d.scissor[2] <= d.scissor[0] || d.scissor[3] <= d.scissor[1]) return true; // nothing visible
     // Front and back faces culled: no triangle is left (rectangles are never culled).
+    traceExit.stage = "ciseaux";
     if (d.cull == 3 && d.primitive != 0x11 && d.primitive != 2 && d.primitive != 1 && !d.depthClear) { ++culledDraws; return true; }
     // A fast clear due on this target (PM4Draw::fastClear) loads its next
     // pass cleared, even if this draw waits for its pipeline.
@@ -1946,6 +1958,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
     }
+    traceExit.stage = "cull";
     deferred_ = false;
     id<MTLRenderPipelineState> state = nil;
     { Stopwatch watch{pipelineMs}; state = pipeline(d, format, depthFormat); }
@@ -1955,6 +1968,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // The pipeline runs the pixel program (colour, or a discard): else (most
     // of CoD's draws, depth only) its lane, resources and scalar values are
     // left out of the scan and the copies.
+    traceExit.stage = "pipeline";
     bool pixel = d.colour;
     if (!pixel && d.ps) {
         const auto kill = psMayKill_.find(d.ps);
@@ -2151,6 +2165,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (depthTargets_.count(at)) copyDepth(at, commands);
             else copyDepthPart(at, (t[2] & 0x3fff) + 1, ((t[2] >> 14) & 0x3fff) + 1, commands);
         }
+    traceExit.stage = "copies et analyse";
     Target none{nil, false};
     Target& target = d.colour ? targets_[d.target] : none;
     if (d.colour && (!target.texture || target.texture.width != d.pitch || target.texture.height != d.height ||
@@ -2201,6 +2216,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     bool sameMore = true;
     for (unsigned k = 0; k < 7; ++k) sameMore = sameMore && moreAttachments_[k] == (more[k] ? more[k]->texture : nil);
     Target* depth = nullptr;
+    traceExit.stage = "cibles couleur";
     if (d.depthTarget && !(depth = depthTexture(d, commands))) return false;
     if (depth && (d.depthWrite || d.depthClear || d.stencilClear)) ++depthVersion_[d.depthTarget];
     id<MTLTexture> depthView = depth ? depth->texture : nil;
@@ -2267,6 +2283,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // A stencil-only clear leaves depth where it is: the clear draw's depth
     // writes are off (see depthStencilState).
     [encoder setViewport:viewport];
+    traceExit.stage = "passe ouverte";
     {
         // Inside the attachments: a depth-only draw may keep a depth texture
         // smaller than its buffer (depthTexture).
@@ -2509,6 +2526,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
               instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     if (!batching_) endPass(encoder, commands);
+    traceExit.drawn = true;
     // MAXPS4_TRACE_DEPTH : après chaque dessin sur ce tampon, la profondeur et le stencil
     // de quelques pixels (centre, quarts), lus sur le GPU à la fin du lot.
     if (traceDepth && d.depthTarget == traceDepth && depth && depth->texture) {
