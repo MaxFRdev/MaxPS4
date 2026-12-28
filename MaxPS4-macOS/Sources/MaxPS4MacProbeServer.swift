@@ -5,7 +5,8 @@ import Network
 // `--serve <port>` (8765 like the Linux probe's live.py). Same routes:
 //   GET /            the page
 //   GET /latest.png  the newest image shown (Metal), at most one a second
-//   GET /status      {"frame", "count", "flips", "fps", "report"}
+//   GET /status      {"frame", "count", "flips", "fps", "press", "dropped"}
+//   GET /report      the session's report (large: apart from /status)
 //   GET /log         the last 40 lines of the probe's log
 // and one more, to play from the page:
 //   GET /pad?buttons=cross,up&lx=0&ly=128&ms=250  holds them that long
@@ -80,10 +81,12 @@ final class MaxPS4MacProbeServer {
         case "/status":
             let object: [String: Any] = [
                 "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
-                "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "report": state.report,
+                "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "dropped": probe.droppedCaptures,
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
+        case "/report":
+            send(connection, type: "text/plain; charset=utf-8", body: Data(state.report.utf8))
         case "/log":
             send(connection, type: "text/plain; charset=utf-8", body: Data((state.lines.joined(separator: "\n") + "\n").utf8))
         case "/pad":
@@ -151,14 +154,15 @@ final class MaxPS4MacProbeServer {
     auto.onclick=()=>fetch('/press?on='+(auto.dataset.on==='1'?'0':'1')).then(tick1);
     const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
     document.addEventListener('keydown',e=>{const n=keymap[e.key];if(n){e.preventDefault();fetch('/pad?buttons='+n+'&ms=200');}});
-    let shown=-2, lastFlips=-1;
+    let shown=-2, lastFlips=-1, ticks=0, reportText='';
     async function tick(){
       try{
         const s=await (await fetch('/status')).json();
         document.getElementById('info').textContent='Image '+s.frame+' · '+s.count+' images enregistrées · '+s.flips+' présentées · '+s.fps+' images/s · '+new Date().toLocaleTimeString();
         // Images keep arriving but none is shown: the window is hidden or covered.
         const hidden=lastFlips>=0&&s.flips>lastFlips&&s.fps===0;lastFlips=s.flips;
-        document.getElementById('report').textContent=(hidden?'⚠ Fenêtre MaxPS4 masquée ou recouverte : le jeu tourne, mais macOS ne la montre plus. Ramène-la au premier plan.\\n':'')+s.report;
+        if(ticks++%5===0)reportText=await (await fetch('/report')).text();
+        document.getElementById('report').textContent=(hidden?'⚠ La présentation est à 0 images/s : la fenêtre MaxPS4 est masquée (normal en arrière-plan, la page continue).\\n':'')+reportText;
         auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');
         if(s.frame!==shown&&s.frame>=0){shown=s.frame;document.getElementById('img').src='/latest.png?'+s.frame;}
         const log=document.getElementById('log');const t=await (await fetch('/log')).text();

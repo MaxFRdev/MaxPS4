@@ -32,6 +32,7 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         MaxPS4Reports.recoverClosures()
         if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
         _ = MaxPS4MacProbe.shared
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.ensureGameWindow() }
         MaxPS4MacProbeServer.shared?.start()
         if let seconds = MaxPS4MacLaunch.quitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
@@ -40,6 +41,21 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
                 NSApp.terminate(nil)
             }
         }
+    }
+    // Launched hidden (open -g -j) after a quit, SwiftUI may restore no
+    // window, so --play would never start: open one ourselves.
+    private var fallbackWindow: NSWindow?
+    private func ensureGameWindow() {
+        guard MaxPS4MacLaunch.game != nil, !NSApp.windows.contains(where: { $0.contentView != nil && $0.frame.height > 200 }) else { return }
+        FileHandle.standardError.write(Data("MaxPS4: no window restored, opening the game window\n".utf8))
+        let window = NSWindow(contentRect: NSRect(x: 80, y: 80, width: 1280, height: 760),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        window.title = "MaxPS4"
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: MaxPS4MacRootView()
+            .frame(minWidth: 960, minHeight: 600).preferredColorScheme(.dark))
+        window.orderFront(nil)
+        fallbackWindow = window
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
 }
@@ -56,6 +72,13 @@ enum MaxPS4MacLaunch {
         return arguments[index + 1]
     }
     static let game: URL? = value(after: "--play").map { URL(fileURLWithPath: $0, isDirectory: true) }
+    // The game of --play goes to the first window only: one session per process.
+    private static var gameTaken = false
+    static func takeGame() -> URL? {
+        guard !gameTaken else { return nil }
+        gameTaken = true
+        return game
+    }
     static let quitAfter: Double? = value(after: "--quit-after").flatMap(Double.init)
     // Boot-probe mode (MaxPS4MacProbe.swift).
     static let frames: URL? = value(after: "--frames").map { URL(fileURLWithPath: $0, isDirectory: true) }
@@ -65,13 +88,16 @@ enum MaxPS4MacLaunch {
 
 // The library, or the game being played in the same window.
 struct MaxPS4MacRootView: View {
-    @State private var playing: URL? = MaxPS4MacLaunch.game
+    // Taken when a window really appears (a window SwiftUI builds but never
+    // shows, launched hidden, must not keep the game from the fallback one).
+    @State private var playing: URL?
     var body: some View {
         if let playing {
             MaxPS4MacGameView(directory: playing) { self.playing = nil }
                 .id(playing)
         } else {
             MaxPS4MacLibraryView { playing = $0 }
+                .onAppear { if let game = MaxPS4MacLaunch.takeGame() { playing = game } }
         }
     }
 }

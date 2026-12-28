@@ -30,6 +30,9 @@ final class MaxPS4MacProbe {
     private var queue: MTLCommandQueue?
     private var liveAt = -Double.infinity
     private var busySince = 0.0
+    private var dropped = 0
+    private var droppedShared = 0
+    var droppedCaptures: Int { lock.lock(); defer { lock.unlock() }; return droppedShared }
     // Buttons and left stick held from the live page (main thread).
     private var manual: [(buttons: UInt32, until: Double)] = []
     private var manualStick: (lx: UInt8, ly: UInt8, until: Double)?
@@ -116,7 +119,9 @@ final class MaxPS4MacProbe {
         // must not stop the next ones.
         if busy, now - busySince > 2 {
             busy = false
-            Self.log("sonde Metal : capture sans réponse depuis 2 s, abandonnée")
+            dropped += 1
+            if dropped == 1 { Self.log("sonde Metal : capture sans réponse depuis 2 s, abandonnée (compte dans /status)") }
+            lock.lock(); droppedShared = dropped; lock.unlock()
         }
         guard keep || live, !busy else { return }
         if live { liveAt = now }
