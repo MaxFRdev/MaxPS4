@@ -71,6 +71,22 @@ final class MaxPS4MacProbe {
         return (latest, savedCount, lines, report, fps, flipsShared)
     }
     private var flipsShared: UInt64 = 0
+    // Whether the game session runs, and why it ended (shown by the page).
+    private var runningShared = true, endedShared = "", lastFlipShared = ProcessInfo.processInfo.systemUptime
+    static let restart = Notification.Name("MaxPS4MacProbeRestart")
+    func setRunning(_ running: Bool, reason: String) {
+        lock.lock()
+        runningShared = running
+        endedShared = running ? "" : reason
+        if running { lastFlipShared = ProcessInfo.processInfo.systemUptime }
+        lock.unlock()
+        Self.log(running ? "sonde Metal : session démarrée" : "sonde Metal : session arrêtée : \(reason)")
+    }
+    // Running, why it ended, and seconds since the last image.
+    func health() -> (running: Bool, ended: String, idle: Double) {
+        lock.lock(); defer { lock.unlock() }
+        return (runningShared, endedShared, ProcessInfo.processInfo.systemUptime - lastFlipShared)
+    }
     func update(report: String? = nil, fps: Double? = nil) {
         lock.lock(); defer { lock.unlock() }
         if let report { self.report = report }
@@ -119,7 +135,7 @@ final class MaxPS4MacProbe {
     func presented(_ texture: MTLTexture, event: MTLSharedEvent?, value: UInt64) {
         let flip = flips
         flips += 1
-        lock.lock(); flipsShared = flips; lock.unlock()
+        lock.lock(); flipsShared = flips; lastFlipShared = ProcessInfo.processInfo.systemUptime; lock.unlock()
         let now = ProcessInfo.processInfo.systemUptime
         let keep = (flip < 30 || flip % 30 == 0) && saved < 400
         // The live page shows the newest image, once a second at most.
