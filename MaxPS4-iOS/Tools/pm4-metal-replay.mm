@@ -124,7 +124,8 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
         if (failed) *failed = 0;
         return held->write(a, d, n) ? 0 : -14;
     };
-    MaxPS4GameMemoryView view = memoryView ? ^const void*(uint64_t a, size_t n) { return held->view(a, n); } : nil;
+    MaxPS4GameMemoryView view = nil;
+    if (memoryView) view = ^const void*(uint64_t a, size_t n) { return held->view(a, n); };
     MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:view
                                                                    nativeTextures:native ? YES : NO];
     if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
@@ -276,7 +277,8 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
         if (failed) *failed = 0;
         return held->write(a, d, n) ? 0 : -14;
     };
-    MaxPS4GameMemoryView view = memoryView ? ^const void*(uint64_t a, size_t n) { return held->view(a, n); } : nil;
+    MaxPS4GameMemoryView view = nil;
+    if (memoryView) view = ^const void*(uint64_t a, size_t n) { return held->view(a, n); };
     MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:view
                                                                    nativeTextures:native ? YES : NO];
     if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
