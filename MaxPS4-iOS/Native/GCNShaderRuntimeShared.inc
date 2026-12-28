@@ -294,6 +294,18 @@ GCN_FN uint4 gcn_buffer_format(GCNMemory M, GCNRes4 r, uint index, uint voffset,
     // Packed normals and colours (2_10_10_10, 10_11_11, 11_11_10): one dword.
     bool packed = dfmt == 6u || dfmt == 7u || dfmt == 9u;
     uint word = packed && inside ? gcn_ld32(M, address) : 0u;
+    // The element's channels found in one range at once: a vertex fetch of
+    // four floats searched the draw's ranges four times (the city's
+    // G-buffer pass, ~2000 draws, spent 20 ms of GPU in its vertex programs).
+    ulong element = 0ul;
+    if (!packed && inside && channels != 0u && gcn_locate(M, address, ulong(channels) * (bits / 8u), element)) {
+        for (uint c = 0u; c < channels; ++c) {
+            ulong o = element + c * (bits / 8u);
+            uint raw = bits == 32u ? gcn_packed32(M, o) : bits == 16u ? gcn_packed16(M, o) : gcn_packed8(M, o);
+            comp[c] = gcn_convert(raw, bits, nfmt);
+        }
+        channels = 0u; // read
+    }
     for (uint c = 0u; c < 4u; ++c) {
         uint raw = 0u;
         if (packed) { if (inside && gcn_packed_width(dfmt, c) != 0u) comp[c] = gcn_packed_component(word, dfmt, c, nfmt); }
