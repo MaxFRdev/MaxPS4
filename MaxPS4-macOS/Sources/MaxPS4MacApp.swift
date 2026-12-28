@@ -91,18 +91,18 @@ enum MaxPS4MacQuit {
     static let notification = Notification.Name("MaxPS4MacQuit")
     static func now(reason: String) {
         FileHandle.standardError.write(Data("MaxPS4: \(reason), stopping the game then quitting\n".utf8))
+        // Off the main thread: the stop has been seen to end the main thread.
         Thread.detachNewThread {
+            Thread.sleep(forTimeInterval: 0.3)
+            MaxPS4FEXMetalExecution.queue.async {
+                FileHandle.standardError.write(Data("MaxPS4: game stopped, quitting\n".utf8))
+                _exit(0)
+            }
             Thread.sleep(forTimeInterval: 5)
             FileHandle.standardError.write(Data("MaxPS4: the game did not stop within 5 s, leaving\n".utf8))
             _exit(0)
         }
         NotificationCenter.default.post(name: notification, object: nil)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-            MaxPS4FEXMetalExecution.queue.async {
-                FileHandle.standardError.write(Data("MaxPS4: game stopped, quitting\n".utf8))
-                _exit(0)
-            }
-        }
     }
 }
 
