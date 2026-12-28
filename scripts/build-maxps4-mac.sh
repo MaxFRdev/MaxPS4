@@ -15,15 +15,18 @@ bash scripts/build-fexcore-darwin-ios.sh "$SOURCE" "$RUNTIME" --mac-app
 LIB="$RUNTIME/libMaxPS4FEXRuntime.dylib"
 test -s "$LIB"
 xcrun install_name_tool -id '@rpath/libMaxPS4FEXRuntime.dylib' "$LIB"
-# The app icon: the iPhone app's artwork (MaxPS4ExactIcon.png) as the Mac
-# icon set of an asset catalog, compiled by actool (iconutil refused the
-# icon set: "Failed to generate ICNS", the app kept the default icon).
+# The app icon: the iPhone app's artwork as the Mac icon set of an asset
+# catalog, compiled by actool (iconutil refused the icon set: "Failed to
+# generate ICNS", the app kept the default icon). MaxPS4MacIcon.png is
+# MaxPS4ExactIcon.png's rounded tile cut out of its black square and fitted
+# to macOS's icon grid (824 px of 1024, transparent margin, soft shadow):
+# the full square showed with black corners in the Dock.
 ICONS=build/mac-assets/Assets.xcassets/AppIcon.appiconset
 rm -rf build/mac-assets; mkdir -p "$ICONS"
 for size in 16 32 128 256 512; do
   for scale in 1 2; do
     pixels=$((size * scale))
-    sips -s format png -z "$pixels" "$pixels" MaxPS4-iOS/Resources/MaxPS4ExactIcon.png \
+    sips -s format png -z "$pixels" "$pixels" MaxPS4-macOS/Resources/MaxPS4MacIcon.png \
       --out "$ICONS/icon_${size}_${scale}x.png" >/dev/null
   done
 done
