@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import AppKit
 
 // The boot probe's live page, served by the Mac app itself on 127.0.0.1 with
 // `--serve <port>` (8765 like the Linux probe's live.py). Same routes:
@@ -12,6 +13,7 @@ import Network
 //   GET /pad?buttons=cross,up&lx=0&ly=128&ms=250  holds them that long
 //       (and stops the automatic presses)
 //   GET /press?on=1|0  starts or stops the automatic presses
+//   GET /quit          quits MaxPS4 (the app has no window or Dock icon with --serve)
 final class MaxPS4MacProbeServer {
     static let shared: MaxPS4MacProbeServer? = MaxPS4MacLaunch.serve.map { MaxPS4MacProbeServer(port: $0) }
 
@@ -85,6 +87,12 @@ final class MaxPS4MacProbeServer {
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
+        case "/quit":
+            send(connection, type: "text/plain; charset=utf-8", body: Data("arrêt de MaxPS4\n".utf8))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                MaxPS4MacProbe.log("sonde Metal : arrêt demandé depuis la page")
+                NSApp.terminate(nil)
+            }
         case "/report":
             send(connection, type: "text/plain; charset=utf-8", body: Data(state.report.utf8))
         case "/log":
@@ -152,6 +160,8 @@ final class MaxPS4MacProbeServer {
     for(const [label,lx,ly] of sticks){const b=document.createElement('button');b.textContent=label+' 1 s';b.onclick=()=>fetch('/pad?lx='+lx+'&ly='+ly+'&ms=1000');pad.appendChild(b);}
     const auto=document.createElement('button');auto.id='auto';pad.appendChild(auto);
     auto.onclick=()=>fetch('/press?on='+(auto.dataset.on==='1'?'0':'1')).then(tick1);
+    const stop=document.createElement('button');stop.textContent='Arrêter MaxPS4';stop.style.background='#622';
+    stop.onclick=()=>{if(confirm('Arrêter MaxPS4 ?'))fetch('/quit');};pad.appendChild(stop);
     const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
     document.addEventListener('keydown',e=>{const n=keymap[e.key];if(n){e.preventDefault();fetch('/pad?buttons='+n+'&ms=200');}});
     let shown=-2, lastFlips=-1, ticks=0, reportText='';

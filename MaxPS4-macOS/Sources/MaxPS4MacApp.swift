@@ -27,12 +27,25 @@ struct MaxPS4MacApp: App {
 }
 
 final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
+    // --serve runs in the background: no Dock icon, no menu bar, no window
+    // (the game goes on hidden; the live page shows it and can stop it).
+    // --show keeps the window.
+    private var background: Bool { MaxPS4MacLaunch.serve != nil && !CommandLine.arguments.contains("--show") }
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if background { NSApp.setActivationPolicy(.accessory) }
+    }
+    private func hideWindows() {
+        guard background else { return }
+        for window in NSApp.windows where window.isVisible { window.orderOut(nil) }
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         // A run that ended with the app left a live report: keep it as a closure report.
         MaxPS4Reports.recoverClosures()
         if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
         _ = MaxPS4MacProbe.shared
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.ensureGameWindow() }
+        // Once the game window exists and the game started (hidden, it goes on).
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.hideWindows() }
         MaxPS4MacProbeServer.shared?.start()
         if let seconds = MaxPS4MacLaunch.quitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
@@ -57,7 +70,7 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         window.orderFront(nil)
         fallbackWindow = window
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !background }
 }
 
 // Test launches from the Terminal, so a run can be reproduced and its stderr
