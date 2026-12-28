@@ -289,7 +289,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     // final composite (19 samples of colour targets, always native) never
     // finished its pipeline on the iPhone, so the menu never reached the screen.
     std::size_t sampleSites = 0;
-    for (const char* call : {"gcn_sample(M", "gcn_sample_compare(M", "gcn_gather4(M"})
+    for (const char* call : {"gcn_sample(M", "gcn_sample_pick(M", "gcn_sample_compare(M", "gcn_gather4(M"})
         for (std::size_t at = 0; (at = ps.source.find(call, at)) != std::string::npos; ++at) ++sampleSites;
     if (native_ && fragment && (nativeSamplesOnly || sampleSites >= manySamples)) {
         if (!nativeSamplesOnly) ++nativeOnlyPrograms;

@@ -116,6 +116,41 @@ private:
     std::map<std::uint64_t, Known> incoming_;
     std::map<std::array<std::uint32_t, 6>, std::uint32_t> loads_; // Same load, same site.
     bool inOrder_ = false;
+    // Native texture choices made once at the program's start (gcn_native_pick), one per
+    // T# and S# whose words are the draw's (user SGPRs or direct scalar loads): the
+    // choice among eight slots, the S# check and the size queries had been made at every
+    // sample, half of a 1920x1088 blur's time (Sleeping Dogs, PS with 19 samples).
+    std::map<std::array<std::uint32_t, 12>, unsigned> picks_;
+    std::string pickHead_;
+    // The expression of a known SGPR value usable at the program's start, or empty.
+    std::string knownValue(std::uint32_t k) const {
+        if (k >= 0x1000) {
+            const std::uint32_t site = (k - 0x1000) / 16, word = (k - 0x1000) % 16;
+            if (site >= out_.sites.size()) return {};
+            return "gcn_site_word(M, " + std::to_string(out_.sites[site].offset) + "u, " + std::to_string(word) + "u)";
+        }
+        if (k >= 1 && k <= 20) return "L.user[" + std::to_string(k - 1) + "]";
+        return {};
+    }
+    // The pick for the T# at s[rsrc] and S# at s[samp], or empty when they are not the draw's.
+    std::string pick(unsigned rsrc, unsigned samp) {
+        if (options_.stage != GCNStage::pixel || !options_.directLoads || !inOrder_ || rsrc + 8 > 104 || samp + 4 > 104) return {};
+        std::array<std::uint32_t, 12> key{};
+        std::string words[12];
+        for (unsigned n = 0; n < 12; ++n) {
+            key[n] = known_[n < 8 ? rsrc + n : samp + n - 8];
+            words[n] = knownValue(key[n]);
+            if (words[n].empty()) return {};
+        }
+        const auto [found, added] = picks_.emplace(key, unsigned(picks_.size()));
+        const std::string name = "gcn_pick" + std::to_string(found->second);
+        if (added) {
+            pickHead_ += "    GCNPick " + name + " = gcn_native_pick(M, GCNRes8{{";
+            for (unsigned n = 0; n < 8; ++n) pickHead_ += words[n] + (n < 7 ? ", " : "}}, GCNRes4{{");
+            for (unsigned n = 8; n < 12; ++n) pickHead_ += words[n] + (n < 11 ? ", " : "}});\n");
+        }
+        return name;
+    }
     void flowTo(std::uint64_t target) {
         const auto found = incoming_.find(target);
         if (found == incoming_.end()) { incoming_[target] = known_; return; }
@@ -346,6 +381,7 @@ private:
             head += "    uint v" + std::to_string(n) + " = " + (n < 24 ? "L.vinit[" + std::to_string(n) + "]" : std::string("0u")) + ";\n";
         // Blocks are numbered by address: a fetch shader below the program
         // comes first, so execution starts at the entry's own block.
+        head += pickHead_;
         head += "    bool scc = false; uint pc = " + std::to_string(index(entry)) + "u; bool running = true;\n"
                 "    (void)scc; (void)M; (void)Q; (void)running;\n";
         body_ = groupExec(body_);
@@ -1275,6 +1311,8 @@ private:
             }
             if (compare)
                 call = "gcn_sample_compare(M, t, sm, " + unorm + ", " + u + ", " + y + ", gf(" + v(vaddr + reference) + "))";
+            else if (const std::string picked = array ? std::string() : pick(rsrc, samp); !picked.empty())
+                call = "gcn_sample_pick(M, t, sm, " + picked + ", " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
             else
                 call = "gcn_sample(M, t, sm, " + unorm + ", " + u + ", " + y + (z.empty() ? "" : ", " + z) + ")";
         } else if (op == 0 || op == 1) {
@@ -1909,7 +1947,54 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
         const std::string flag = "#define GCN_NATIVE_TEXTURES 0";
         text.replace(text.find(flag), flag.size(), "#define GCN_NATIVE_TEXTURES 1");
     }
-    return text + shared + "\n";
+    // gcn_native_pick and gcn_sample_pick (GCNTranslator::pick), after gcn_sample.
+    static const char* const picks = R"MSL(
+struct GCNPick { int k; bool ok; float w; float h; bool sunorm; };
+GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
+    GCNPick p = { -1, false, 1.0f, 1.0f, false };
+#if GCN_NATIVE_TEXTURES
+    const int k = gcn_native_match(M, t);
+    // A 3D image (two samples, slices side by side) as gcn_sample.
+    if (k < 0 || (t.d[3] >> 28) == 10u) return p;
+    const uint4 sd = uint4(s.d[0], s.d[1], s.d[2], s.d[3]);
+    const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
+                       k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
+    const bool usable = ((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) != 0u && all(sd == want);
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
+    // The image exactly the T#'s size: gcn_native_uv's first case. Any other as gcn_sample.
+    p.k = k; p.ok = usable && image.get_width() == w && image.get_height() == h;
+    p.w = float(w); p.h = float(h); p.sunorm = ((s.d[0] >> 15) & 1u) != 0u;
+#endif
+    return p;
+}
+#if GCN_NATIVE_TEXTURES
+GCN_FN float4 gcn_sample_picked(GCNMemory M, GCNRes8 t, GCNPick p, bool unorm, float u, float v) {
+    const bool un = unorm || p.sunorm;
+    const float2 uv = un ? float2(u / p.w, v / p.h) : float2(u, v);
+    const int k = p.k;
+    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
+                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
+    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
+                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
+    return gcn_texture_swizzle(t, gcn_native_order(t, image.sample(q, uv, level(0.0f))));
+}
+#endif
+GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick p, bool unorm, float u, float v) {
+#if GCN_NATIVE_TEXTURES
+    if (p.ok) return gcn_sample_picked(M, t, p, unorm, u, v);
+#endif
+    return gcn_sample(M, t, s, unorm, u, v);
+}
+GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick p, bool unorm, float u, float v, float w) {
+#if GCN_NATIVE_TEXTURES
+    if (p.ok) return gcn_sample_picked(M, t, p, unorm, u, v);
+#endif
+    return gcn_sample(M, t, s, unorm, u, v, w);
+}
+)MSL";
+    return text + shared + "\n" + picks;
 }
 
 // Metal entry points gcn_vertex and gcn_fragment around a translated vertex
