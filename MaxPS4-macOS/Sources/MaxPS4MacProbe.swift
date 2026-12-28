@@ -10,10 +10,12 @@ import UniformTypeIdentifiers
 // saves, among the images shown, the first 30 then one in 30, when they differ
 // from the last saved one, as frame-NNNN.png (NNNN being the flip, at most 400),
 // and prints each on stderr with the session's report. With --press, cross is
-// held 3 flips out of 10 (and options one time in four) to pass title screens
-// and menus; the keyboard and controllers still work alongside.
+// held 3 flips out of 10 (options instead one time in four) to pass title
+// screens and menus; the keyboard and controllers still work alongside.
+// --serve <port> also serves the live page on 127.0.0.1 (MaxPS4MacProbeServer.swift).
 final class MaxPS4MacProbe {
-    static let shared: MaxPS4MacProbe? = MaxPS4MacLaunch.frames.map {
+    static let shared: MaxPS4MacProbe? = (MaxPS4MacLaunch.frames
+        ?? (MaxPS4MacLaunch.serve != nil ? MaxPS4Storage.documents.appendingPathComponent("Sonde/frames", isDirectory: true) : nil)).map {
         MaxPS4MacProbe(directory: $0, press: MaxPS4MacLaunch.press)
     }
 
@@ -24,6 +26,32 @@ final class MaxPS4MacProbe {
     private var saved = 0
     private var busy = false
     private var queue: MTLCommandQueue?
+    private var liveAt = -Double.infinity
+    // Buttons and left stick held from the live page (main thread).
+    private var manual: [(buttons: UInt32, until: Double)] = []
+    private var manualStick: (lx: UInt8, ly: UInt8, until: Double)?
+    func hold(buttons: UInt32, lx: UInt8?, ly: UInt8?, seconds: Double) {
+        let until = ProcessInfo.processInfo.systemUptime + seconds
+        if buttons != 0 { manual.append((buttons, until)) }
+        if lx != nil || ly != nil { manualStick = (lx ?? 128, ly ?? 128, until) }
+    }
+    // Shared with the server (lock).
+    private let lock = NSLock()
+    private var latest: (flip: UInt64, png: Data)?
+    private var savedCount = 0
+    private var lines: [String] = []
+    private var report = ""
+    private var fps = 0.0
+    func snapshot() -> (latest: (flip: UInt64, png: Data)?, count: Int, lines: [String], report: String, fps: Double, flips: UInt64) {
+        lock.lock(); defer { lock.unlock() }
+        return (latest, savedCount, lines, report, fps, flipsShared)
+    }
+    private var flipsShared: UInt64 = 0
+    func update(report: String? = nil, fps: Double? = nil) {
+        lock.lock(); defer { lock.unlock() }
+        if let report { self.report = report }
+        if let fps { self.fps = fps }
+    }
     // Writer queue only.
     private var last: Data?
     private let writer = DispatchQueue(label: "com.enermaxfr.maxps4.probe", qos: .utility)
@@ -36,15 +64,24 @@ final class MaxPS4MacProbe {
 
     static func log(_ line: String) {
         FileHandle.standardError.write(Data((line + "\n").utf8))
+        shared?.keep(line)
+    }
+    private func keep(_ line: String) {
+        lock.lock(); defer { lock.unlock() }
+        lines.append(line)
+        if lines.count > 40 { lines.removeFirst(lines.count - 40) }
     }
 
     // The pad state sent to the game, with the automatic presses.
     func pad(_ state: MaxPS4PadState) -> MaxPS4PadState {
-        guard press else { return state }
         var state = state
-        if flips % 10 < 3 {
-            state.buttons |= MaxPS4PadState.cross
-            if (flips / 10) % 4 == 3 { state.buttons |= MaxPS4PadState.options }
+        let now = ProcessInfo.processInfo.systemUptime
+        manual.removeAll { $0.until <= now }
+        for held in manual { state.buttons |= held.buttons }
+        if let stick = manualStick, stick.until > now { state.lx = stick.lx; state.ly = stick.ly }
+        guard press else { return state }
+        if flips % 10 >= 7 {
+            state.buttons |= (flips / 10) % 4 == 3 ? MaxPS4PadState.options : MaxPS4PadState.cross
         }
         return state
     }
@@ -53,7 +90,13 @@ final class MaxPS4MacProbe {
     func presented(_ texture: MTLTexture, event: MTLSharedEvent?, value: UInt64) {
         let flip = flips
         flips += 1
-        guard flip < 30 || flip % 30 == 0, saved < 400, !busy else { return }
+        lock.lock(); flipsShared = flips; lock.unlock()
+        let now = ProcessInfo.processInfo.systemUptime
+        let keep = (flip < 30 || flip % 30 == 0) && saved < 400
+        // The live page shows the newest image, once a second at most.
+        let live = MaxPS4MacProbeServer.shared != nil && now - liveAt >= 1
+        guard keep || live, !busy else { return }
+        if live { liveAt = now }
         let width = texture.width, height = texture.height, row = width * 4
         let format = texture.pixelFormat
         guard [.bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb].contains(format) else {
@@ -75,7 +118,7 @@ final class MaxPS4MacProbe {
             guard let self else { return }
             let pixels = done.status == .completed ? Data(bytes: buffer.contents(), count: row * height) : nil
             self.writer.async {
-                let wrote = pixels.flatMap { self.write($0, flip: flip, width: width, height: height, bgra: bgra) }
+                let wrote = pixels.flatMap { self.write($0, flip: flip, width: width, height: height, bgra: bgra, keep: keep, live: live) }
                 DispatchQueue.main.async {
                     self.busy = false
                     if wrote != nil { self.saved += 1 }
@@ -85,25 +128,36 @@ final class MaxPS4MacProbe {
         command.commit()
     }
 
-    // Writer queue: saves the image unless it matches the last saved one.
-    private func write(_ pixels: Data, flip: UInt64, width: Int, height: Int, bgra: Bool) -> URL? {
-        guard pixels != last else { return nil }
-        last = pixels
-        let name = String(format: "frame-%04llu.png", flip)
-        let url = directory.appendingPathComponent(name)
+    // Writer queue: saves the image unless it matches the last saved one,
+    // and hands it to the live page.
+    private func write(_ pixels: Data, flip: UInt64, width: Int, height: Int, bgra: Bool, keep: Bool, live: Bool) -> URL? {
         let info: CGBitmapInfo = bgra
             ? CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
             : CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.noneSkipLast.rawValue)
+        guard let provider = CGDataProvider(data: pixels as CFData),
+              let space = CGColorSpace(name: CGColorSpace.sRGB),
+              let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                  bytesPerRow: width * 4, space: space, bitmapInfo: info, provider: provider,
+                                  decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        if live {
+            let data = NSMutableData()
+            if let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(destination, image, nil)
+                if CGImageDestinationFinalize(destination) {
+                    lock.lock(); latest = (flip, data as Data); lock.unlock()
+                }
+            }
+        }
+        guard keep, pixels != last else { return nil }
+        last = pixels
+        let name = String(format: "frame-%04llu.png", flip)
+        let url = directory.appendingPathComponent(name)
         var ok = false
-        if let provider = CGDataProvider(data: pixels as CFData),
-           let space = CGColorSpace(name: CGColorSpace.sRGB),
-           let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
-                               bytesPerRow: width * 4, space: space, bitmapInfo: info, provider: provider,
-                               decode: nil, shouldInterpolate: false, intent: .defaultIntent),
-           let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        if let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
             CGImageDestinationAddImage(destination, image, nil)
             ok = CGImageDestinationFinalize(destination)
         }
+        if ok { lock.lock(); savedCount += 1; lock.unlock() }
         Self.log("flip \(flip) : \(width)x\(height) Metal -> \(name)\(ok ? "" : " (échec)")")
         return ok ? url : nil
     }

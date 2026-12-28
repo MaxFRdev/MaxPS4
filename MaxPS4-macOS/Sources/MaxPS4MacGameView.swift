@@ -72,7 +72,7 @@ struct MaxPS4MacGameView: View {
             if let device {
                 MaxPS4MacMetalSurface(device: device, source: session.source, active: session.running,
                     scaling: scaling, report: session.presented, failed: session.failed,
-                    fps: { value in fps = value })
+                    fps: { value in fps = value; MaxPS4MacProbe.shared?.update(fps: value) })
                 if fpsCounter && session.running && session.hasPresented { fpsBadge }
                 if session.running && !session.hasPresented { loading }
                 if !session.running { ended }
@@ -95,6 +95,7 @@ struct MaxPS4MacGameView: View {
         }
         .onReceive(probeReport) { _ in
             guard MaxPS4MacProbe.shared != nil, session.running else { return }
+            MaxPS4MacProbe.shared?.update(report: session.report)
             MaxPS4MacProbe.log("rapport : \(session.report)")
         }
         // Keys held while another app takes the focus would stay pressed.

@@ -1,0 +1,161 @@
+import Foundation
+import Network
+
+// The boot probe's live page, served by the Mac app itself on 127.0.0.1 with
+// `--serve <port>` (8765 like the Linux probe's live.py). Same routes:
+//   GET /            the page
+//   GET /latest.png  the newest image shown (Metal), at most one a second
+//   GET /status      {"frame", "count", "flips", "fps", "report"}
+//   GET /log         the last 40 lines of the probe's log
+// and one more, to play from the page:
+//   GET /pad?buttons=cross,up&lx=0&ly=128&ms=250  holds them that long
+final class MaxPS4MacProbeServer {
+    static let shared: MaxPS4MacProbeServer? = MaxPS4MacLaunch.serve.map { MaxPS4MacProbeServer(port: $0) }
+
+    let port: UInt16
+    private var listener: NWListener?
+    private let queue = DispatchQueue(label: "com.enermaxfr.maxps4.probe-server", qos: .utility)
+
+    init(port: UInt16) { self.port = port }
+
+    func start() {
+        guard listener == nil, let probe = MaxPS4MacProbe.shared, let port = NWEndpoint.Port(rawValue: port) else { return }
+        do {
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: port)
+            parameters.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { [weak self] connection in
+                guard let self else { connection.cancel(); return }
+                connection.start(queue: self.queue)
+                self.receive(connection, probe: probe, buffer: Data())
+            }
+            listener.stateUpdateHandler = { state in
+                switch state {
+                case .ready: MaxPS4MacProbe.log("sonde Metal : page en direct sur http://127.0.0.1:\(port)")
+                case .failed(let error): MaxPS4MacProbe.log("sonde Metal : page impossible sur le port \(port) (\(error))")
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+            self.listener = listener
+        } catch {
+            MaxPS4MacProbe.log("sonde Metal : page impossible sur le port \(port) (\(error))")
+        }
+    }
+
+    private func receive(_ connection: NWConnection, probe: MaxPS4MacProbe, buffer: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] data, _, complete, error in
+            guard let self else { connection.cancel(); return }
+            var buffer = buffer
+            if let data { buffer.append(data) }
+            if let end = buffer.range(of: Data("\r\n\r\n".utf8)) {
+                let head = String(decoding: buffer[..<end.lowerBound], as: UTF8.self)
+                let target = head.split(separator: "\r\n").first?.split(separator: " ").dropFirst().first.map(String.init) ?? "/"
+                self.answer(target, probe: probe, on: connection)
+            } else if complete || error != nil || buffer.count > 65536 {
+                connection.cancel()
+            } else {
+                self.receive(connection, probe: probe, buffer: buffer)
+            }
+        }
+    }
+
+    private func answer(_ target: String, probe: MaxPS4MacProbe, on connection: NWConnection) {
+        let components = URLComponents(string: target)
+        let path = components?.path ?? "/"
+        let query = Dictionary((components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
+        let state = probe.snapshot()
+        switch path {
+        case "/":
+            send(connection, type: "text/html; charset=utf-8", body: Data(Self.page.utf8))
+        case "/latest.png":
+            if let latest = state.latest {
+                send(connection, type: "image/png", body: latest.png)
+            } else {
+                send(connection, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("pas encore d'image\n".utf8))
+            }
+        case "/status":
+            let object: [String: Any] = [
+                "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
+                "flips": Int(state.flips), "fps": (state.fps * 10).rounded() / 10, "report": state.report,
+            ]
+            let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
+            send(connection, type: "application/json", body: body)
+        case "/log":
+            send(connection, type: "text/plain; charset=utf-8", body: Data((state.lines.joined(separator: "\n") + "\n").utf8))
+        case "/pad":
+            let names = (query["buttons"] ?? "").split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+            var buttons: UInt32 = 0
+            var unknown: [String] = []
+            for name in names where !name.isEmpty {
+                if let bit = Self.buttons[name] { buttons |= bit } else { unknown.append(name) }
+            }
+            let lx = query["lx"].flatMap { UInt8($0) }, ly = query["ly"].flatMap { UInt8($0) }
+            let seconds = min(max(Double(query["ms"] ?? "") ?? 200, 16), 10000) / 1000
+            DispatchQueue.main.async { probe.hold(buttons: buttons, lx: lx, ly: ly, seconds: seconds) }
+            let text = unknown.isEmpty ? "ok\n" : "inconnus : \(unknown.joined(separator: ", "))\n"
+            send(connection, status: unknown.isEmpty ? "200 OK" : "400 Bad Request", type: "text/plain; charset=utf-8", body: Data(text.utf8))
+        default:
+            send(connection, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("introuvable\n".utf8))
+        }
+    }
+
+    private func send(_ connection: NWConnection, status: String = "200 OK", type: String, body: Data) {
+        var response = Data("HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
+        response.append(body)
+        connection.send(content: response, completion: .contentProcessed { _ in connection.cancel() })
+    }
+
+    static let buttons: [String: UInt32] = [
+        "cross": MaxPS4PadState.cross, "circle": MaxPS4PadState.circle, "square": MaxPS4PadState.square,
+        "triangle": MaxPS4PadState.triangle, "options": MaxPS4PadState.options, "touchpad": MaxPS4PadState.touchpad,
+        "up": MaxPS4PadState.up, "down": MaxPS4PadState.down, "left": MaxPS4PadState.left, "right": MaxPS4PadState.right,
+        "l1": MaxPS4PadState.l1, "r1": MaxPS4PadState.r1, "l2": MaxPS4PadState.l2, "r2": MaxPS4PadState.r2,
+        "l3": MaxPS4PadState.l3, "r3": MaxPS4PadState.r3,
+    ]
+
+    // live.py's page, with the frame rate and buttons that send /pad.
+    static let page = """
+    <!doctype html><html lang="fr"><head><meta charset="utf-8"><title>MaxPS4 - sonde Metal en direct</title>
+    <style>
+    body{background:#111;color:#ddd;font:14px -apple-system,sans-serif;margin:0;padding:12px}
+    h1{font-size:18px;margin:0 0 8px} #info{margin:0 0 8px;color:#aaa}
+    #img{max-width:100%;max-height:66vh;display:block;margin:0 auto 8px;background:#000}
+    #pad{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:0 0 8px}
+    #pad button{background:#333;color:#eee;border:1px solid #555;border-radius:6px;padding:6px 10px;font-size:14px;cursor:pointer}
+    #pad button:active{background:#555}
+    #report{color:#9cf;font:12px monospace;white-space:pre-wrap;margin:0 0 6px}
+    #log{background:#000;color:#3f3;font:12px monospace;height:20vh;overflow:auto;margin:0;padding:6px}
+    </style></head><body>
+    <h1>MaxPS4 - sonde Metal en direct</h1>
+    <div id="info">…</div>
+    <img id="img" alt="">
+    <div id="pad"></div>
+    <div id="report"></div>
+    <pre id="log"></pre>
+    <script>
+    const pad=document.getElementById('pad');
+    const keys=[['✕','cross'],['○','circle'],['□','square'],['△','triangle'],['↑','up'],['↓','down'],['←','left'],['→','right'],
+      ['L1','l1'],['R1','r1'],['L2','l2'],['R2','r2'],['Options','options'],['Pavé','touchpad']];
+    for(const [label,name] of keys){const b=document.createElement('button');b.textContent=label;b.onclick=()=>fetch('/pad?buttons='+name+'&ms=250');pad.appendChild(b);}
+    const sticks=[['Avancer',128,0],['Reculer',128,255],['Gauche',0,128],['Droite',255,128]];
+    for(const [label,lx,ly] of sticks){const b=document.createElement('button');b.textContent=label+' 1 s';b.onclick=()=>fetch('/pad?lx='+lx+'&ly='+ly+'&ms=1000');pad.appendChild(b);}
+    const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
+    document.addEventListener('keydown',e=>{const n=keymap[e.key];if(n){e.preventDefault();fetch('/pad?buttons='+n+'&ms=200');}});
+    let shown=-2;
+    async function tick(){
+      try{
+        const s=await (await fetch('/status')).json();
+        document.getElementById('info').textContent='Image '+s.frame+' · '+s.count+' images enregistrées · '+s.flips+' présentées · '+s.fps+' images/s · '+new Date().toLocaleTimeString();
+        document.getElementById('report').textContent=s.report;
+        if(s.frame!==shown&&s.frame>=0){shown=s.frame;document.getElementById('img').src='/latest.png?'+s.frame;}
+        const log=document.getElementById('log');const t=await (await fetch('/log')).text();
+        if(log.textContent!==t){log.textContent=t;log.scrollTop=log.scrollHeight;}
+      }catch(e){document.getElementById('info').textContent='sonde arrêtée ('+new Date().toLocaleTimeString()+')';}
+      setTimeout(tick,1000);
+    }
+    tick();
+    </script></body></html>
+    """
+}

@@ -32,6 +32,7 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         MaxPS4Reports.recoverClosures()
         if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
         _ = MaxPS4MacProbe.shared
+        MaxPS4MacProbeServer.shared?.start()
         if let seconds = MaxPS4MacLaunch.quitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
                 if let probe = MaxPS4MacProbe.shared { MaxPS4MacProbe.log("\(probe.flips) image(s) présentée(s)") }
@@ -59,6 +60,7 @@ enum MaxPS4MacLaunch {
     // Boot-probe mode (MaxPS4MacProbe.swift).
     static let frames: URL? = value(after: "--frames").map { URL(fileURLWithPath: $0, isDirectory: true) }
     static let press = CommandLine.arguments.contains("--press")
+    static let serve: UInt16? = value(after: "--serve").flatMap { UInt16($0) }
 }
 
 // The library, or the game being played in the same window.
