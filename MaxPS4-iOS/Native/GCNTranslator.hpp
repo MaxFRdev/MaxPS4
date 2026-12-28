@@ -1620,6 +1620,7 @@ struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; 
 #define GCN_DRAW_RECT_LIST 1u
 #define GCN_DRAW_FLIP_Y 2u
 #define GCN_DRAW_SITES 4u
+#define GCN_DRAW_INDEXED 8u
 GCN_FN float gf(uint x) { return as_type<float>(x); }
 GCN_FN uint gu(float f) { return as_type<uint>(f); }
 GCN_FN ulong gcn_u64(uint lo, uint hi) { return ulong(lo) | (ulong(hi) << 32); }
@@ -1991,7 +1992,11 @@ inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::strin
          "        else { n = 3u; at[0] = first; at[1] = first + 1u; at[2] = first + 2u; }\n"
          "    }\n"
          "    GCNVaryings got[3];\n"
-         "    for (uint j = 0u; j < n; ++j) got[j] = gcn_run_vertex(indices[at[j]], iid, mem, S, D);\n"
+         // GCN_DRAW_INDEXED: an indexed Metal draw, whose vertex_id is the
+         // index itself (the GPU then runs the program once per vertex
+         // reused, not once per index).
+         "    const bool indexed = (D.flags & GCN_DRAW_INDEXED) != 0u;\n"
+         "    for (uint j = 0u; j < n; ++j) got[j] = gcn_run_vertex(indexed ? at[j] : indices[at[j]], iid, mem, S, D);\n"
          "    GCNVaryings o = got[0];\n"
          "    if (n == 3u) {\n"
          "        o.position = got[1].position + got[2].position - got[0].position;\n";
