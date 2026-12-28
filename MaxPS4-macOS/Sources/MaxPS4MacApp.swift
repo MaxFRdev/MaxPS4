@@ -73,6 +73,16 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         window.orderFront(nil)
         fallbackWindow = window
     }
+    // Opening MaxPS4 again (Dock, Finder) while the probe runs hidden: no new
+    // window, which tore the hidden game view down and ended the session;
+    // the live page opens in the browser instead.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        guard background, let port = MaxPS4MacLaunch.serve,
+              let page = URL(string: "http://127.0.0.1:\(port)/") else { return true }
+        FileHandle.standardError.write(Data("MaxPS4: opened again while serving, showing the live page\n".utf8))
+        NSWorkspace.shared.open(page)
+        return false
+    }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !background }
 }
 
