@@ -1949,9 +1949,11 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
     }
     // gcn_native_pick and gcn_sample_pick (GCNTranslator::pick), after gcn_sample.
     static const char* const picks = R"MSL(
-struct GCNPick { int k; bool ok; float w; float h; bool sunorm; };
+// `ok`: Metal samples this T# (gcn_native_uv's cases, decided here); `iw`, `ih`
+// the image, `w`, `h` the T#; `cx`, `cy` its clamp (2) or wrap (0) when larger.
+struct GCNPick { int k; bool ok; bool sunorm; bool exact; uint cx; uint cy; float w; float h; float iw; float ih; };
 GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
-    GCNPick p = { -1, false, 1.0f, 1.0f, false };
+    GCNPick p = { -1, false, false, true, 0u, 0u, 1.0f, 1.0f, 1.0f, 1.0f };
 #if GCN_NATIVE_TEXTURES
     const int k = gcn_native_match(M, t);
     // A 3D image (two samples, slices side by side) as gcn_sample.
@@ -1963,16 +1965,27 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
     texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-    // The image exactly the T#'s size: gcn_native_uv's first case. Any other as gcn_sample.
-    p.k = k; p.ok = usable && image.get_width() == w && image.get_height() == h;
-    p.w = float(w); p.h = float(h); p.sunorm = ((s.d[0] >> 15) & 1u) != 0u;
+    const uint iw = image.get_width(), ih = image.get_height();
+    p.k = k; p.sunorm = ((s.d[0] >> 15) & 1u) != 0u; p.exact = iw == w && ih == h;
+    p.cx = s.d[0] & 7u; p.cy = (s.d[0] >> 3) & 7u;
+    p.w = float(w); p.h = float(h); p.iw = float(iw); p.ih = float(ih);
+    p.ok = usable && iw >= w && ih >= h && (p.exact || ((p.cx == 0u || p.cx == 2u) && (p.cy == 0u || p.cy == 2u)));
 #endif
     return p;
 }
 #if GCN_NATIVE_TEXTURES
+// gcn_native_sample with the choice made: the same coordinates (gcn_native_uv).
 GCN_FN float4 gcn_sample_picked(GCNMemory M, GCNRes8 t, GCNPick p, bool unorm, float u, float v) {
     const bool un = unorm || p.sunorm;
-    const float2 uv = un ? float2(u / p.w, v / p.h) : float2(u, v);
+    float2 uv;
+    if (p.exact) uv = un ? float2(u / p.w, v / p.h) : float2(u, v);
+    else {
+        const float2 size = float2(p.w, p.h);
+        float2 texel = un ? float2(u, v) : float2(u, v) * size;
+        if (p.cx == 2u) texel.x = clamp(texel.x, 0.5f, size.x - 0.5f); else texel.x -= floor(texel.x / size.x) * size.x;
+        if (p.cy == 2u) texel.y = clamp(texel.y, 0.5f, size.y - 0.5f); else texel.y -= floor(texel.y / size.y) * size.y;
+        uv = texel / float2(p.iw, p.ih);
+    }
     const int k = p.k;
     texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
@@ -1981,17 +1994,22 @@ GCN_FN float4 gcn_sample_picked(GCNMemory M, GCNRes8 t, GCNPick p, bool unorm, f
     return gcn_texture_swizzle(t, gcn_native_order(t, image.sample(q, uv, level(0.0f))));
 }
 #endif
+// What Metal cannot sample, out of line: one copy of gcn_sample for all the
+// program's picked sites. Inlined at each, it kept the eight-way choice in
+// every sample (no gain measured with it).
+GCN_OUTLINE float4 gcn_sample_unpicked(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v) { return gcn_sample(M, t, s, unorm, u, v); }
+GCN_OUTLINE float4 gcn_sample_unpicked3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, float w) { return gcn_sample(M, t, s, unorm, u, v, w); }
 GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick p, bool unorm, float u, float v) {
 #if GCN_NATIVE_TEXTURES
     if (p.ok) return gcn_sample_picked(M, t, p, unorm, u, v);
 #endif
-    return gcn_sample(M, t, s, unorm, u, v);
+    return gcn_sample_unpicked(M, t, s, unorm, u, v);
 }
 GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick p, bool unorm, float u, float v, float w) {
 #if GCN_NATIVE_TEXTURES
     if (p.ok) return gcn_sample_picked(M, t, p, unorm, u, v);
 #endif
-    return gcn_sample(M, t, s, unorm, u, v, w);
+    return gcn_sample_unpicked3(M, t, s, unorm, u, v, w);
 }
 )MSL";
     return text + shared + "\n" + picks;

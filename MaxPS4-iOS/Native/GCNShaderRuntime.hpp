@@ -162,8 +162,8 @@ GCN_FN bool gcn_native_sample3(GCNMemory, GCNRes8, GCNRes4, bool, float, float, 
 #include "GCNShaderRuntimeShared.inc"
 #undef GCN_SHARED_SOURCE
 // No native textures here: every pick samples as gcn_sample.
-struct GCNPick { int k; bool ok; float w; float h; bool sunorm; };
-GCN_FN GCNPick gcn_native_pick(GCNMemory, GCNRes8, GCNRes4) { return GCNPick{-1, false, 1.0f, 1.0f, false}; }
+struct GCNPick { int k; bool ok; };
+GCN_FN GCNPick gcn_native_pick(GCNMemory, GCNRes8, GCNRes4) { return GCNPick{-1, false}; }
 GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick, bool unorm, float u, float v) { return gcn_sample(M, t, s, unorm, u, v); }
 GCN_FN float4 gcn_sample_pick(GCNMemory M, GCNRes8 t, GCNRes4 s, GCNPick, bool unorm, float u, float v, float w) {
     return gcn_sample(M, t, s, unorm, u, v, w);

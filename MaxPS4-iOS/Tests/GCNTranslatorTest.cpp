@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
     {
         const std::string kept = gcnPruneMetal(gcnMetalPrelude(true) + picked.source +
             "fragment float4 gcn_fragment(GCNMemory M) { GCNLane L; GCNQuad Q; ps_quad(L, M, Q); return L.color[0]; }\n");
-        assert(kept.find("GCNPick gcn_native_pick(") != std::string::npos && kept.find("float4 gcn_sample_picked(") != std::string::npos);
+        assert(kept.find("GCNPick gcn_native_pick(") != std::string::npos && kept.find("float4 gcn_sample_picked(") != std::string::npos && kept.find("gcn_sample_unpicked3(") != std::string::npos);
         assert(kept.find("struct GCNPick {") != std::string::npos && kept.find("gcn_native_match(GCNMemory") != std::string::npos);
     }
     const auto unpicked=translateGCN(arena.memory,coverageProgram,ps);
