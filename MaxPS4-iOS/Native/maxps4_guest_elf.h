@@ -200,6 +200,11 @@ private:
                      uint64_t entry);
     uint32_t blockers = 0;
     std::vector<Segment> regions;
+    // Indices of regions by address, when no two overlap: translate() then
+    // looks one up instead of trying each (the GPU's reads, outside every
+    // region, went through all of them: 10% of the submission thread).
+    std::vector<uint32_t> by_address;
+    void index_regions();
     void* arena = nullptr;
     size_t arena_size = 0;
     bool identity = false;

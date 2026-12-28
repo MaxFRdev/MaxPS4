@@ -1498,13 +1498,14 @@ void decodeBC4Signed(const std::uint8_t* block, std::uint8_t* out, int pitch, in
 // (a mission uses many more than the 32 kept before: each was decoded again
 // on the CPU, batches of 400 ms). A game fills its atlases as it loads: 16
 // bytes of every 4 KiB tell whether any part has changed since the decode,
-// sampled at most every 250 ms.
+// sampled at most every 250 ms, and less often (up to 2 s) while unchanged.
 id<MTLTexture> PM4MetalRenderer::decodedTexture(const DecodedKey& key, std::uint64_t base, std::uint64_t bytes, std::uint64_t& mark) {
     const auto found = bc7Textures_.find(key);
     const auto now = std::chrono::steady_clock::now();
     if (found != bc7Textures_.end()) {
         if (found->second.batch == batchSerial_) return found->second.texture;
-        if (now - found->second.checked < std::chrono::milliseconds(250)) { found->second.batch = batchSerial_; return found->second.texture; }
+        if (now - found->second.checked < std::chrono::milliseconds(found->second.wait)) { found->second.batch = batchSerial_; return found->second.texture; }
+        ++decodedChecks;
     }
     mark = 1469598103934665603ull;
     // The guest's own bytes when the whole image is mapped in one view: one
@@ -1519,7 +1520,10 @@ id<MTLTexture> PM4MetalRenderer::decodedTexture(const DecodedKey& key, std::uint
         for (const std::uint8_t byte : sample) mark = (mark ^ byte) * 1099511628211ull;
     }
     if (found != bc7Textures_.end() && found->second.mark == mark) {
+        // Unchanged: sampled less often (the city's textures were sampled
+        // every 250 ms each, 9% of the submission thread in game).
         found->second.batch = batchSerial_; found->second.checked = now;
+        found->second.wait = std::min(2000u, found->second.wait * 2);
         return found->second.texture;
     }
     return nil;

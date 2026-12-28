@@ -679,8 +679,11 @@ private:
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> inPlace_; // Guest ranges the GPU reads directly.
     std::set<std::uint64_t> costly_;
-    // `checked`: when its guest memory was last sampled for changes; `bytes`: its decoded size.
-    struct Decoded { id<MTLTexture> texture; std::uint64_t mark, batch; std::chrono::steady_clock::time_point checked; std::uint64_t bytes; };
+    // `checked`: when its guest memory was last sampled for changes, again
+    // after `wait` ms (doubled each time it is unchanged, up to 2 s);
+    // `bytes`: its decoded size.
+    struct Decoded { id<MTLTexture> texture; std::uint64_t mark, batch; std::chrono::steady_clock::time_point checked; std::uint64_t bytes; unsigned wait = 250; };
+    unsigned decodedChecks = 0; // samplings of a kept texture's guest memory
     std::uint64_t batchSerial_ = 0;
     using DecodedKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
     std::map<DecodedKey, Decoded> bc7Textures_;
