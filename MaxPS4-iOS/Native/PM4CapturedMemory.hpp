@@ -70,11 +70,15 @@ struct PM4CapturedMemory {
         for (auto& [base, bytes] : pages) std::memset(bytes, 0, page);
         pages.clear(); partial.clear(); owned_.clear();
     }
-    // Lays the recorded pages out in host spans as in the guest: pages less
-    // than `gap` apart share a span, the rest of it zero (untouched host
-    // pages, not committed). Span bases are 64 KiB aligned, so that guest
-    // and host agree modulo the host's page size, as hostView needs.
-    void place(std::uint64_t gap = 16ull << 20) {
+    // Lays the recorded pages out in host spans as in the guest: each span
+    // reaches `pad` beyond its first and last recorded pages, and pages whose
+    // pads meet share one; the rest is zero (untouched host pages, not
+    // committed). The game's mappings hold whole atlases and vertex pools
+    // of which a capture recorded only the pages read: their ranges must fit
+    // in a span to be read in place. Span bases are 64 KiB aligned, so that
+    // guest and host agree modulo the host's page size, as hostView needs.
+    void place(std::uint64_t pad = 256ull << 20) {
+        const std::uint64_t gap = 2 * pad;
         if (!spans_.empty()) return;
         std::vector<std::uint64_t> at;
         at.reserve(pages.size());
@@ -84,8 +88,9 @@ struct PM4CapturedMemory {
         for (std::size_t first = 0; first < at.size();) {
             std::size_t last = first;
             while (last + 1 < at.size() && at[last + 1] - (at[last] + page) < gap) ++last;
-            const std::uint64_t low = at[first] & ~(align - 1), high = (at[last] + page + align - 1) & ~(align - 1);
-            void* host = mmap(nullptr, high - low, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            const std::uint64_t low = (at[first] > pad ? at[first] - pad : 0) & ~(align - 1);
+            const std::uint64_t high = (at[last] + page + pad + align - 1) & ~(align - 1);
+            void* host = mmap(nullptr, high - low, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
             if (host != MAP_FAILED) {
                 spans_[low] = {static_cast<std::uint8_t*>(host), high - low};
                 for (std::size_t k = first; k <= last; ++k) {

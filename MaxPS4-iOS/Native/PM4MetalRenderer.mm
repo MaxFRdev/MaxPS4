@@ -301,6 +301,20 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     vertexSource = pruneVertex(gcnOutlineMetal(std::move(vertexSource), outline));
     if (fragment) source = gcnPruneMetal(gcnOutlineMetal(std::move(source), outline));
     mslPrunedBytes += vertexSource.size() + source.size();
+    // MAXPS4_DUMP_MSL=<adresse PS> (diagnostic) : le MSL final de ce programme pixel et de son VS,
+    // dans maxps4-ps-<adresse>.metal du dossier temporaire (code dérivé du jeu : ne pas publier).
+    static const std::uint64_t dumpPs = [] { const char* v = std::getenv("MAXPS4_DUMP_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+    if (dumpPs && d.ps == dumpPs) {
+        char path[512];
+        const char* folder = std::getenv("TMPDIR");
+        std::snprintf(path, sizeof path, "%s/maxps4-ps-%llx.metal", folder ? folder : "/tmp", (unsigned long long)d.ps);
+        if (FILE* file = std::fopen(path, "w")) {
+            std::fprintf(file, "// VS 0x%llx, PS 0x%llx, %zu échantillonnages\n%s\n// ---- pixel ----\n%s\n", (unsigned long long)d.vs,
+                         (unsigned long long)d.ps, sampleSites, vertexSource.c_str(), source.c_str());
+            std::fclose(file);
+            std::fprintf(stderr, "[dump-msl] %s\n", path);
+        }
+    }
     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
     NSError* failure = nil;
     descriptor.depthAttachmentPixelFormat = depth;
