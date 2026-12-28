@@ -249,6 +249,12 @@ public:
     std::string pipelineStatus() const;
     unsigned lastRanges = 0; // memory ranges copied for the last draw (copy mode)
     unsigned renderPasses = 0;
+    // Why an open render pass was closed (each closing loads and stores its
+    // attachments again): passEndNames gives each slot's name for the report.
+    std::array<unsigned, 15> passEnds{};
+    static constexpr const char* passEndNames[15] = {"remplissage", "calcul", "fin de lot", "effacement de profondeur", "effacement rapide",
+        "cible redimensionnée", "autre tampon de commandes", "autre cible couleur", "autre profondeur", "autres cibles MRT", "trace",
+        "sondes", "copie de profondeur", "copie partielle de profondeur", "profondeur reprise"};
     unsigned buffersBuilt = 0, buffersReused = 0;
     unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
@@ -277,6 +283,7 @@ public:
     // ranges, alignment, Metal view refused; and the last refused T#.
     unsigned rangesServedNatively = 0; std::uint64_t nativeSkippedBytes = 0; // image ranges left uncopied, read natively
     bool refuseNativeSkips = false; // tests: copy image ranges even when read natively
+    bool refuseRiding = false; // tests: colourless draws always open their own pass
     unsigned siteImagesAdded = 0; // T#s bound from a draw's site table that its scan did not sample
     unsigned targetsResizedKept = 0; // colour targets drawn at another height, their rows kept
     unsigned nativeMisses[5] = {};
@@ -652,6 +659,27 @@ private:
     id<MTLCommandBuffer> commands_ = nil;
     id<MTLTexture> attachment_ = nil;
     id<MTLTexture> moreAttachments_[7] = {}; // colour targets 1-7 of the open encoder
+    // A draw without colour nor pixel program (a light's stencil mark) on the
+    // open pass's depth buffer is drawn in that pass, its colour targets kept
+    // with nothing written: ride_ holds their formats (slot 0, then 1-7), for
+    // its pipeline. A separate pass stored and loaded the lit target again
+    // for each of the city's lights.
+    bool clearStencilInPass(unsigned value);
+    std::map<std::string, id<MTLRenderPipelineState>> stencilClearPipelines_;
+    id<MTLLibrary> stencilClearLibrary_ = nil;
+    id<MTLDepthStencilState> stencilClearState_ = nil;
+    bool riding_ = false;
+    MTLPixelFormat ride_[8] = {};
+    std::string rideKey() const {
+        if (!riding_) return std::string();
+        std::string key = "|ride";
+        for (const auto f : ride_) key += ":" + std::to_string(unsigned(f));
+        return key;
+    }
+public:
+    unsigned drawsInColourPass = 0; // colourless draws kept in an open colour pass (riding_)
+    unsigned stencilClearsInPass = 0; // stencil clears drawn in the open pass (clearStencilInPass)
+private:
     id<MTLTexture> drawingMore_[7] = {};     // colour targets 1-7 of the draw being encoded
     // `free`: its owner completed (checked once, Metal's status is a message send).
     // Pooled upload buffers by length, each length's in submission order:
@@ -695,8 +723,11 @@ private:
     std::map<std::pair<std::uint64_t, std::uint64_t>, Shared> shared_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> inPlace_; // Guest ranges the GPU reads directly.
     std::set<std::uint64_t> costly_;
-    // `checked`: when its guest memory was last sampled for changes; `bytes`: its decoded size.
-    struct Decoded { id<MTLTexture> texture; std::uint64_t mark, batch; std::chrono::steady_clock::time_point checked; std::uint64_t bytes; };
+    // `checked`: when its guest memory was last sampled for changes, again
+    // after `wait` ms (doubled each time it is unchanged, up to 2 s);
+    // `bytes`: its decoded size.
+    struct Decoded { id<MTLTexture> texture; std::uint64_t mark, batch; std::chrono::steady_clock::time_point checked; std::uint64_t bytes; unsigned wait = 250; };
+    unsigned decodedChecks = 0; // samplings of a kept texture's guest memory
     std::uint64_t batchSerial_ = 0;
     using DecodedKey = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
     std::map<DecodedKey, Decoded> bc7Textures_;

@@ -202,6 +202,14 @@ struct GameMetalState {
             renderer.nativeLastMiss.empty() ? @"" : @"\nDernier refus : ", U(renderer.nativeLastMiss)] : @"";
         native = [NSString stringWithFormat:@"\nLots avec diagnostics détaillés : %llu (au plus un par seconde)%@", (unsigned long long)detailedBatches, native];
         native = [NSString stringWithFormat:@"\nSoumissions sans tampon Metal : %llu%@", (unsigned long long)emptyMetalSubmissions, native];
+        {
+            std::string ends;
+            for (std::size_t k = 0; k < renderer.passEnds.size(); ++k)
+                if (renderer.passEnds[k]) ends += " · " + std::to_string(renderer.passEnds[k]) + " " + PM4MetalRenderer::passEndNames[k];
+            if (renderer.stencilClearsInPass) ends += " · " + std::to_string(renderer.stencilClearsInPass) + " effacements de stencil dans la passe ouverte";
+            if (renderer.drawsInColourPass) ends += " · " + std::to_string(renderer.drawsInColourPass) + " dessins sans couleur gardés dans la passe ouverte";
+            if (!ends.empty()) native = [NSString stringWithFormat:@"\nPasses fermées par%@%@", U(ends), native];
+        }
         const std::string refusal = renderer.pipelineError();
         const std::string pending = renderer.pipelineStatus();
         native = [NSString stringWithFormat:@"\nPipelines : %u construits, %u remplacés, %u en cours, %u refusés · %u dessins reportés · %u dessins de profondeur sans programme pixel (%u programmes non traduits) · traduction GCN %.0f ms, %u réutilisées, %u remises à plus tard%@ · lectures directes %u sur %u%@%@%@%@",

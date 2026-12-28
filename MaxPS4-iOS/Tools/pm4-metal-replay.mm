@@ -11,7 +11,9 @@
 //   xcrun clang++ -std=c++17 -O2 -fobjc-arc -I MaxPS4-iOS MaxPS4-iOS/Native/PM4MetalRenderer.mm \
 //     MaxPS4-iOS/Native/PM4GameMetalBridge.mm MaxPS4-iOS/Tools/pm4-metal-replay.mm \
 //     -framework Foundation -framework Metal -o pm4-metal-replay
-//   pm4-metal-replay capture.mxcap <image directory> [--native both|on|off] [--report] [--passes]
+//   pm4-metal-replay capture.mxcap <image directory> [--native both|on|off] [--report] [--passes] [--repeat N] [--sans-vue]
+// --gpu-programmes: GPU time by pixel program, from submissions drawn draw by draw (with --report).
+// --sans-vue: guest memory is copied for every read, without the in-place view the game gives the renderer.
 //
 // --passes: the capture also runs through the software GPU (PM4SoftwareRenderer,
 // the boot probe's renderer), and after each submission every colour target
@@ -96,6 +98,10 @@ std::vector<uint8_t> readBack(id<MTLDevice> device, id<MTLCommandQueue> queue, i
 }
 
 struct Totals { unsigned frames = 0, saved = 0, absent = 0, green = 0; };
+// The renderer reads guest memory in place through PM4CapturedMemory::view, as the game's (false: --sans-vue).
+static bool memoryView = true;
+// --gpu-programmes: one submission every 10 s drawn draw by draw, GPU time by pixel program (in --report).
+static bool programTiming = false;
 
 // One replay of the whole capture into a fresh bridge. Returns false when the
 // bridge cannot be created or refuses a submission.
@@ -105,23 +111,29 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
     PM4CapturedMemory memory;
     const std::vector<std::uint8_t> zeros(PM4CapturedMemory::page, 0);
     auto load = [&] {
-        memory.pages.clear(); memory.partial.clear();
+        memory.clear();
         for (const auto& r : capture.records) {
             if (r.kind == 3) memory.put(r.b, r.payload.data(), r.payload.size());
             else if (r.kind == 6) memory.put(r.b, zeros.data(), zeros.size());
         }
     };
     load();
+    // As in the game, the renderer reads guest memory in place (large ranges,
+    // textures) through a view; --sans-vue replays it copied, as before.
+    if (memoryView) memory.place();
     PM4CapturedMemory* held = &memory;
     MaxPS4GameMemoryReader reader = ^BOOL(uint64_t a, void* d, size_t n) { return held->read(a, d, n) ? YES : NO; };
     MaxPS4GameMemoryWriter writer = ^int32_t(uint64_t a, const void* d, size_t n, uint64_t* failed) {
         if (failed) *failed = 0;
         return held->write(a, d, n) ? 0 : -14;
     };
-    MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:nil
+    MaxPS4GameMemoryView view = nil;
+    if (memoryView) view = ^const void*(uint64_t a, size_t n) { return held->view(a, n); };
+    MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:view
                                                                    nativeTextures:native ? YES : NO];
     if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
     bridge.asynchronousPipelines = NO; // every draw waits for its pipeline, as a capture should be drawn whole
+    if (programTiming) bridge.programProfiling = YES;
     id<MTLCommandQueue> queue = [device newCommandQueue];
     const char* mode = native ? "natives" : "decodees";
     std::printf("\n== textures %s ==\n", native ? "natives (réglage activé)" : "décodées (réglage désactivé)");
@@ -262,13 +274,16 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
         note(d.target, d.format, d.number, d.swap, d);
         for (const auto& more : d.more) note(more.base, more.format, more.number, more.swap, d);
     };
+    if (memoryView) metalMemory.place();
     PM4CapturedMemory* held = &metalMemory;
     MaxPS4GameMemoryReader reader = ^BOOL(uint64_t a, void* d, size_t n) { return held->read(a, d, n) ? YES : NO; };
     MaxPS4GameMemoryWriter writer = ^int32_t(uint64_t a, const void* d, size_t n, uint64_t* failed) {
         if (failed) *failed = 0;
         return held->write(a, d, n) ? 0 : -14;
     };
-    MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:nil
+    MaxPS4GameMemoryView view = nil;
+    if (memoryView) view = ^const void*(uint64_t a, size_t n) { return held->view(a, n); };
+    MaxPS4GameMetalBridge* bridge = [[MaxPS4GameMetalBridge alloc] initWithDevice:device reader:reader writer:writer view:view
                                                                    nativeTextures:native ? YES : NO];
     if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
     bridge.asynchronousPipelines = NO;
@@ -307,7 +322,7 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
                         const std::uint64_t at = base + done, page = PM4CapturedMemory::page;
                         const std::size_t chunk = std::min<std::size_t>(bytes.size() - done, page - (at & (page - 1)));
                         const auto found = softMemory.pages.find(at & ~(page - 1));
-                        if (found != softMemory.pages.end()) std::memcpy(bytes.data() + done, found->second.data() + (at & (page - 1)), chunk);
+                        if (found != softMemory.pages.end()) std::memcpy(bytes.data() + done, found->second + (at & (page - 1)), chunk);
                         done += chunk;
                     }
                     for (std::size_t k = 0; softOk && k < std::size_t(t.pitch) * t.height; ++k) {
@@ -341,7 +356,7 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes] [--repeat N]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes] [--repeat N] [--sans-vue] [--gpu-programmes]\n", argv[0]);
             return 2;
         }
         std::string native = "both";
@@ -351,6 +366,8 @@ int main(int argc, char** argv) {
             if (!std::strcmp(argv[k], "--native") && k + 1 < argc) native = argv[++k];
             else if (!std::strcmp(argv[k], "--report")) fullReport = true;
             else if (!std::strcmp(argv[k], "--passes")) passes = true;
+            else if (!std::strcmp(argv[k], "--sans-vue")) memoryView = false;
+            else if (!std::strcmp(argv[k], "--gpu-programmes")) programTiming = fullReport = true;
             else if (!std::strcmp(argv[k], "--repeat") && k + 1 < argc) repeat = std::max(1, std::atoi(argv[++k]));
             else { std::fprintf(stderr, "option inconnue : %s\n", argv[k]); return 2; }
         }
