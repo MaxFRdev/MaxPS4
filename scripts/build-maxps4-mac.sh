@@ -15,6 +15,34 @@ bash scripts/build-fexcore-darwin-ios.sh "$SOURCE" "$RUNTIME" --mac-app
 LIB="$RUNTIME/libMaxPS4FEXRuntime.dylib"
 test -s "$LIB"
 xcrun install_name_tool -id '@rpath/libMaxPS4FEXRuntime.dylib' "$LIB"
+# The app icon: the iPhone app's artwork (MaxPS4ExactIcon.png) as the Mac
+# icon set of an asset catalog, compiled by actool (iconutil refused the
+# icon set: "Failed to generate ICNS", the app kept the default icon).
+ICONS=build/mac-assets/Assets.xcassets/AppIcon.appiconset
+rm -rf build/mac-assets; mkdir -p "$ICONS"
+for size in 16 32 128 256 512; do
+  for scale in 1 2; do
+    pixels=$((size * scale))
+    sips -s format png -z "$pixels" "$pixels" MaxPS4-iOS/Resources/MaxPS4ExactIcon.png \
+      --out "$ICONS/icon_${size}_${scale}x.png" >/dev/null
+  done
+done
+python3 - build/mac-assets/Assets.xcassets <<'PYICON'
+import json, struct, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+images = []
+for size in (16, 32, 128, 256, 512):
+    for scale in (1, 2):
+        name = f'icon_{size}_{scale}x.png'
+        data = (root / 'AppIcon.appiconset' / name).read_bytes()
+        if data[:8] != b'\x89PNG\r\n\x1a\n' or struct.unpack_from('>II', data, 16) != (size * scale, size * scale):
+            raise SystemExit(f'Mac app icon {name} is not a {size * scale}px PNG')
+        images.append({'filename': name, 'idiom': 'mac', 'scale': f'{scale}x', 'size': f'{size}x{size}'})
+info = {'author': 'xcode', 'version': 1}
+(root / 'Contents.json').write_text(json.dumps({'info': info}))
+(root / 'AppIcon.appiconset/Contents.json').write_text(json.dumps({'images': images, 'info': info}, indent=1))
+PYICON
 xcodegen generate --spec MaxPS4-macOS/project.yml
 xcodebuild -project MaxPS4-macOS/MaxPS4-macOS.xcodeproj -scheme MaxPS4 \
   -configuration Release -sdk macosx -destination 'generic/platform=macOS' \
@@ -26,27 +54,13 @@ rm -rf "$APP"
 cp -R build/xcode-mac/Build/Products/Release/MaxPS4.app "$APP"
 mkdir -p "$APP/Contents/Frameworks"
 cp "$LIB" "$APP/Contents/Frameworks/"
+# The icon must be in: actool's Assets.car and AppIcon.icns, named in Info.plist.
+test -s "$APP/Contents/Resources/Assets.car"
+test -s "$APP/Contents/Resources/AppIcon.icns"
+/usr/libexec/PlistBuddy -c "Print :CFBundleIconName" "$APP/Contents/Info.plist" | grep -qx AppIcon
 # The source revision, for the reports (as in the IPA).
 /usr/libexec/PlistBuddy -c "Add :MaxPS4SourceRevision string $(git rev-parse HEAD)" "$APP/Contents/Info.plist" 2>/dev/null \
   || /usr/libexec/PlistBuddy -c "Set :MaxPS4SourceRevision $(git rev-parse HEAD)" "$APP/Contents/Info.plist"
-# The app icon: the same artwork as the iPhone app.
-ICONSET=build/mac/MaxPS4.iconset
-rm -rf "$ICONSET"; mkdir -p "$ICONSET"
-# Real PNGs at 72 dpi (iconutil refuses others); an icon that still fails
-# leaves the app with the default icon rather than failing the build.
-for size in 16 32 128 256 512; do
-  for scale in 1 2; do
-    suffix=""; if [ "$scale" = 2 ]; then suffix="@2x"; fi
-    name="icon_${size}x${size}${suffix}.png"
-    sips -s format png -s dpiWidth 72 -s dpiHeight 72 -z $((size * scale)) $((size * scale)) \
-      MaxPS4-iOS/Resources/MaxPS4ExactIcon.png --out "$ICONSET/$name" >/dev/null
-  done
-done
-if iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/MaxPS4.icns"; then
-  /usr/libexec/PlistBuddy -c "Add :CFBundleIconFile string MaxPS4" "$APP/Contents/Info.plist" 2>/dev/null || true
-else
-  echo "::warning::App icon not generated (iconutil)"
-fi
 # Ad hoc signatures: the runtime first, then the app with its JIT entitlement.
 codesign --force --sign - "$APP/Contents/Frameworks/libMaxPS4FEXRuntime.dylib"
 codesign --force --sign - --entitlements MaxPS4-macOS/MaxPS4.entitlements "$APP"
