@@ -206,6 +206,8 @@ struct GameMetalState {
             std::string ends;
             for (std::size_t k = 0; k < renderer.passEnds.size(); ++k)
                 if (renderer.passEnds[k]) ends += " · " + std::to_string(renderer.passEnds[k]) + " " + PM4MetalRenderer::passEndNames[k];
+            if (renderer.stencilClearsInPass) ends += " · " + std::to_string(renderer.stencilClearsInPass) + " effacements de stencil dans la passe ouverte";
+            if (renderer.drawsInColourPass) ends += " · " + std::to_string(renderer.drawsInColourPass) + " dessins sans couleur gardés dans la passe ouverte";
             if (!ends.empty()) native = [NSString stringWithFormat:@"\nPasses fermées par%@%@", U(ends), native];
         }
         const std::string refusal = renderer.pipelineError();
