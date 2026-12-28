@@ -10,8 +10,8 @@ import UniformTypeIdentifiers
 // saves, among the images shown, the first 30 then one in 30, when they differ
 // from the last saved one, as frame-NNNN.png (NNNN being the flip, at most 400),
 // and prints each on stderr with the session's report. With --press, cross is
-// held 3 flips out of 10 (options instead one time in four) to pass title
-// screens and menus; the keyboard and controllers still work alongside.
+// held 3 flips out of 10 (never options, which pauses a mission) to pass
+// title screens and menus; the keyboard and controllers still work alongside.
 // --serve <port> also serves the live page on 127.0.0.1 (MaxPS4MacProbeServer.swift).
 final class MaxPS4MacProbe {
     static let shared: MaxPS4MacProbe? = (MaxPS4MacLaunch.frames
@@ -95,7 +95,9 @@ final class MaxPS4MacProbe {
         if let stick = manualStick, stick.until > now { state.lx = stick.lx; state.ly = stick.ly }
         guard press else { return state }
         if flips % 10 >= 7 {
-            state.buttons |= (flips / 10) % 4 == 3 ? MaxPS4PadState.options : MaxPS4PadState.cross
+            // Cross only: the Linux probe's options (one time in four) opened
+            // the pause menu again and again once in a mission.
+            state.buttons |= MaxPS4PadState.cross
         }
         return state
     }
