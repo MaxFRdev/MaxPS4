@@ -2674,7 +2674,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // The command buffer's index arena, filled in turn (a buffer per draw
         // cost more than its indices).
         if (commands != indexOwner_ || !indexArena_ || indexUsed_ + bytes > indexArena_.length) {
-            indexArena_ = uploadBuffer(std::max<std::size_t>(bytes, 4u << 20), commands);
+            indexArena_ = indexBufferFor(bytes, commands);
             indexUsed_ = 0; indexOwner_ = commands;
         }
         if (!indexArena_) {
@@ -3216,6 +3216,23 @@ id<MTLDepthStencilState> PM4MetalRenderer::depthStencilState(const PM4Draw& d, u
 // The open pass's whole stencil set to `value` by a full-screen triangle that
 // writes nothing else: as the clear on load the next pass would make, when
 // every attachment has the depth buffer's size (else false, nothing done).
+// An index arena of at least `bytes` for `commands`: one whose command buffer
+// completed, else a new one. Apart from uploadBuffer's pool and counts.
+id<MTLBuffer> PM4MetalRenderer::indexBufferFor(std::size_t bytes, id<MTLCommandBuffer> commands) {
+    const std::size_t length = std::max<std::size_t>(bytes, 4u << 20);
+    for (auto& held : indexPool_) {
+        if (held.buffer.length < length || held.owner == commands) continue;
+        const auto status = held.owner ? held.owner.status : MTLCommandBufferStatusCompleted;
+        const bool abandoned = status == MTLCommandBufferStatusNotEnqueued;
+        if (!abandoned && status != MTLCommandBufferStatusCompleted && status != MTLCommandBufferStatusError) continue;
+        held.owner = commands;
+        return held.buffer;
+    }
+    id<MTLBuffer> buffer = [device_ newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (buffer && indexPool_.size() < 16) indexPool_.push_back({buffer, commands});
+    return buffer;
+}
+
 bool PM4MetalRenderer::clearStencilInPass(unsigned value) {
     if (!encoder_ || !depthAttachment_) return false;
     const NSUInteger width = depthAttachment_.width, height = depthAttachment_.height;
