@@ -72,20 +72,24 @@ final class MaxPS4MacProbe {
     }
     private var flipsShared: UInt64 = 0
     // Whether the game session runs, and why it ended (shown by the page).
+    private var sessionShared = 0, sessionFlipsBase: UInt64 = 0
     private var runningShared = true, endedShared = "", lastFlipShared = ProcessInfo.processInfo.systemUptime
     static let restart = Notification.Name("MaxPS4MacProbeRestart")
     func setRunning(_ running: Bool, reason: String) {
         lock.lock()
         runningShared = running
+        if running { sessionShared += 1; sessionFlipsBase = flipsShared }
         endedShared = running ? "" : reason
         if running { lastFlipShared = ProcessInfo.processInfo.systemUptime }
         lock.unlock()
         Self.log(running ? "sonde Metal : session démarrée" : "sonde Metal : session arrêtée : \(reason)")
     }
     // Running, why it ended, and seconds since the last image.
-    func health() -> (running: Bool, ended: String, idle: Double) {
+    // Plus the session's number (1 for the first, +1 per restart) and its own flips.
+    func health() -> (running: Bool, ended: String, idle: Double, session: Int, sessionFlips: UInt64) {
         lock.lock(); defer { lock.unlock() }
-        return (runningShared, endedShared, ProcessInfo.processInfo.systemUptime - lastFlipShared)
+        return (runningShared, endedShared, ProcessInfo.processInfo.systemUptime - lastFlipShared,
+                sessionShared, flipsShared - sessionFlipsBase)
     }
     func update(report: String? = nil, fps: Double? = nil) {
         lock.lock(); defer { lock.unlock() }

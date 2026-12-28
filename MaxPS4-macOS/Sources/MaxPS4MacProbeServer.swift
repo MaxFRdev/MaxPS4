@@ -8,7 +8,8 @@ import AppKit
 //   GET /latest.png  the newest image (Metal), JPEG, at most one a second and
 //                    only while the page is open
 //   GET /status      {"frame", "count", "flips", "fps", "press", "dropped", "sound",
-//                     "running", "ended", "idle" (seconds since the last image)}
+//                     "running", "ended", "idle" (seconds since the last image),
+//                     "session" (1, then +1 per restart), "sessionFlips"}
 //   GET /report      the session's report (large: apart from /status)
 //   GET /log         the last 40 lines of the probe's log
 // and one more, to play from the page:
@@ -91,6 +92,7 @@ final class MaxPS4MacProbeServer {
                 "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
                 "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "dropped": probe.droppedCaptures, "sound": probe.sound,
                 "running": health.running, "ended": health.ended, "idle": Int(health.idle),
+                "session": health.session, "sessionFlips": Int(health.sessionFlips),
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
