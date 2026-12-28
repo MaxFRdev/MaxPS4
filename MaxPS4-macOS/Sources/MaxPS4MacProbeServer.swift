@@ -9,6 +9,8 @@ import Network
 //   GET /log         the last 40 lines of the probe's log
 // and one more, to play from the page:
 //   GET /pad?buttons=cross,up&lx=0&ly=128&ms=250  holds them that long
+//       (and stops the automatic presses)
+//   GET /press?on=1|0  starts or stops the automatic presses
 final class MaxPS4MacProbeServer {
     static let shared: MaxPS4MacProbeServer? = MaxPS4MacLaunch.serve.map { MaxPS4MacProbeServer(port: $0) }
 
@@ -78,7 +80,7 @@ final class MaxPS4MacProbeServer {
         case "/status":
             let object: [String: Any] = [
                 "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
-                "flips": Int(state.flips), "fps": (state.fps * 10).rounded() / 10, "report": state.report,
+                "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "report": state.report,
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
@@ -96,6 +98,10 @@ final class MaxPS4MacProbeServer {
             DispatchQueue.main.async { probe.hold(buttons: buttons, lx: lx, ly: ly, seconds: seconds) }
             let text = unknown.isEmpty ? "ok\n" : "inconnus : \(unknown.joined(separator: ", "))\n"
             send(connection, status: unknown.isEmpty ? "200 OK" : "400 Bad Request", type: "text/plain; charset=utf-8", body: Data(text.utf8))
+        case "/press":
+            let on = query["on"] == "1"
+            DispatchQueue.main.async { probe.setPress(on) }
+            send(connection, type: "text/plain; charset=utf-8", body: Data((on ? "activés\n" : "arrêtés\n").utf8))
         default:
             send(connection, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("introuvable\n".utf8))
         }
@@ -141,6 +147,8 @@ final class MaxPS4MacProbeServer {
     for(const [label,name] of keys){const b=document.createElement('button');b.textContent=label;b.onclick=()=>fetch('/pad?buttons='+name+'&ms=250');pad.appendChild(b);}
     const sticks=[['Avancer',128,0],['Reculer',128,255],['Gauche',0,128],['Droite',255,128]];
     for(const [label,lx,ly] of sticks){const b=document.createElement('button');b.textContent=label+' 1 s';b.onclick=()=>fetch('/pad?lx='+lx+'&ly='+ly+'&ms=1000');pad.appendChild(b);}
+    const auto=document.createElement('button');auto.id='auto';pad.appendChild(auto);
+    auto.onclick=()=>fetch('/press?on='+(auto.dataset.on==='1'?'0':'1')).then(tick1);
     const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
     document.addEventListener('keydown',e=>{const n=keymap[e.key];if(n){e.preventDefault();fetch('/pad?buttons='+n+'&ms=200');}});
     let shown=-2;
@@ -149,12 +157,14 @@ final class MaxPS4MacProbeServer {
         const s=await (await fetch('/status')).json();
         document.getElementById('info').textContent='Image '+s.frame+' · '+s.count+' images enregistrées · '+s.flips+' présentées · '+s.fps+' images/s · '+new Date().toLocaleTimeString();
         document.getElementById('report').textContent=s.report;
+        auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');
         if(s.frame!==shown&&s.frame>=0){shown=s.frame;document.getElementById('img').src='/latest.png?'+s.frame;}
         const log=document.getElementById('log');const t=await (await fetch('/log')).text();
         if(log.textContent!==t){log.textContent=t;log.scrollTop=log.scrollHeight;}
       }catch(e){document.getElementById('info').textContent='sonde arrêtée ('+new Date().toLocaleTimeString()+')';}
       setTimeout(tick,1000);
     }
+    async function tick1(){try{const s=await (await fetch('/status')).json();auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');}catch(e){}}
     tick();
     </script></body></html>
     """

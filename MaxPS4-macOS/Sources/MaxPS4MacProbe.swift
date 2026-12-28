@@ -20,7 +20,9 @@ final class MaxPS4MacProbe {
     }
 
     let directory: URL
-    let press: Bool
+    // Automatic presses: on with --press, off at the first press from the
+    // live page (in a mission they paused the game with options), or by /press.
+    private(set) var press: Bool
     // Main thread only.
     private(set) var flips: UInt64 = 0
     private var saved = 0
@@ -30,7 +32,16 @@ final class MaxPS4MacProbe {
     // Buttons and left stick held from the live page (main thread).
     private var manual: [(buttons: UInt32, until: Double)] = []
     private var manualStick: (lx: UInt8, ly: UInt8, until: Double)?
+    func setPress(_ on: Bool) {
+        guard press != on else { return }
+        press = on
+        Self.log("sonde Metal : appuis automatiques \(on ? "activés" : "arrêtés")")
+        lock.lock(); pressShared = on; lock.unlock()
+    }
+    private var pressShared = false
+    var pressing: Bool { lock.lock(); defer { lock.unlock() }; return pressShared }
     func hold(buttons: UInt32, lx: UInt8?, ly: UInt8?, seconds: Double) {
+        setPress(false)
         let until = ProcessInfo.processInfo.systemUptime + seconds
         if buttons != 0 { manual.append((buttons, until)) }
         if lx != nil || ly != nil { manualStick = (lx ?? 128, ly ?? 128, until) }
@@ -57,7 +68,7 @@ final class MaxPS4MacProbe {
     private let writer = DispatchQueue(label: "com.enermaxfr.maxps4.probe", qos: .utility)
 
     init(directory: URL, press: Bool) {
-        self.directory = directory; self.press = press
+        self.directory = directory; self.press = press; self.pressShared = press
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         // Not Self.log: `shared` is still being initialized here.
         let line = "sonde Metal : images dans \(directory.path)\(press ? ", appuis automatiques" : "")"
