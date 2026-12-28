@@ -32,6 +32,11 @@ final class MaxPS4MacProbe {
     private var busySince = 0.0
     private var dropped = 0
     private var droppedShared = 0
+    // Mirrors MaxPS4GameAudio.muted for the server thread.
+    var sound: Bool {
+        if Thread.isMainThread { return !MaxPS4GameAudio.muted }
+        return DispatchQueue.main.sync { !MaxPS4GameAudio.muted }
+    }
     var droppedCaptures: Int { lock.lock(); defer { lock.unlock() }; return droppedShared }
     // Buttons and left stick held from the live page (main thread).
     private var manual: [(buttons: UInt32, until: Double)] = []

@@ -43,6 +43,10 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         MaxPS4Reports.recoverClosures()
         if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
         _ = MaxPS4MacProbe.shared
+        // The probe plays silently unless --sound; its page toggles the sound.
+        if MaxPS4MacLaunch.serve != nil || MaxPS4MacLaunch.frames != nil {
+            MaxPS4GameAudio.muted = !CommandLine.arguments.contains("--sound")
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in self?.ensureGameWindow() }
         // Once the game window exists and the game started (hidden, it goes on).
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in self?.hideWindows() }

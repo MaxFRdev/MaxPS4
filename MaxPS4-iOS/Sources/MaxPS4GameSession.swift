@@ -19,6 +19,11 @@ final class MaxPS4GameAudio: @unchecked Sendable {
     }
     private let tap = Tap()
     private let output = AVAudioEngine()
+    // Sound off without stopping the game's audio (it keeps being read, so the
+    // game never waits): the Mac probe starts muted and its page toggles it.
+    // Main thread.
+    static var muted = false { didSet { current?.output.mainMixerNode.outputVolume = muted ? 0 : 1 } }
+    private static weak var current: MaxPS4GameAudio?
     // Nil on success, otherwise why playback could not start.
     func start(_ engine: OpaquePointer) -> String? {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return "format 48 kHz refusé" }
@@ -40,6 +45,11 @@ final class MaxPS4GameAudio: @unchecked Sendable {
         }
         output.attach(node)
         output.connect(node, to: output.mainMixerNode, format: format)
+        output.mainMixerNode.outputVolume = Self.muted ? 0 : 1
+        DispatchQueue.main.async { [weak self] in
+            MaxPS4GameAudio.current = self
+            self?.output.mainMixerNode.outputVolume = MaxPS4GameAudio.muted ? 0 : 1
+        }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()

@@ -13,6 +13,7 @@ import AppKit
 //   GET /pad?buttons=cross,up&lx=0&ly=128&ms=250  holds them that long
 //       (and stops the automatic presses)
 //   GET /press?on=1|0  starts or stops the automatic presses
+//   GET /sound?on=1|0  sound on or off (off at start)
 //   GET /quit          quits MaxPS4 (the app has no window or Dock icon with --serve)
 final class MaxPS4MacProbeServer {
     static let shared: MaxPS4MacProbeServer? = MaxPS4MacLaunch.serve.map { MaxPS4MacProbeServer(port: $0) }
@@ -83,10 +84,14 @@ final class MaxPS4MacProbeServer {
         case "/status":
             let object: [String: Any] = [
                 "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
-                "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "dropped": probe.droppedCaptures,
+                "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "dropped": probe.droppedCaptures, "sound": probe.sound,
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
+        case "/sound":
+            let on = query["on"] == "1"
+            DispatchQueue.main.async { MaxPS4GameAudio.muted = !on }
+            send(connection, type: "text/plain; charset=utf-8", body: Data((on ? "son activé\n" : "son coupé\n").utf8))
         case "/quit":
             send(connection, type: "text/plain; charset=utf-8", body: Data("arrêt de MaxPS4\n".utf8))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -160,6 +165,8 @@ final class MaxPS4MacProbeServer {
     for(const [label,lx,ly] of sticks){const b=document.createElement('button');b.textContent=label+' 1 s';b.onclick=()=>fetch('/pad?lx='+lx+'&ly='+ly+'&ms=1000');pad.appendChild(b);}
     const auto=document.createElement('button');auto.id='auto';pad.appendChild(auto);
     auto.onclick=()=>fetch('/press?on='+(auto.dataset.on==='1'?'0':'1')).then(tick1);
+    const sound=document.createElement('button');pad.appendChild(sound);
+    sound.onclick=()=>fetch('/sound?on='+(sound.dataset.on==='1'?'0':'1')).then(tick1);
     const stop=document.createElement('button');stop.textContent='Arrêter MaxPS4';stop.style.background='#622';
     stop.onclick=()=>{if(confirm('Arrêter MaxPS4 ?'))fetch('/quit');};pad.appendChild(stop);
     const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
@@ -174,13 +181,14 @@ final class MaxPS4MacProbeServer {
         if(ticks++%5===0)reportText=await (await fetch('/report')).text();
         document.getElementById('report').textContent=(hidden?'⚠ La présentation est à 0 images/s : la fenêtre MaxPS4 est masquée (normal en arrière-plan, la page continue).\\n':'')+reportText;
         auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');
+        sound.dataset.on=s.sound?'1':'0';sound.textContent='Son : '+(s.sound?'oui':'non');
         if(s.frame!==shown&&s.frame>=0){shown=s.frame;document.getElementById('img').src='/latest.png?'+s.frame;}
         const log=document.getElementById('log');const t=await (await fetch('/log')).text();
         if(log.textContent!==t){log.textContent=t;log.scrollTop=log.scrollHeight;}
       }catch(e){document.getElementById('info').textContent='sonde arrêtée ('+new Date().toLocaleTimeString()+')';}
       setTimeout(tick,1000);
     }
-    async function tick1(){try{const s=await (await fetch('/status')).json();auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');}catch(e){}}
+    async function tick1(){try{const s=await (await fetch('/status')).json();auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');sound.dataset.on=s.sound?'1':'0';sound.textContent='Son : '+(s.sound?'oui':'non');}catch(e){}}
     tick();
     </script></body></html>
     """
