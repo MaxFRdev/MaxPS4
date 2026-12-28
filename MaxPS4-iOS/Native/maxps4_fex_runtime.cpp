@@ -68,6 +68,9 @@
 #include <sys/ucontext.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
+#if !TARGET_OS_IPHONE
+#include <mach/mach_vm.h>
+#endif
 #if __has_feature(ptrauth_calls)
 #include <ptrauth.h>
 #endif
@@ -836,6 +839,32 @@ public:
     bool in_dispatcher(uint64_t pc) const { return pc >= config.DispatcherBegin && pc < config.DispatcherEnd; }
     bool in_jit(uint64_t pc) const { return context->IsAddressInCodeBuffer(thread, pc); }
     uint64_t guest_rip(uint64_t pc) const { return context->RestoreRIPFromHostPC(thread, pc); }
+    // macOS: FEX's code buffers are per-thread views of one shared cache.
+    // When a thread fills the buffer it moves to a new one, and the shared
+    // lookup cache sends threads still on the old buffer into blocks of the
+    // new one, which their own IsAddressInCodeBuffer does not know: an
+    // unaligned guest access there was treated as a host crash (Sleeping
+    // Dogs on a Mac, 4 s in). Any MAP_JIT memory is FEX code here: only JIT
+    // memory can be written and executed (system images are never writable).
+    // mach_vm_region is a plain Mach call, safe in a signal handler.
+    static bool in_jit_memory(uint64_t pc) {
+#if defined(__APPLE__) && !TARGET_OS_IPHONE
+        mach_vm_address_t address = pc;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region {};
+        mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object = MACH_PORT_NULL;
+        if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                           reinterpret_cast<vm_region_info_t>(&region), &count, &object) != KERN_SUCCESS) return false;
+        if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+        return address <= pc && pc - address < size
+            && (region.protection & VM_PROT_EXECUTE)
+            && (region.max_protection & (VM_PROT_WRITE | VM_PROT_EXECUTE)) == (VM_PROT_WRITE | VM_PROT_EXECUTE);
+#else
+        (void)pc;
+        return false;
+#endif
+    }
 private:
     struct AlignmentAccess { uint64_t address; size_t bytes; uint32_t permissions; };
     // Operand forms recognized by the pinned FEX unaligned handler. Include
@@ -934,7 +963,7 @@ private:
             // operations can raise BUS_ADRALN for otherwise valid guest memory.
             // This frontend must route those faults to FEX before containing
             // actual guest faults, as the upstream Linux signal frontend does.
-            if (number == SIGBUS && info->si_code == BUS_ADRALN && in_jit) {
+            if (number == SIGBUS && info->si_code == BUS_ADRALN && (in_jit || GuestFaultGuard::in_jit_memory(pc))) {
                 std::array<uint64_t,32> gprs{};
 #if defined(__APPLE__)
                 auto& saved = machine->uc_mcontext->__ss;

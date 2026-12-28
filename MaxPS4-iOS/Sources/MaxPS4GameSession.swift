@@ -19,6 +19,11 @@ final class MaxPS4GameAudio: @unchecked Sendable {
     }
     private let tap = Tap()
     private let output = AVAudioEngine()
+    // Sound off without stopping the game's audio (it keeps being read, so the
+    // game never waits): the Mac probe starts muted and its page toggles it.
+    // Main thread.
+    static var muted = false { didSet { current?.output.mainMixerNode.outputVolume = muted ? 0 : 1 } }
+    private static weak var current: MaxPS4GameAudio?
     // Nil on success, otherwise why playback could not start.
     func start(_ engine: OpaquePointer) -> String? {
         guard let format = AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2) else { return "format 48 kHz refusé" }
@@ -40,6 +45,11 @@ final class MaxPS4GameAudio: @unchecked Sendable {
         }
         output.attach(node)
         output.connect(node, to: output.mainMixerNode, format: format)
+        output.mainMixerNode.outputVolume = Self.muted ? 0 : 1
+        DispatchQueue.main.async { [weak self] in
+            MaxPS4GameAudio.current = self
+            self?.output.mainMixerNode.outputVolume = MaxPS4GameAudio.muted ? 0 : 1
+        }
         do {
             #if os(iOS)
             let session = AVAudioSession.sharedInstance()
@@ -320,11 +330,16 @@ final class MaxPS4GameSource: @unchecked Sendable {
                 task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
             }
         }
+#if os(iOS)
         let available = MaxPS4Entitlements.availableMemory() / 1_048_576
-        guard result == KERN_SUCCESS else { return "Mémoire de l'app : encore \(available) Mio avant la limite d'iOS\n" }
+        let limit = " · encore \(available) Mio avant la limite d'iOS"
+#else
+        let limit = "" // macOS sets no such limit.
+#endif
+        guard result == KERN_SUCCESS else { return "Mémoire de l'app : inconnue\(limit)\n" }
         let footprint = UInt64(info.phys_footprint) / 1_048_576
         let peak = UInt64(max(info.ledger_phys_footprint_peak, 0)) / 1_048_576
-        return "Mémoire de l'app : \(footprint) Mio (au plus \(peak) Mio) · encore \(available) Mio avant la limite d'iOS\n"
+        return "Mémoire de l'app : \(footprint) Mio (au plus \(peak) Mio)\(limit)\n"
     }
     private func audioStatus(_ engine: OpaquePointer) -> String {
         if let audioFailure { return "Audio : sortie iOS indisponible (\(audioFailure))" }
@@ -817,7 +832,7 @@ final class MaxPS4GameSource: @unchecked Sendable {
     // Fichiers › MaxPS4 › Captures, to replay away from the device.
     func startCapture(game: URL) -> URL? {
         guard let worker else { return nil }
-        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let folder = MaxPS4Storage.documents
             .appendingPathComponent("Captures", isDirectory: true)
         try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let stamp = DateFormatter(); stamp.dateFormat = "yyyyMMdd-HHmmss"; stamp.locale = Locale(identifier: "en_US_POSIX")

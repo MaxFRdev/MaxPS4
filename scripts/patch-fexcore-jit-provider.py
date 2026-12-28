@@ -59,6 +59,9 @@ EXTRA = {
         ('  static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;',
          '''#if defined(__APPLE__) && TARGET_OS_IPHONE
   static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 512;
+#elif defined(__APPLE__)
+  // MaxPS4 macOS: the largest buffer at once, never a growth step.
+  static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
 #else
   static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
 #endif'''),

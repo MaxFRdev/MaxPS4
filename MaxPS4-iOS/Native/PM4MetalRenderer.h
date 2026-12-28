@@ -25,6 +25,7 @@
 // make (alignment, partial range), keeps the buffer path.
 #ifdef __OBJC__
 #import <Metal/Metal.h>
+#include <TargetConditionals.h>
 #include "PM4CompilePriority.hpp"
 #include "PM4DrawCollector.hpp"
 #include "PM4ResourceScan.hpp"
@@ -54,7 +55,13 @@ public:
                      std::function<std::int32_t(std::uint64_t, const void*, std::size_t, std::uint64_t*)> writeGuest = {})
         : device_(device), code_(code), guest_(guest), guestBase_(guestBase),
           scanMemory_{code.read, [](std::uint64_t, const void*, std::size_t) { return true; }},
-          scanner_(scanMemory_, nativeTextures), native_(nativeTextures), writeGuest_(std::move(writeGuest)) {}
+          scanner_(scanMemory_, nativeTextures), native_(nativeTextures), writeGuest_(std::move(writeGuest)) {
+#if TARGET_OS_OSX
+        // A Mac's compiler service can run many compiles at once, but only
+        // up to a few by default; the limits below count on more.
+        if (@available(macOS 13.3, *)) device.shouldMaximizeConcurrentCompilation = YES;
+#endif
+    }
     // Encodes one draw as a render pass into `commands`. False with `error`
     // set (and nothing encoded) when the draw cannot be expressed.
     bool encode(const PM4Draw& draw, id<MTLCommandBuffer> commands);
@@ -489,7 +496,14 @@ private:
         // Pipeline creations stay outside it (counted in pipelinesRunning).
         // Six since compiles go through launchQueue: CoD's next report had 467
         // libraries waiting and 70 pipelines, both stages ten at a time in all.
+#if TARGET_OS_OSX
+        // A Mac (Apple M-series, shouldMaximizeConcurrentCompilation) builds
+        // many at once: with the iPhone's limits Sleeping Dogs' city waited
+        // up to 59 s for a pipeline, 437717 draws deferred.
+        static constexpr unsigned compileLimit = 16;
+#else
         static constexpr unsigned compileLimit = 6;
+#endif
         unsigned compilesRunning = 0, pipelinesRunning = 0;
         std::deque<Queued> compileQueue;
         unsigned libraryPriorityStarts = 0;
@@ -498,7 +512,11 @@ private:
         // waiting for creation first (its libraries are done: its draws appear
         // once it is made), then to a library. CoD's mission had 163 pipelines
         // waiting behind four creations while six library compiles went on.
+#if TARGET_OS_OSX
+        static constexpr unsigned jobLimit = 28;
+#else
         static constexpr unsigned jobLimit = 10;
+#endif
         // Every compile and pipeline creation is asked from this queue, at
         // user-initiated QoS: Metal's compiler service works at the asking
         // thread's priority, and the asks came from the game's submission
@@ -540,7 +558,11 @@ private:
         // and the slowest took 70 s (59 built in a session, 756 waiting);
         // sharing the library limit starved them (38 built).
         // Six since they come first (jobLimit): four left a slow one (32 s) holding a quarter of them.
+#if TARGET_OS_OSX
+        static constexpr unsigned pipelineLimit = 12;
+#else
         static constexpr unsigned pipelineLimit = 6;
+#endif
         static constexpr bool kUseBinaryArchive = false; // see openArchive
         std::deque<Queued> pipelineQueue;
         unsigned pipelinePriorityStarts = 0;

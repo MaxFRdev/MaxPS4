@@ -27,11 +27,20 @@ if [[ "${3:-}" == --runtime || "${3:-}" == --host-runtime ]]; then
   RUNTIME=ON
   TARGETS+=(MaxPS4FEXRuntime maxps4-fex-runtime-test maxps4-ps4-linked-test)
 fi
+# The Mac app's runtime (scripts/build-maxps4-mac.sh): the same optimized
+# build as the IPA's, for macOS and tuned for Apple M1 and later, without
+# the host tests (the --host-runtime build runs them).
+if [[ "${3:-}" == --mac-app ]]; then
+  RUNTIME=ON
+  TARGETS+=(MaxPS4FEXRuntime)
+  BUILD_TYPE=RelWithDebInfo
+  TUNE_CPU=apple-m1
+fi
 if [[ "${3:-}" == --runtime ]]; then
   BUILD_TYPE=RelWithDebInfo
   TUNE_CPU=apple-a12
 fi
-if [[ "${3:-}" == --host-runtime ]]; then
+if [[ "${3:-}" == --host-runtime || "${3:-}" == --mac-app ]]; then
   SDK=$(xcrun --sdk macosx --show-sdk-path)
   SYSTEM=Darwin
   DEPLOYMENT=15.0
@@ -47,6 +56,7 @@ python3 -B "$ROOT/scripts/patch-fexcore-reuse-unlock.py" "$FEX"
 python3 -B "$ROOT/scripts/patch-fexcore-wpmutex-wake.py" "$FEX"
 python3 -B "$ROOT/MaxPS4-iOS/Tests/FEXMemCpyMOPSPatchTest.py" "$FEX"
 python3 -B "$ROOT/scripts/patch-fexcore-memcpy-mops-overlap.py" "$FEX"
+python3 -B "$ROOT/scripts/patch-fexcore-jit-write-nesting.py" "$FEX"
 # Patch only the disposable dependency checkout. No replacement symbols are defined.
 python3 - "$FEX" <<'PY'
 from pathlib import Path
@@ -134,7 +144,7 @@ if [[ "$RUNTIME" == ON ]]; then
     echo 'Native engine contains unresolved runtime symbols' >&2
     exit 1
   fi
-  if [[ "$SYSTEM" == Darwin ]]; then
+  if [[ "${3:-}" == --host-runtime ]]; then
     python3 "$ROOT/scripts/run-bounded.py" 60 "$OUT/ps4-linked-tests.txt" "$OUT/Bin/maxps4-ps4-linked-test"
     python3 "$ROOT/scripts/run-bounded.py" 10 "$OUT/fixture-export.txt" "$OUT/Bin/maxps4-ps4-linked-test" \
       "$OUT/ps4-libkernel-demo.elf" "$OUT/ps4-libkernel-combined.elf"
