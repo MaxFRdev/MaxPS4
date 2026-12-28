@@ -81,7 +81,16 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
               let page = URL(string: "http://127.0.0.1:\(port)/") else { return true }
         FileHandle.standardError.write(Data("MaxPS4: opened again while serving, showing the live page\n".utf8))
         NSWorkspace.shared.open(page)
+        hideWindows()
         return false
+    }
+    // ⌘Q or a Quit Apple event while the probe runs hidden: the live page's
+    // Arrêter button quits it (MaxPS4MacQuit), not a stray shortcut.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard background else { return .terminateNow }
+        FileHandle.standardError.write(Data("MaxPS4: quit refused while serving, use the live page's Arrêter button\n".utf8))
+        hideWindows()
+        return .terminateCancel
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { !background }
 }
