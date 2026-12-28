@@ -30,6 +30,10 @@ final class MaxPS4MacProbe {
     private var queue: MTLCommandQueue?
     private var liveAt = -Double.infinity
     private var busySince = 0.0
+    private var pageSeenShared = -Double.infinity
+    private var pageSeen: Double { lock.lock(); defer { lock.unlock() }; return pageSeenShared }
+    // The live page asked for something (server thread).
+    func pageAsked() { lock.lock(); pageSeenShared = ProcessInfo.processInfo.systemUptime; lock.unlock() }
     private var dropped = 0
     private var droppedShared = 0
     // Mirrors MaxPS4GameAudio.muted for the server thread.
@@ -119,7 +123,8 @@ final class MaxPS4MacProbe {
         let now = ProcessInfo.processInfo.systemUptime
         let keep = (flip < 30 || flip % 30 == 0) && saved < 400
         // The live page shows the newest image, once a second at most.
-        let live = MaxPS4MacProbeServer.shared != nil && now - liveAt >= 1
+        // Only while the page is open (asked within 5 s): encoding took a core.
+        let live = MaxPS4MacProbeServer.shared != nil && now - liveAt >= 1 && now - pageSeen < 5
         // A capture that never completes (seen while the window was covered)
         // must not stop the next ones.
         if busy, now - busySince > 2 {
@@ -175,8 +180,9 @@ final class MaxPS4MacProbe {
                                   decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
         if live {
             let data = NSMutableData()
-            if let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, image, nil)
+            // JPEG: PNG's filters kept a core busy (png_write_find_filter).
+            if let destination = CGImageDestinationCreateWithData(data, UTType.jpeg.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(destination, image, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
                 if CGImageDestinationFinalize(destination) {
                     lock.lock(); latest = (flip, data as Data); lock.unlock()
                 }

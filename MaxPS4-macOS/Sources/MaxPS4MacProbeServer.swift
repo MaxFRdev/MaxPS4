@@ -5,7 +5,8 @@ import AppKit
 // The boot probe's live page, served by the Mac app itself on 127.0.0.1 with
 // `--serve <port>` (8765 like the Linux probe's live.py). Same routes:
 //   GET /            the page
-//   GET /latest.png  the newest image shown (Metal), at most one a second
+//   GET /latest.png  the newest image (Metal), JPEG, at most one a second and
+//                    only while the page is open
 //   GET /status      {"frame", "count", "flips", "fps", "press", "dropped"}
 //   GET /report      the session's report (large: apart from /status)
 //   GET /log         the last 40 lines of the probe's log
@@ -72,12 +73,13 @@ final class MaxPS4MacProbeServer {
         let path = components?.path ?? "/"
         let query = Dictionary((components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
         let state = probe.snapshot()
+        probe.pageAsked()
         switch path {
         case "/":
             send(connection, type: "text/html; charset=utf-8", body: Data(Self.page.utf8))
-        case "/latest.png":
+        case "/latest.png", "/latest.jpg": // JPEG under both names (live.py's route kept)
             if let latest = state.latest {
-                send(connection, type: "image/png", body: latest.png)
+                send(connection, type: "image/jpeg", body: latest.png)
             } else {
                 send(connection, status: "404 Not Found", type: "text/plain; charset=utf-8", body: Data("pas encore d'image\n".utf8))
             }
