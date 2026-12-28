@@ -96,7 +96,7 @@ final class MaxPS4MacProbeServer {
             send(connection, type: "text/plain; charset=utf-8", body: Data("arrêt de MaxPS4\n".utf8))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 MaxPS4MacProbe.log("sonde Metal : arrêt demandé depuis la page")
-                NSApp.terminate(nil)
+                MaxPS4MacQuit.now(reason: "quit from the live page")
             }
         case "/report":
             send(connection, type: "text/plain; charset=utf-8", body: Data(state.report.utf8))

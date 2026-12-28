@@ -107,6 +107,9 @@ struct MaxPS4MacGameView: View {
             let state = input.state()
             session.input(MaxPS4MacProbe.shared?.pad(state) ?? state)
         }
+        .onReceive(NotificationCenter.default.publisher(for: MaxPS4MacQuit.notification)) { _ in
+            input.stop(); session.stop()
+        }
         .onReceive(probeReport) { _ in
             guard MaxPS4MacProbe.shared != nil, session.running else { return }
             MaxPS4MacProbe.shared?.update(report: session.report)

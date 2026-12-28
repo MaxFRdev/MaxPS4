@@ -54,8 +54,7 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         if let seconds = MaxPS4MacLaunch.quitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
                 if let probe = MaxPS4MacProbe.shared { MaxPS4MacProbe.log("\(probe.flips) image(s) présentée(s)") }
-                FileHandle.standardError.write(Data("MaxPS4: --quit-after \(Int(seconds)) s reached, quitting\n".utf8))
-                NSApp.terminate(nil)
+                MaxPS4MacQuit.now(reason: "--quit-after \(Int(seconds)) s reached")
             }
         }
     }
@@ -82,6 +81,26 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
 // game at once and quits after that many seconds (the live report stays in
 // ~/Documents/MaxPS4/Rapports). --frames <directory> and --press make it the
 // boot probe with Metal (MaxPS4MacProbe.swift).
+// Quits once the game's threads are stopped: terminating while they still
+// run made the C++ runtime abort in its static destructors ("mutex lock
+// failed"). The game view stops its session on this notification; the
+// close runs on the engine's serial queue, so a block queued after it marks
+// the end. 5 s at most.
+enum MaxPS4MacQuit {
+    static let notification = Notification.Name("MaxPS4MacQuit")
+    static func now(reason: String) {
+        FileHandle.standardError.write(Data("MaxPS4: \(reason), stopping the game then quitting\n".utf8))
+        NotificationCenter.default.post(name: notification, object: nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            MaxPS4FEXMetalExecution.queue.async { DispatchQueue.main.async { NSApp.terminate(nil) } }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+            FileHandle.standardError.write(Data("MaxPS4: the game did not stop within 5 s, leaving\n".utf8))
+            _exit(0)
+        }
+    }
+}
+
 enum MaxPS4MacLaunch {
     static func value(after flag: String) -> String? {
         let arguments = CommandLine.arguments
