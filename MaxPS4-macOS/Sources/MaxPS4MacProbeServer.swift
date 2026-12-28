@@ -151,12 +151,14 @@ final class MaxPS4MacProbeServer {
     auto.onclick=()=>fetch('/press?on='+(auto.dataset.on==='1'?'0':'1')).then(tick1);
     const keymap={Enter:'cross',' ':'cross',Backspace:'circle',f:'square',r:'triangle',Tab:'options',ArrowUp:'up',ArrowDown:'down',ArrowLeft:'left',ArrowRight:'right'};
     document.addEventListener('keydown',e=>{const n=keymap[e.key];if(n){e.preventDefault();fetch('/pad?buttons='+n+'&ms=200');}});
-    let shown=-2;
+    let shown=-2, lastFlips=-1;
     async function tick(){
       try{
         const s=await (await fetch('/status')).json();
         document.getElementById('info').textContent='Image '+s.frame+' · '+s.count+' images enregistrées · '+s.flips+' présentées · '+s.fps+' images/s · '+new Date().toLocaleTimeString();
-        document.getElementById('report').textContent=s.report;
+        // Images keep arriving but none is shown: the window is hidden or covered.
+        const hidden=lastFlips>=0&&s.flips>lastFlips&&s.fps===0;lastFlips=s.flips;
+        document.getElementById('report').textContent=(hidden?'⚠ Fenêtre MaxPS4 masquée ou recouverte : le jeu tourne, mais macOS ne la montre plus. Ramène-la au premier plan.\\n':'')+s.report;
         auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');
         if(s.frame!==shown&&s.frame>=0){shown=s.frame;document.getElementById('img').src='/latest.png?'+s.frame;}
         const log=document.getElementById('log');const t=await (await fetch('/log')).text();

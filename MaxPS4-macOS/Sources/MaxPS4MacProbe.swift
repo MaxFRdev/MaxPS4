@@ -173,7 +173,10 @@ final class MaxPS4MacProbe {
             CGImageDestinationAddImage(destination, image, nil)
             ok = CGImageDestinationFinalize(destination)
         }
-        if ok { lock.lock(); savedCount += 1; lock.unlock() }
+        if ok {
+            lock.lock(); savedCount += 1; let count = savedCount; lock.unlock()
+            if count == 400 { Self.log("sonde Metal : 400 images enregistrées, les suivantes ne sont plus que sur la page en direct") }
+        }
         Self.log("flip \(flip) : \(width)x\(height) Metal -> \(name)\(ok ? "" : " (échec)")")
         return ok ? url : nil
     }
