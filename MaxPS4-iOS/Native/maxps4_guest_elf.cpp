@@ -94,10 +94,23 @@ void GuestELF::clear() {
     blockers = 0;
     regions.clear();
     by_address.clear();
+    covered.clear();
 }
 void GuestELF::index_regions() {
     by_address.clear();
+    covered.clear();
     if (regions.size() > UINT32_MAX) return;
+    for (const auto& s : regions) {
+        if (!s.memory_size) continue;
+        covered.push_back({s.address, s.memory_size > UINT64_MAX - s.address ? UINT64_MAX : s.address + s.memory_size});
+    }
+    std::sort(covered.begin(), covered.end());
+    size_t kept = 0;
+    for (const auto& span : covered) {
+        if (kept && span.first <= covered[kept - 1].second) covered[kept - 1].second = std::max(covered[kept - 1].second, span.second);
+        else covered[kept++] = span;
+    }
+    covered.resize(kept);
     std::vector<uint32_t> order(regions.size());
     for (size_t i = 0; i < order.size(); ++i) order[i] = static_cast<uint32_t>(i);
     std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) { return regions[a].address < regions[b].address; });
@@ -110,6 +123,12 @@ void GuestELF::index_regions() {
 }
 const uint8_t* GuestELF::translate(uint64_t address, size_t length, uint32_t permissions) const {
     if (!arena) return nullptr;
+    if (!regions.empty() && (!covered.empty() || !by_address.empty())) {
+        // Outside every region (the GPU's reads of the game's heap): refused without trying each.
+        const auto after = std::upper_bound(covered.begin(), covered.end(), address,
+                                            [](uint64_t a, const std::pair<uint64_t, uint64_t>& span) { return a < span.first; });
+        if (after == covered.begin() || address >= (after - 1)->second) return nullptr;
+    }
     if (!by_address.empty() && by_address.size() == regions.size()) {
         // The last region starting at or below the address is the only one that can hold it.
         const auto after = std::upper_bound(by_address.begin(), by_address.end(), address,

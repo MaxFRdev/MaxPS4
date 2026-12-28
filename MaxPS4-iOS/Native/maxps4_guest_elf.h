@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+#include <utility>
 #include "OrbisLinker.hpp"
 
 namespace maxps4 {
@@ -204,6 +205,9 @@ private:
     // looks one up instead of trying each (the GPU's reads, outside every
     // region, went through all of them: 10% of the submission thread).
     std::vector<uint32_t> by_address;
+    // The union of the regions, merged and sorted: an address outside it is
+    // refused at once, overlapping regions or not.
+    std::vector<std::pair<uint64_t, uint64_t>> covered;
     void index_regions();
     void* arena = nullptr;
     size_t arena_size = 0;
