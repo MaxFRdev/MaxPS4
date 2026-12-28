@@ -2341,6 +2341,20 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (batching_) pass.visibilityResultBuffer = visibility_;
     encoder = [commands renderCommandEncoderWithDescriptor:pass];
     if (!encoder) return fail("render encoder");
+    // MAXPS4_LABEL_PASSES (diagnostic) : chaque passe porte sa cible, sa taille, ses formats et le premier PS
+    // (lisible dans une trace Metal System Trace ou une capture Xcode).
+    static const bool labelPasses = std::getenv("MAXPS4_LABEL_PASSES") != nullptr;
+    if (labelPasses) {
+        unsigned extra = 0;
+        for (const auto* m : more) extra += m != nullptr;
+        char label[192];
+        std::snprintf(label, sizeof label, "cible 0x%llx %ux%u fmt %u+%u MRT%s%s z 0x%llx %ux%u PS 0x%llx", (unsigned long long)(d.colour ? d.target : 0),
+                      d.colour ? d.pitch : 0u, d.colour ? d.height : 0u, unsigned(format), extra,
+                      pass.colorAttachments[0].loadAction == MTLLoadActionLoad ? " charge" : "", depth ? "" : " sans z",
+                      (unsigned long long)d.depthTarget, depth ? unsigned(depth->texture.width) : 0u, depth ? unsigned(depth->texture.height) : 0u,
+                      (unsigned long long)d.ps);
+        encoder.label = [NSString stringWithUTF8String:label];
+    }
     if (computeFence_ && fencedCommands_ == commands) [encoder waitForFence:computeFence_ beforeStages:MTLRenderStageVertex];
     target.fresh = false;
     for (auto* extra : more) if (extra) extra->fresh = false;
