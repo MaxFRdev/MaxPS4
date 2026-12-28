@@ -1943,7 +1943,11 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // Depth and stencil load separately: a clear of one keeps the other.
         if (d.depthClear) depthClearTo_[d.depthTarget] = d.depthClearValue;
         if (d.stencilClear) stencilClearTo_[d.depthTarget] = d.stencilClearValue;
-        ++depthVersion_[d.depthTarget];
+        // The version tells the R32Float copies (copyDepth) the depth changed:
+        // a stencil clear alone does not (Sleeping Dogs clears and marks the
+        // stencil for each light, and each light copied the depth again, a
+        // render pass of its own between the mark and the light).
+        if (d.depthClear) ++depthVersion_[d.depthTarget];
         return true;
     }
     traceExit.stage = "programme présent";
@@ -2299,7 +2303,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     Target* depth = nullptr;
     traceExit.stage = "cibles couleur";
     if (d.depthTarget && !(depth = depthTexture(d, commands))) return false;
-    if (depth && (d.depthWrite || d.depthClear || d.stencilClear)) ++depthVersion_[d.depthTarget];
+    if (depth && (d.depthWrite || d.depthClear)) ++depthVersion_[d.depthTarget]; // stencil alone: see the embedded clears
     id<MTLTexture> depthView = depth ? depth->texture : nil;
     if (encoder_ && (commands_ != commands || attachment_ != target.texture || depthAttachment_ != depthView || !sameMore)) {
         ++passEnds[commands_ != commands ? 6 : attachment_ != target.texture ? 7 : depthAttachment_ != depthView ? 8 : 9];
