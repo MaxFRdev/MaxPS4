@@ -29,6 +29,7 @@ final class MaxPS4MacProbe {
     private var busy = false
     private var queue: MTLCommandQueue?
     private var liveAt = -Double.infinity
+    private var busySince = 0.0
     // Buttons and left stick held from the live page (main thread).
     private var manual: [(buttons: UInt32, until: Double)] = []
     private var manualStick: (lx: UInt8, ly: UInt8, until: Double)?
@@ -111,8 +112,15 @@ final class MaxPS4MacProbe {
         let keep = (flip < 30 || flip % 30 == 0) && saved < 400
         // The live page shows the newest image, once a second at most.
         let live = MaxPS4MacProbeServer.shared != nil && now - liveAt >= 1
+        // A capture that never completes (seen while the window was covered)
+        // must not stop the next ones.
+        if busy, now - busySince > 2 {
+            busy = false
+            Self.log("sonde Metal : capture sans réponse depuis 2 s, abandonnée")
+        }
         guard keep || live, !busy else { return }
         if live { liveAt = now }
+        busySince = now
         let width = texture.width, height = texture.height, row = width * 4
         let format = texture.pixelFormat
         guard [.bgra8Unorm, .bgra8Unorm_srgb, .rgba8Unorm, .rgba8Unorm_srgb].contains(format) else {

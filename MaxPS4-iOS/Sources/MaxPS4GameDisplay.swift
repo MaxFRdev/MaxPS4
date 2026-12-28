@@ -35,8 +35,8 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
     var failed: (String) -> Void
     // New game images shown per second, once per second (the on-screen counter).
     var fps: (Double) -> Void = { _ in }
-    // Each new game image as it is shown, with the event its copy signals
-    // (the Mac app's boot-probe mode saves some of them).
+    // Each new game image once copied, with the event its copy signals,
+    // shown or not (the Mac app's boot-probe mode saves some of them).
     var presentedFrame: ((MTLTexture, MTLSharedEvent?, UInt64) -> Void)?
     init(device: MTLDevice, report: @escaping (String) -> Void, failed: @escaping (String) -> Void) throws {
         guard let queue = device.makeCommandQueue() else { throw NSError(domain: "MaxPS4.Game", code: -12) }
@@ -57,11 +57,43 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
         presentationRate = 0; presentationP95 = nil
     }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { needsRedraw = true }
+    private var lastDraw = -Double.infinity
+    // Mac: macOS stops calling draw(in:) for a hidden or covered window, and
+    // with it the copies and vblanks the game waits for. Called on a timer,
+    // this keeps the game going without the screen once no draw came for
+    // 100 ms, and hands each copy to presentedFrame (the probe's live page).
+    func refreshWithoutScreen(active: Bool) {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard active, let source, now - lastDraw > 0.1 else { return }
+        if let frame = pendingFrame {
+            pendingFrame = nil
+            lastTexture = frame.texture; needsRedraw = true
+        }
+        guard snapshotID == nil else { source.displayRefresh(at: now); return }
+        let id = UUID(); snapshotID = id
+        snapshots.async { [weak self, source] in
+            let result = Result { try source.snapshot() }
+            if case .success(let frame?) = result { source.complete(ticket: frame.info.ticket, presented: true) }
+            source.displayRefresh(at: now)
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.snapshotID == id, self.source === source else { return }
+                self.snapshotID = nil
+                switch result {
+                case .success(let frame?):
+                    self.lastTexture = frame.texture; self.needsRedraw = true
+                    self.presentedFrame?(frame.texture, frame.event, frame.eventValue)
+                case .success(nil): break
+                case .failure(let error): self.failed(error.localizedDescription)
+                }
+            }
+        }
+    }
     // Each flip is copied into an owned texture and handed back to the game at
     // once (completed as presented), so the game never waits for the screen:
     // the next copy starts while this one is shown. Every refresh shows the
     // newest copy; flips the copy loop misses are skipped by VideoOut.
     func draw(in view: MTKView) {
+        lastDraw = ProcessInfo.processInfo.systemUptime
         refreshes += 1
         guard !view.isPaused, view.drawableSize.width > 0, view.drawableSize.height > 0, let source else { return }
         // Acquire the drawable and encode only inside MTKView's draw cycle.
@@ -118,6 +150,9 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
                     // Drawing at once here could wait for a free drawable and
                     // make the main thread miss every other refresh (31 Hz).
                     self.pendingFrame = PendingFrame(texture: frame.texture, event: frame.event, eventValue: frame.eventValue, isNewGameFrame: true)
+                    // As soon as copied, not once shown: a covered Mac window
+                    // still gets draws but its images are never presented.
+                    self.presentedFrame?(frame.texture, frame.event, frame.eventValue)
                 case .failure(let error): self.failed(error.localizedDescription)
                 }
             }
@@ -153,7 +188,6 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
         lastTexture = frame.texture
         needsRedraw = false
         if frame.isNewGameFrame {
-            presentedFrame?(frame.texture, frame.event, frame.eventValue)
             drawable.addPresentedHandler { shown in
                 meter.record(token: token, presentedAt: shown.presentedTime)
             }

@@ -4,6 +4,7 @@ import MetalKit
 
 // The game's MTKView, shown by the shared display (MaxPS4GameDisplay.swift).
 struct MaxPS4MacMetalSurface: NSViewRepresentable {
+    let handle: Handle
     let device: MTLDevice
     let source: MaxPS4GameSource?
     let active: Bool
@@ -11,6 +12,8 @@ struct MaxPS4MacMetalSurface: NSViewRepresentable {
     let report: (String) -> Void
     let failed: (String) -> Void
     let fps: (Double) -> Void
+    // Lets the game view drive the display while the window is hidden.
+    final class Handle { weak var renderer: GameMetalDisplay? }
     final class Coordinator { var renderer: GameMetalDisplay? }
     func makeCoordinator() -> Coordinator { Coordinator() }
     func makeNSView(context: Context) -> MTKView {
@@ -22,6 +25,7 @@ struct MaxPS4MacMetalSurface: NSViewRepresentable {
         do {
             context.coordinator.renderer = try GameMetalDisplay(device: device, report: report, failed: failed)
             view.delegate = context.coordinator.renderer
+            handle.renderer = context.coordinator.renderer
         } catch { DispatchQueue.main.async { failed(error.localizedDescription) } }
         return view
     }
@@ -53,6 +57,8 @@ struct MaxPS4MacGameView: View {
     @StateObject private var session = MaxPS4GameSession()
     @State private var device = MTLCreateSystemDefaultDevice()
     @State private var input = MaxPS4MacInput()
+    @State private var surface = MaxPS4MacMetalSurface.Handle()
+    @State private var activity: NSObjectProtocol?
     @State private var paused = false
     @State private var fps = 0.0
     @State private var showingReport = false
@@ -70,7 +76,7 @@ struct MaxPS4MacGameView: View {
         ZStack {
             Color.black
             if let device {
-                MaxPS4MacMetalSurface(device: device, source: session.source, active: session.running,
+                MaxPS4MacMetalSurface(handle: surface, device: device, source: session.source, active: session.running,
                     scaling: scaling, report: session.presented, failed: session.failed,
                     fps: { value in fps = value; MaxPS4MacProbe.shared?.update(fps: value) })
                 if fpsCounter && session.running && session.hasPresented { fpsBadge }
@@ -83,12 +89,20 @@ struct MaxPS4MacGameView: View {
         }
         .navigationTitle(title)
         .onAppear {
+            // App Nap would slow the game's timers while the window is hidden.
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                reason: "MaxPS4 : jeu en cours")
             input.onEscape = { escape() }
             input.start()
             play()
         }
-        .onDisappear { input.stop(); session.stop() }
+        .onDisappear {
+            input.stop(); session.stop()
+            if let activity { ProcessInfo.processInfo.endActivity(activity) }
+        }
         .onReceive(poll) { _ in
+            // A hidden or covered window gets no draws: the game goes on anyway.
+            surface.renderer?.refreshWithoutScreen(active: session.running && !paused)
             guard session.running, !paused else { return }
             let state = input.state()
             session.input(MaxPS4MacProbe.shared?.pad(state) ?? state)
