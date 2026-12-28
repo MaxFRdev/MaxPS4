@@ -931,7 +931,7 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
         fill = fills_.insert_or_assign(value, buffer).first;
     }
     if (target) {
-        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { ++passEnds[0]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         if (!blit) return false;
         const std::uint64_t row = target->texture.width * bytesPerPixel(target->texture.pixelFormat);
@@ -1185,7 +1185,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         else pending.push_back({span.base, span.size, std::size_t(at), memory, dirty});
     }
     if (!pending.empty() && !writeGuest_) return fail("compute guest-memory writeback is unavailable");
-    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { ++passEnds[1]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     // Colour targets live in their textures: the kernel reads their current contents.
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return fail("compute blit encoder");
@@ -1341,6 +1341,7 @@ void PM4MetalRenderer::endBatch() {
     if (asyncPipelines) async_->next();
     if (visibility_ && visibilityCount_) { lastVisibility = visibility_; lastVisibilityCount = visibilityCount_; }
     visibility_ = nil; visibilityCount_ = 0;
+    if (encoder_) ++passEnds[2];
     endPass(encoder_, commands_);
     encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; batching_ = false;
 }
@@ -1919,7 +1920,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         if (!d.depthClear && !d.stencilClear) return true;
         Target& cleared = depthTargets_[d.depthTarget];
         if (cleared.texture && encoder_ && depthAttachment_ == cleared.texture) {
-            endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
+            ++passEnds[3]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
         // Depth and stencil load separately: a clear of one keeps the other.
         if (d.depthClear) depthClearTo_[d.depthTarget] = d.depthClearValue;
@@ -1961,7 +1962,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         ++fastClearsApplied;
         const auto open = targets_.find(d.target);
         if (encoder_ && open != targets_.end() && attachment_ == open->second.texture) {
-            endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
+            ++passEnds[4]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil;
         }
     }
     traceExit.stage = "cull";
@@ -2246,7 +2247,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // draw's CB says 576): its rows carry over, as the guest's memory would
         // keep them, instead of a cleared texture losing what the kernel wrote.
         if (kept) {
-            if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+            if (encoder_) { ++passEnds[5]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
             if (id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder]) {
                 [blit copyFromTexture:previous sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
                            sourceSize:MTLSizeMake(previous.width, std::min<NSUInteger>(previous.height, d.height), 1)
@@ -2283,6 +2284,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (depth && (d.depthWrite || d.depthClear || d.stencilClear)) ++depthVersion_[d.depthTarget];
     id<MTLTexture> depthView = depth ? depth->texture : nil;
     if (encoder_ && (commands_ != commands || attachment_ != target.texture || depthAttachment_ != depthView || !sameMore)) {
+        ++passEnds[commands_ != commands ? 6 : attachment_ != target.texture ? 7 : depthAttachment_ != depthView ? 8 : 9];
         endPass(encoder_, commands_); encoder_ = nil;
     }
     id<MTLRenderCommandEncoder> encoder = encoder_;
@@ -2945,7 +2947,7 @@ void PM4MetalRenderer::probe(id<MTLTexture> texture, std::uint64_t address, std:
         if (!probeRing_) return;
         std::memset(probeRing_.contents, 0xee, probeStride * probeSlots);
     }
-    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { ++passEnds[11]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return;
     const unsigned slot = unsigned(probeNext_++ % probeSlots);
@@ -3142,7 +3144,7 @@ fragment float depth_copy_fragment(DepthCopyVertex in [[stage_in]], depth2d<floa
         copy.texture = [device_ newTextureWithDescriptor:descriptor];
         if (!copy.texture) return false;
     }
-    if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    if (encoder_) { ++passEnds[12]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = copy.texture;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
@@ -3183,7 +3185,7 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
             part.texture = [device_ newTextureWithDescriptor:descriptor];
             if (!part.texture) return false;
         }
-        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { ++passEnds[13]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         if (!blit) return false;
         [blit copyFromTexture:whole.texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, top, 0)
@@ -3232,7 +3234,7 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
     // Drawn with a target of another size (a depth pre-pass at the depth
     // buffer's size, then colour at the target's): keep what overlaps.
     if (depth.texture && !depth.fresh) {
-        if (encoder_) { endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        if (encoder_) { ++passEnds[14]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         if (texture.width > depth.texture.width || texture.height > depth.texture.height) {
             // Pixels the copy does not reach start at the clear value.
             MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];

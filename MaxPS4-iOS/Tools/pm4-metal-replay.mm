@@ -12,6 +12,7 @@
 //     MaxPS4-iOS/Native/PM4GameMetalBridge.mm MaxPS4-iOS/Tools/pm4-metal-replay.mm \
 //     -framework Foundation -framework Metal -o pm4-metal-replay
 //   pm4-metal-replay capture.mxcap <image directory> [--native both|on|off] [--report] [--passes] [--repeat N] [--sans-vue]
+// --gpu-programmes: GPU time by pixel program, from submissions drawn draw by draw (with --report).
 // --sans-vue: guest memory is copied for every read, without the in-place view the game gives the renderer.
 //
 // --passes: the capture also runs through the software GPU (PM4SoftwareRenderer,
@@ -99,6 +100,8 @@ std::vector<uint8_t> readBack(id<MTLDevice> device, id<MTLCommandQueue> queue, i
 struct Totals { unsigned frames = 0, saved = 0, absent = 0, green = 0; };
 // The renderer reads guest memory in place through PM4CapturedMemory::view, as the game's (false: --sans-vue).
 static bool memoryView = true;
+// --gpu-programmes: one submission every 10 s drawn draw by draw, GPU time by pixel program (in --report).
+static bool programTiming = false;
 
 // One replay of the whole capture into a fresh bridge. Returns false when the
 // bridge cannot be created or refuses a submission.
@@ -130,6 +133,7 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
                                                                    nativeTextures:native ? YES : NO];
     if (!bridge) { std::fprintf(stderr, "pont Metal impossible à créer\n"); return false; }
     bridge.asynchronousPipelines = NO; // every draw waits for its pipeline, as a capture should be drawn whole
+    if (programTiming) bridge.programProfiling = YES;
     id<MTLCommandQueue> queue = [device newCommandQueue];
     const char* mode = native ? "natives" : "decodees";
     std::printf("\n== textures %s ==\n", native ? "natives (réglage activé)" : "décodées (réglage désactivé)");
@@ -352,7 +356,7 @@ bool comparePasses(const PM4Capture& capture, id<MTLDevice> device, bool native)
 int main(int argc, char** argv) {
     @autoreleasepool {
         if (argc < 3) {
-            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes] [--repeat N] [--sans-vue]\n", argv[0]);
+            std::fprintf(stderr, "usage: %s capture.mxcap <dossier des images> [--native both|on|off] [--report] [--passes] [--repeat N] [--sans-vue] [--gpu-programmes]\n", argv[0]);
             return 2;
         }
         std::string native = "both";
@@ -363,6 +367,7 @@ int main(int argc, char** argv) {
             else if (!std::strcmp(argv[k], "--report")) fullReport = true;
             else if (!std::strcmp(argv[k], "--passes")) passes = true;
             else if (!std::strcmp(argv[k], "--sans-vue")) memoryView = false;
+            else if (!std::strcmp(argv[k], "--gpu-programmes")) programTiming = fullReport = true;
             else if (!std::strcmp(argv[k], "--repeat") && k + 1 < argc) repeat = std::max(1, std::atoi(argv[++k]));
             else { std::fprintf(stderr, "option inconnue : %s\n", argv[k]); return 2; }
         }

@@ -242,6 +242,12 @@ public:
     std::string pipelineStatus() const;
     unsigned lastRanges = 0; // memory ranges copied for the last draw (copy mode)
     unsigned renderPasses = 0;
+    // Why an open render pass was closed (each closing loads and stores its
+    // attachments again): passEndNames gives each slot's name for the report.
+    std::array<unsigned, 15> passEnds{};
+    static constexpr const char* passEndNames[15] = {"remplissage", "calcul", "fin de lot", "effacement de profondeur", "effacement rapide",
+        "cible redimensionnée", "autre tampon de commandes", "autre cible couleur", "autre profondeur", "autres cibles MRT", "trace",
+        "sondes", "copie de profondeur", "copie partielle de profondeur", "profondeur reprise"};
     unsigned buffersBuilt = 0, buffersReused = 0;
     unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
