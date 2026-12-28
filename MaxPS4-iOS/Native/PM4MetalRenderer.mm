@@ -1984,6 +1984,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         pixel = kill == psMayKill_.end() || kill->second;
     }
     DrawState drawState{};
+    preNative_.clear();
     id<MTLBuffer> memory = guest_;
     // buffer(5) up: the shared ranges (see sharedRange), else the draw's buffer.
     id<MTLBuffer> slots[slotCount] = {};
@@ -2026,6 +2027,50 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             ++coalescedDraws;
         }
         const auto& ranges = coalesced.empty() ? scanned : coalesced;
+        // A range holding only images the GPU reads from their own textures
+        // (tiled, BC, rendered: decoded from guest memory or kept, never a view
+        // of this buffer) is not copied: 88% of the city's 77 KB a draw were
+        // such images, read by no instruction once bound natively. Each image
+        // is looked up here, its texture kept for the binding below.
+        bool skipped[16] = {};
+        if (native_ && !refuseNativeSkips) {
+            const auto& images = scanner_.images();
+            for (std::size_t n = 0; n < images.size() && n < 8; ++n) {
+                const auto& t = images[n];
+                if (((t[3] >> 20) & 31) == 8) continue; // a linear view aliases the copy
+                const std::uint64_t image = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+                std::size_t k = 0;
+                while (k < ranges.size() && !(image >= ranges[k].base && image - ranges[k].base < ranges[k].size)) ++k;
+                if (k >= ranges.size() || k >= 16 || skipped[k]) continue;
+                // Only the range's own reads: every one found in it starts at an image this draw binds natively.
+                bool alone = true;
+                for (const auto& f : scanner_.found()) {
+                    if (f.base + f.size <= ranges[k].base || f.base >= ranges[k].base + ranges[k].size) continue;
+                    bool known = false;
+                    for (std::size_t m = 0; m < images.size() && m < 8 && !known; ++m) {
+                        const auto& u = images[m];
+                        known = ((u[3] >> 20) & 31) != 8 && f.base == ((std::uint64_t(u[0]) | std::uint64_t(u[1] & 0x3f) << 32) << 8);
+                    }
+                    alone = alone && known;
+                }
+                if (!alone) continue;
+                id<MTLTexture> texture = nativeTexture(t, nil, nullptr, nullptr, 0, nil);
+                preNative_.push_back({t, texture});
+                if (!texture) continue;
+                // Every image in the range must be served the same way.
+                bool all = true;
+                for (std::size_t m = 0; m < images.size() && m < 8 && all; ++m) {
+                    const auto& u = images[m];
+                    const std::uint64_t other = (std::uint64_t(u[0]) | std::uint64_t(u[1] & 0x3f) << 32) << 8;
+                    if (m == n || !(other >= ranges[k].base && other - ranges[k].base < ranges[k].size)) continue;
+                    if (((u[3] >> 20) & 31) == 8) { all = false; break; }
+                    id<MTLTexture> served = nativeTexture(u, nil, nullptr, nullptr, 0, nil);
+                    preNative_.push_back({u, served});
+                    all = served != nil;
+                }
+                if (all) { skipped[k] = true; ++rangesServedNatively; nativeSkippedBytes += ranges[k].size; }
+            }
+        }
         // A large range (a texture atlas, a vertex pool) gets a buffer of its
         // own, copied once per submission and shared by every draw reading it;
         // the rest is copied into this draw's buffer.
@@ -2051,6 +2096,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             return host && reinterpret_cast<std::uintptr_t>(host) % page == 0;
         };
         for (std::size_t k = 0, n = 0; k < ranges.size(); ++k) {
+            if (k < 16 && skipped[k]) continue;
             const bool large = ranges[k].size >= sharedRangeBytes ||
                 (hostView && ranges[k].size >= sharedImageBytes && holdsImage(ranges[k]) && mapsInPlace(ranges[k]));
             if (large && n < slotCount) { own[k] = true; ++n; }
@@ -2095,11 +2141,16 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             std::uint64_t end = arenaUsed_;
             for (std::size_t k = 0; k < ranges.size(); ++k) {
                 kept[k] = false;
-                if (own[k]) continue;
+                if (own[k] || (k < 16 && skipped[k])) continue;
                 if (reuse) {
                     const auto found = arenaRanges_.find({ranges[k].base, ranges[k].size});
-                    if (found != arenaRanges_.end() &&
-                        sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size)) {
+                    bool same = false;
+                    if (found != arenaRanges_.end()) {
+                        Stopwatch compareWatch{compareMs};
+                        comparedBytes += ranges[k].size;
+                        same = sameGuest(ranges[k].base, static_cast<const std::uint8_t*>(arena_.contents) + found->second, ranges[k].size);
+                    }
+                    if (same) {
                         placedAt[k] = found->second; kept[k] = true; ++keptCount;
                         continue;
                     }
@@ -2136,6 +2187,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         for (std::size_t k = 0; k < ranges.size(); ++k) {
             drawState.ranges[3 * k] = ranges[k].base;
             drawState.ranges[3 * k + 1] = ranges[k].size;
+            if (k < 16 && skipped[k]) { drawState.ranges[3 * k + 1] = 0; drawState.ranges[3 * k + 2] = 0; continue; } // read natively only
             if (own[k]) {
                 bool texture = false;
                 for (const auto& t : scanner_.images()) {
@@ -2154,6 +2206,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             Stopwatch watch{copyMs};
             copyGuest(ranges[k].base, bytes + placedAt[k], ranges[k].size);
             copiedBytes += ranges[k].size; ++copiedRanges;
+            if (holdsImage(ranges[k])) copiedImageBytes += ranges[k].size;
             arenaRanges_[{ranges[k].base, ranges[k].size}] = placedAt[k];
         }
         if (total) {
@@ -2414,7 +2467,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         for (std::size_t k = 0; k < siteImages_.size() && found < slotsMax; ++k) {
             const auto& t = siteImages_[k];
             Stopwatch lookupWatch{nativeLookupMs};
-            if (!(images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture))) {
+            images[found] = nil;
+            bool looked = false;
+            for (const auto& [words, texture] : preNative_)
+                if (words == t) { images[found] = texture; looked = true; break; }
+            // A target bound as an attachment is never read by its own draw (see nativeTexture).
+            if (looked && images[found]) {
+                bool attached = images[found] == target.texture;
+                for (id<MTLTexture> other : drawingMore_) attached = attached || (other && images[found] == other);
+                if (attached) { images[found] = nil; looked = false; }
+            }
+            if (!looked) images[found] = nativeTexture(t, memory, slots, drawState.ranges, drawState.rangeCount, target.texture);
+            if (!images[found]) {
                 if (k < 8) traceMiss[k] = nativeLastMiss;
                 continue;
             }

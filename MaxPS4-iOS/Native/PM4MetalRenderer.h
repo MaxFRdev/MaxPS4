@@ -248,6 +248,8 @@ public:
     unsigned rangesShared = 0; // large ranges copied once for a submission's draws (copy mode)
     unsigned rangesKeptInArena = 0; // ranges a draw read from an earlier draw's copy in the arena
     unsigned copiesReused = 0; // draws whose small ranges were all in the arena already (no write since)
+    std::uint64_t copiedImageBytes = 0, comparedBytes = 0; // of copiedBytes, in ranges holding a T#; bytes compared to reuse a copy
+    double compareMs = 0; // comparing arena copies with guest memory (inside copyMs)
     std::uint64_t copiedBytes = 0, copiedRanges = 0; // guest bytes and ranges copied into draws' buffers
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
@@ -266,6 +268,8 @@ public:
     unsigned targetReads = 0; // of which, a colour target an earlier draw rendered
     // T#s refused: none captured (per draw), format/tiling, outside the copied
     // ranges, alignment, Metal view refused; and the last refused T#.
+    unsigned rangesServedNatively = 0; std::uint64_t nativeSkippedBytes = 0; // image ranges left uncopied, read natively
+    bool refuseNativeSkips = false; // tests: copy image ranges even when read natively
     unsigned siteImagesAdded = 0; // T#s bound from a draw's site table that its scan did not sample
     unsigned targetsResizedKept = 0; // colour targets drawn at another height, their rows kept
     unsigned nativeMisses[5] = {};
@@ -352,6 +356,7 @@ private:
     struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
+    std::vector<std::pair<std::array<std::uint32_t, 8>, id<MTLTexture>>> preNative_; // this draw's images looked up before its copies
     std::vector<std::array<std::uint32_t, 8>> siteImages_;
     std::vector<std::array<std::uint32_t, 4>> siteSamplers_;
     // Translations by program and options (translateCached), each with the
