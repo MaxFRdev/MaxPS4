@@ -289,7 +289,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     // final composite (19 samples of colour targets, always native) never
     // finished its pipeline on the iPhone, so the menu never reached the screen.
     std::size_t sampleSites = 0;
-    for (const char* call : {"gcn_sample(M", "gcn_sample_compare(M", "gcn_gather4(M"})
+    for (const char* call : {"gcn_sample(M", "gcn_sample_pick(M", "gcn_sample_compare(M", "gcn_gather4(M"})
         for (std::size_t at = 0; (at = ps.source.find(call, at)) != std::string::npos; ++at) ++sampleSites;
     if (native_ && fragment && (nativeSamplesOnly || sampleSites >= manySamples)) {
         if (!nativeSamplesOnly) ++nativeOnlyPrograms;
@@ -317,6 +317,22 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
                          (unsigned long long)d.ps, sampleSites, vertexSource.c_str(), source.c_str());
             std::fclose(file);
             std::fprintf(stderr, "[dump-msl] %s\n", path);
+        }
+    }
+    // MAXPS4_OVERRIDE_MSL=<adresse PS> (diagnostic) : le source pixel de ce programme est lu dans
+    // maxps4-ps-<adresse>.override.metal du dossier temporaire, pour mesurer des variantes à la main.
+    static const std::uint64_t overridePs = [] { const char* v = std::getenv("MAXPS4_OVERRIDE_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+    if (overridePs && fragment && d.ps == overridePs) {
+        char path[512];
+        const char* folder = std::getenv("TMPDIR");
+        std::snprintf(path, sizeof path, "%s/maxps4-ps-%llx.override.metal", folder ? folder : "/tmp", (unsigned long long)d.ps);
+        if (FILE* file = std::fopen(path, "r")) {
+            std::string text;
+            char chunk[65536];
+            for (std::size_t got; (got = std::fread(chunk, 1, sizeof chunk, file)) > 0;) text.append(chunk, got);
+            std::fclose(file);
+            source = std::move(text);
+            std::fprintf(stderr, "[override-msl] %s\n", path);
         }
     }
     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
@@ -1399,6 +1415,10 @@ void PM4MetalRenderer::endPass(id<MTLRenderCommandEncoder> encoder, id<MTLComman
     if (!encoder) return;
     if (computeFence_ && fencedCommands_ && fencedCommands_ == commands)
         [encoder updateFence:computeFence_ afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    // MAXPS4_LABEL_PASSES: the pass's draws, at its end (a pass of few draws
+    // and long GPU time is the cost of loading and storing its targets).
+    if (encoder.label && encoder == encoder_)
+        encoder.label = [encoder.label stringByAppendingFormat:@" n=%u", drawsInPass_];
     [encoder endEncoding];
 }
 
@@ -2406,6 +2426,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     for (auto* extra : more) if (extra) extra->fresh = false;
     if (depth) depth->fresh = false;
     ++renderPasses;
+    drawsInPass_ = 0;
     if (batching_) {
         encoder_ = encoder; commands_ = commands; attachment_ = target.texture; depthAttachment_ = depthView;
         for (unsigned k = 0; k < 7; ++k) moreAttachments_[k] = more[k] ? more[k]->texture : nil;
@@ -2697,6 +2718,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     }
     const NSUInteger count = d.primitive == 0x11 ? NSUInteger(d.indices.size() / 3 * 6) : NSUInteger(d.indices.size());
     const bool counted = batching_ && visibility_ && visibilityCount_ < 64;
+    ++drawsInPass_;
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * visibilityCount_++];
     const MTLPrimitiveType topology = d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine :
                                       d.primitive == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle;

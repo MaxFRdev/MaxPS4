@@ -668,6 +668,7 @@ private:
     id<MTLBuffer> indexArena_ = nil; // this command buffer's indices (indexed draws)
     id<MTLCommandBuffer> indexOwner_ = nil;
     std::size_t indexUsed_ = 0;
+    unsigned drawsInPass_ = 0; // draws in the open pass (MAXPS4_LABEL_PASSES)
     struct HeldIndices { id<MTLBuffer> buffer; id<MTLCommandBuffer> owner; };
     std::vector<HeldIndices> indexPool_;
     id<MTLBuffer> indexBufferFor(std::size_t bytes, id<MTLCommandBuffer> commands);

@@ -80,6 +80,22 @@ int main(int argc, char** argv) {
     arena.code(coverageProgram,{0xc0880d00,0xbf840001,0xc0880d04,0xc20a1100,0xbf810000});
     const auto joined=translateGCN(arena.memory,coverageProgram,direct);
     assert(joined && joined.sites.size()==3 && joined.sites[1].from[0]==13 && joined.sites[2].from[0]==0);
+    // A sample whose T# and S# are the draw's (direct loads): its native texture is
+    // chosen once at the program's start, not at each sample.
+    arena.code(coverageProgram,{0xc0c80100,0xc08c0108,0xf0800f00,0x00c40802,0xf800180f,0x0b0a0908,0xbf810000});
+    const auto picked=translateGCN(arena.memory,coverageProgram,direct);
+    if (!picked) std::printf("%s\n", picked.error.c_str());
+    assert(picked && picked.source.find("GCNPick gcn_pick0 = gcn_native_pick(M, GCNRes8{{gcn_site_word(M, 0u, 0u), ")!=std::string::npos);
+    assert(picked.source.find("GCNRes4{{gcn_site_word(M, 10u, 0u), ")!=std::string::npos);
+    assert(picked.source.find("gcn_sample_pick(M, t, sm, gcn_pick0, false, gf(v2), gf(v3), gf(v4))")!=std::string::npos);
+    {
+        const std::string kept = gcnPruneMetal(gcnMetalPrelude(true) + picked.source +
+            "fragment float4 gcn_fragment(GCNMemory M) { GCNLane L; GCNQuad Q; ps_quad(L, M, Q); return L.color[0]; }\n");
+        assert(kept.find("GCNPick gcn_native_pick(") != std::string::npos && kept.find("float4 gcn_sample_picked(") != std::string::npos && kept.find("gcn_sample_unpicked3(") != std::string::npos);
+        assert(kept.find("struct GCNPick {") != std::string::npos && kept.find("gcn_native_match(GCNMemory") != std::string::npos);
+    }
+    const auto unpicked=translateGCN(arena.memory,coverageProgram,ps);
+    assert(unpicked && unpicked.source.find("gcn_pick")==std::string::npos);
     // image_sample_d v[8:11], v[2:7]: derivatives in v2..v5, coordinates in v6..v7.
     arena.code(coverageProgram,{0xf0880f00,0x00400802,0xf800180f,0x0b0a0908,0xbf810000});
     const auto derivatives=translateGCN(arena.memory,coverageProgram,ps);
