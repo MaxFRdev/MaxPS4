@@ -284,6 +284,7 @@ public:
     unsigned rangesServedNatively = 0; std::uint64_t nativeSkippedBytes = 0; // image ranges left uncopied, read natively
     bool refuseNativeSkips = false; // tests: copy image ranges even when read natively
     bool refuseRiding = false; // tests: colourless draws always open their own pass
+    bool refuseIndexed = false; // tests: every draw runs the vertex program once per index
     unsigned siteImagesAdded = 0; // T#s bound from a draw's site table that its scan did not sample
     unsigned targetsResizedKept = 0; // colour targets drawn at another height, their rows kept
     unsigned nativeMisses[5] = {};
@@ -664,6 +665,9 @@ private:
     // with nothing written: ride_ holds their formats (slot 0, then 1-7), for
     // its pipeline. A separate pass stored and loaded the lit target again
     // for each of the city's lights.
+    id<MTLBuffer> indexArena_ = nil; // this command buffer's indices (indexed draws)
+    id<MTLCommandBuffer> indexOwner_ = nil;
+    std::size_t indexUsed_ = 0;
     bool clearStencilInPass(unsigned value);
     std::map<std::string, id<MTLRenderPipelineState>> stencilClearPipelines_;
     id<MTLLibrary> stencilClearLibrary_ = nil;

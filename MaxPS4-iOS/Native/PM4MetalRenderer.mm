@@ -30,7 +30,7 @@ static_assert(sizeof(DrawState) == 552, "GCNDrawState layout");
 // Must match GCNDispatchState in gcnMetalComputeEntry().
 struct DispatchState { std::uint64_t base, size; std::uint32_t user[16], userCount, rsrc2, rangeCount, ldsBytes; std::uint64_t ranges[48]; };
 static_assert(sizeof(DispatchState) == 480, "GCNDispatchState layout");
-constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4;
+constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4, indexedDraw = 8;
 
 // CB_BLEND factor codes to Metal; dual-source factors remain unsupported.
 bool blendFactor(unsigned code, MTLBlendFactor& out) {
@@ -2455,7 +2455,11 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (depth) { ++depthDraws; if (!d.colour) ++depthOnlyDraws; }
     for (unsigned k = 0; k < 16; ++k) { drawState.vsUser[k] = d.vsUser[k]; drawState.psUser[k] = d.psUser[k]; }
     drawState.stepRate[0] = d.stepRate[0]; drawState.stepRate[1] = d.stepRate[1];
-    drawState.flags = (d.primitive == 0x11 ? rectList : 0) | (ys > 0 ? flipY : 0);
+    // Indexed in Metal (every list and strip; rectangles are expanded by the
+    // vertex function): the vertex programs ran once per index, about six
+    // times per vertex of a mesh, most of the city's GPU time.
+    const bool indexed = d.primitive != 0x11 && !refuseIndexed;
+    drawState.flags = (d.primitive == 0x11 ? rectList : 0) | (ys > 0 ? flipY : 0) | (indexed ? indexedDraw : 0);
     // The pixel program's scalar values as this draw's scan read them. Always
     // bound for a program that declares them, even empty: the compiler may read
     // a buffer argument before the test that guards it.
@@ -2664,7 +2668,24 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         }
     }
     const std::size_t bytes = d.indices.size() * sizeof(std::uint32_t);
-    if (bytes <= 4096) [encoder setVertexBytes:d.indices.data() length:bytes atIndex:2];
+    id<MTLBuffer> indexBuffer = nil;
+    NSUInteger indexOffset = 0;
+    if (indexed) {
+        // The command buffer's index arena, filled in turn (a buffer per draw
+        // cost more than its indices).
+        if (commands != indexOwner_ || !indexArena_ || indexUsed_ + bytes > indexArena_.length) {
+            indexArena_ = uploadBuffer(std::max<std::size_t>(bytes, 4u << 20), commands);
+            indexUsed_ = 0; indexOwner_ = commands;
+        }
+        if (!indexArena_) {
+            if (!batching_) endPass(encoder, commands);
+            return fail("index buffer");
+        }
+        std::memcpy(static_cast<std::uint8_t*>(indexArena_.contents) + indexUsed_, d.indices.data(), bytes);
+        indexBuffer = indexArena_; indexOffset = indexUsed_;
+        indexUsed_ += (bytes + 15) & ~std::size_t(15);
+        [encoder setVertexBuffer:indexBuffer offset:indexOffset atIndex:2]; // declared by the vertex function, unread
+    } else if (bytes <= 4096) [encoder setVertexBytes:d.indices.data() length:bytes atIndex:2];
     else {
         id<MTLBuffer> indices = uploadBuffer(bytes, commands);
         if (!indices) {
@@ -2677,10 +2698,13 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     const NSUInteger count = d.primitive == 0x11 ? NSUInteger(d.indices.size() / 3 * 6) : NSUInteger(d.indices.size());
     const bool counted = batching_ && visibility_ && visibilityCount_ < 64;
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * visibilityCount_++];
-    [encoder drawPrimitives:d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine :
-                            d.primitive == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle
-                vertexStart:0 vertexCount:count
-              instanceCount:std::max<NSUInteger>(1, d.instances)];
+    const MTLPrimitiveType topology = d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine :
+                                      d.primitive == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle;
+    if (indexed && count)
+        [encoder drawIndexedPrimitives:topology indexCount:count indexType:MTLIndexTypeUInt32 indexBuffer:indexBuffer
+                     indexBufferOffset:indexOffset instanceCount:std::max<NSUInteger>(1, d.instances)];
+    else if (count)
+        [encoder drawPrimitives:topology vertexStart:0 vertexCount:count instanceCount:std::max<NSUInteger>(1, d.instances)];
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
     if (!batching_) endPass(encoder, commands);
     traceExit.drawn = true;
