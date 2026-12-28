@@ -319,6 +319,22 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
             std::fprintf(stderr, "[dump-msl] %s\n", path);
         }
     }
+    // MAXPS4_OVERRIDE_MSL=<adresse PS> (diagnostic) : le source pixel de ce programme est lu dans
+    // maxps4-ps-<adresse>.override.metal du dossier temporaire, pour mesurer des variantes à la main.
+    static const std::uint64_t overridePs = [] { const char* v = std::getenv("MAXPS4_OVERRIDE_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+    if (overridePs && fragment && d.ps == overridePs) {
+        char path[512];
+        const char* folder = std::getenv("TMPDIR");
+        std::snprintf(path, sizeof path, "%s/maxps4-ps-%llx.override.metal", folder ? folder : "/tmp", (unsigned long long)d.ps);
+        if (FILE* file = std::fopen(path, "r")) {
+            std::string text;
+            char chunk[65536];
+            for (std::size_t got; (got = std::fread(chunk, 1, sizeof chunk, file)) > 0;) text.append(chunk, got);
+            std::fclose(file);
+            source = std::move(text);
+            std::fprintf(stderr, "[override-msl] %s\n", path);
+        }
+    }
     MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
     NSError* failure = nil;
     descriptor.depthAttachmentPixelFormat = depth;
