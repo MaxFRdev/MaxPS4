@@ -59,6 +59,7 @@ struct MaxPS4MacGameView: View {
     @State private var input = MaxPS4MacInput()
     @State private var surface = MaxPS4MacMetalSurface.Handle()
     @State private var activity: NSObjectProtocol?
+    @State private var started = false
     @State private var paused = false
     @State private var fps = 0.0
     @State private var showingReport = false
@@ -94,7 +95,9 @@ struct MaxPS4MacGameView: View {
                 reason: "MaxPS4 : jeu en cours")
             input.onEscape = { escape() }
             input.start()
-            play()
+            // onAppear runs again when a hidden window is shown again (the probe):
+            // starting again would stop the running game.
+            if !started { started = true; play() }
         }
         .onDisappear {
             input.stop(); session.stop()
