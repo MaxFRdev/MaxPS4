@@ -17,9 +17,8 @@ writing off, so the patch itself faulted inside the handler (second Sleeping
 Dogs crash: fatal SIGBUS at an unaligned guest address, pc in JIT code). It
 now opens one around the backpatch.
 
-macOS also starts with the largest code buffer (128 MiB instead of 16 MiB
-doubling up to it): each growth moves a thread to a new buffer that the
-other threads' signal handling does not know yet, and re-JITs everything.
+(macOS's larger first code buffer, 128 MiB, is set by
+patch-fexcore-jit-provider.py, which owns that line.)
 
 iOS uses dual RW/RX mappings and never this guard. Validated before writing;
 applying twice changes nothing.
@@ -73,19 +72,9 @@ def patch(path: Path, tag: str, old: str, new: str) -> None:
     path.write_text(text.replace(old, new, 1))
 
 
-BACKEND = 'FEXCore/Source/Interface/Core/CPUBackend.cpp'
-INITIAL = '  static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;\n'
-INITIAL_MAC = """#if defined(__APPLE__) && !TARGET_OS_IPHONE
-  // MaxPS4 macOS: the largest buffer at once, never a growth step.
-  static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
-#else
-""" + INITIAL + "#endif\n"
-
-
 def main() -> int:
     root = Path(sys.argv[1])
     patch(root / HOOKS, TAG, OLD, NEW)
-    patch(root / BACKEND, 'MaxPS4 macOS: the largest buffer', INITIAL, INITIAL_MAC)
     patch(root / ARM64, 'MaxPS4: write window for the backpatch', LOCK, GUARDED)
     return 0
 
