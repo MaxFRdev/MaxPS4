@@ -1399,6 +1399,10 @@ void PM4MetalRenderer::endPass(id<MTLRenderCommandEncoder> encoder, id<MTLComman
     if (!encoder) return;
     if (computeFence_ && fencedCommands_ && fencedCommands_ == commands)
         [encoder updateFence:computeFence_ afterStages:MTLRenderStageVertex | MTLRenderStageFragment];
+    // MAXPS4_LABEL_PASSES: the pass's draws, at its end (a pass of few draws
+    // and long GPU time is the cost of loading and storing its targets).
+    if (encoder.label && encoder == encoder_)
+        encoder.label = [encoder.label stringByAppendingFormat:@" n=%u", drawsInPass_];
     [encoder endEncoding];
 }
 
@@ -2406,6 +2410,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     for (auto* extra : more) if (extra) extra->fresh = false;
     if (depth) depth->fresh = false;
     ++renderPasses;
+    drawsInPass_ = 0;
     if (batching_) {
         encoder_ = encoder; commands_ = commands; attachment_ = target.texture; depthAttachment_ = depthView;
         for (unsigned k = 0; k < 7; ++k) moreAttachments_[k] = more[k] ? more[k]->texture : nil;
@@ -2697,6 +2702,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     }
     const NSUInteger count = d.primitive == 0x11 ? NSUInteger(d.indices.size() / 3 * 6) : NSUInteger(d.indices.size());
     const bool counted = batching_ && visibility_ && visibilityCount_ < 64;
+    ++drawsInPass_;
     if (counted) [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:8 * visibilityCount_++];
     const MTLPrimitiveType topology = d.primitive == 6 ? MTLPrimitiveTypeTriangleStrip : d.primitive == 2 ? MTLPrimitiveTypeLine :
                                       d.primitive == 1 ? MTLPrimitiveTypePoint : MTLPrimitiveTypeTriangle;
