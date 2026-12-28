@@ -59,7 +59,10 @@ final class MaxPS4MacProbe {
     init(directory: URL, press: Bool) {
         self.directory = directory; self.press = press
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        Self.log("sonde Metal : images dans \(directory.path)\(press ? ", appuis automatiques" : "")")
+        // Not Self.log: `shared` is still being initialized here.
+        let line = "sonde Metal : images dans \(directory.path)\(press ? ", appuis automatiques" : "")"
+        FileHandle.standardError.write(Data((line + "\n").utf8))
+        keep(line)
     }
 
     static func log(_ line: String) {
