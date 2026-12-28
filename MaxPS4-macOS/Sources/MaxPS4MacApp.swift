@@ -31,8 +31,10 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
         // A run that ended with the app left a live report: keep it as a closure report.
         MaxPS4Reports.recoverClosures()
         if let game = MaxPS4MacLaunch.game { FileHandle.standardError.write(Data("MaxPS4: --play \(game.path)\n".utf8)) }
+        _ = MaxPS4MacProbe.shared
         if let seconds = MaxPS4MacLaunch.quitAfter {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                if let probe = MaxPS4MacProbe.shared { MaxPS4MacProbe.log("\(probe.flips) image(s) présentée(s)") }
                 FileHandle.standardError.write(Data("MaxPS4: --quit-after \(Int(seconds)) s reached, quitting\n".utf8))
                 NSApp.terminate(nil)
             }
@@ -44,7 +46,8 @@ final class MaxPS4MacAppDelegate: NSObject, NSApplicationDelegate {
 // Test launches from the Terminal, so a run can be reproduced and its stderr
 // kept: `MaxPS4 --play <game folder> [--quit-after <seconds>]` starts the
 // game at once and quits after that many seconds (the live report stays in
-// ~/Documents/MaxPS4/Rapports).
+// ~/Documents/MaxPS4/Rapports). --frames <directory> and --press make it the
+// boot probe with Metal (MaxPS4MacProbe.swift).
 enum MaxPS4MacLaunch {
     static func value(after flag: String) -> String? {
         let arguments = CommandLine.arguments
@@ -53,6 +56,9 @@ enum MaxPS4MacLaunch {
     }
     static let game: URL? = value(after: "--play").map { URL(fileURLWithPath: $0, isDirectory: true) }
     static let quitAfter: Double? = value(after: "--quit-after").flatMap(Double.init)
+    // Boot-probe mode (MaxPS4MacProbe.swift).
+    static let frames: URL? = value(after: "--frames").map { URL(fileURLWithPath: $0, isDirectory: true) }
+    static let press = CommandLine.arguments.contains("--press")
 }
 
 // The library, or the game being played in the same window.

@@ -29,6 +29,11 @@ struct MaxPS4MacMetalSurface: NSViewRepresentable {
         context.coordinator.renderer?.report = report
         context.coordinator.renderer?.failed = failed
         context.coordinator.renderer?.fps = fps
+        if let probe = MaxPS4MacProbe.shared {
+            context.coordinator.renderer?.presentedFrame = { [weak probe] texture, event, value in
+                probe?.presented(texture, event: event, value: value)
+            }
+        }
         context.coordinator.renderer?.scaling = scaling
         context.coordinator.renderer?.use(source)
         view.isPaused = !active || context.coordinator.renderer == nil
@@ -58,6 +63,7 @@ struct MaxPS4MacGameView: View {
     @AppStorage("maxps4.video.unlockedRate") private var unlockedRate = false
     @AppStorage("maxps4.display.fpsCounter") private var fpsCounter = true
     private let poll = Timer.publish(every: 1.0 / 120, on: .main, in: .common).autoconnect()
+    private let probeReport = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
     private var title: String { MaxPS4GameFolders.shared.describe(directory).name }
 
     var body: some View {
@@ -84,7 +90,12 @@ struct MaxPS4MacGameView: View {
         .onDisappear { input.stop(); session.stop() }
         .onReceive(poll) { _ in
             guard session.running, !paused else { return }
-            session.input(input.state())
+            let state = input.state()
+            session.input(MaxPS4MacProbe.shared?.pad(state) ?? state)
+        }
+        .onReceive(probeReport) { _ in
+            guard MaxPS4MacProbe.shared != nil, session.running else { return }
+            MaxPS4MacProbe.log("rapport : \(session.report)")
         }
         // Keys held while another app takes the focus would stay pressed.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in

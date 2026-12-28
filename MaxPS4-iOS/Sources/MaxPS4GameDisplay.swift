@@ -35,6 +35,9 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
     var failed: (String) -> Void
     // New game images shown per second, once per second (the on-screen counter).
     var fps: (Double) -> Void = { _ in }
+    // Each new game image as it is shown, with the event its copy signals
+    // (the Mac app's boot-probe mode saves some of them).
+    var presentedFrame: ((MTLTexture, MTLSharedEvent?, UInt64) -> Void)?
     init(device: MTLDevice, report: @escaping (String) -> Void, failed: @escaping (String) -> Void) throws {
         guard let queue = device.makeCommandQueue() else { throw NSError(domain: "MaxPS4.Game", code: -12) }
         self.queue = queue; self.pipeline = try MaxPS4VideoOutMetal.make(device: device)
@@ -150,6 +153,7 @@ final class GameMetalDisplay: NSObject, MTKViewDelegate {
         lastTexture = frame.texture
         needsRedraw = false
         if frame.isNewGameFrame {
+            presentedFrame?(frame.texture, frame.event, frame.eventValue)
             drawable.addPresentedHandler { shown in
                 meter.record(token: token, presentedAt: shown.presentedTime)
             }
