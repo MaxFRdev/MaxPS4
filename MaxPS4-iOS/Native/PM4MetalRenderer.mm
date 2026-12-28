@@ -3207,7 +3207,7 @@ bool PM4MetalRenderer::clearStencilInPass(unsigned value) {
     }
     std::string key = std::to_string(unsigned(depthAttachment_.pixelFormat));
     for (const auto f : formats) key += ":" + std::to_string(unsigned(f));
-    id<MTLRenderPipelineState>& state = stencilClearPipelines_[key];
+    __strong id<MTLRenderPipelineState>& state = stencilClearPipelines_[key];
     if (!state) {
         if (!stencilClearLibrary_) {
             static const char* const text = R"MSL(
