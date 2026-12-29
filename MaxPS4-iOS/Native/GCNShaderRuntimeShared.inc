@@ -864,8 +864,6 @@ GCN_OUTLINE float4 gcn_sample_compare(GCNMemory M, GCNRes8 t, GCNRes4 s, bool un
 // GCN order: lower left, lower right, upper right, upper left.
 GCN_OUTLINE float4 gcn_gather4(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
                                uint offset, uint component, bool compare, float reference) {
-    float4 gathered;
-    if (!compare && gcn_native_gather(M, t, s, unorm, u, v, offset, component, gathered)) return gathered;
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     const float width = float((t.d[2] & 0x3fffu) + 1u), height = float(((t.d[2] >> 14) & 0x3fffu) + 1u);
     const int dx = gcn_image_offset(offset);

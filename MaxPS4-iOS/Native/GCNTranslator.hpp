@@ -1934,44 +1934,6 @@ GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, fl
     return false;
 #endif
 }
-// gather4 by Metal's gather on the native texture: the four texels around
-// the footprint in GCN's order (Metal's too: lower left, lower right, upper
-// right, upper left), the channel the T#'s swizzle names for `component`.
-// Only an image the T#'s size, with its sampler (address modes), no 5_6_5:
-// false sends the rest to gcn_gather4's reads. Four reads with a native
-// choice each were most of Sleeping Dogs' lighting kernel (10 ms of 3).
-GCN_FN bool gcn_native_gather(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, uint offset, uint component, thread float4& value) {
-#if GCN_NATIVE_TEXTURES
-    const int k = gcn_native_match(M, t);
-    if (k < 0 || ((t.d[1] >> 20) & 63u) == 16u || (t.d[3] >> 28) == 10u) return false;
-    const uint4 sd = uint4(s.d[0], s.d[1], s.d[2], s.d[3]);
-    const uint4 want = k == 0 ? M.native->sdesc : k == 1 ? M.native->sdesc1 : k == 2 ? M.native->sdesc2 : k == 3 ? M.native->sdesc3 :
-                       k == 4 ? M.native->sdesc4 : k == 5 ? M.native->sdesc5 : k == 6 ? M.native->sdesc6 : M.native->sdesc7;
-    if (((M.native->enabled >> uint(k < 4 ? 4 + k : 8 + k)) & 1u) == 0u || !all(sd == want)) return false;
-    texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
-                             k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
-    sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
-                k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
-    const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-    if (image.get_width() != w || image.get_height() != h) return false;
-    const uint select = (t.d[3] >> (3u * min(component, 3u))) & 7u;
-    if (select < 4u) { value = float4(select == 1u ? 1.0f : 0.0f); return true; }
-    const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
-    const float2 size = float2(float(w), float(h));
-    // The footprint's texels moved by _O's offsets (whole texels).
-    const float2 shift = float2(float(int((offset & 63u) ^ 32u) - 32), float(int(((offset >> 8) & 63u) ^ 32u) - 32));
-    const float2 uv = (un ? float2(u, v) : float2(u, v) * size) / size + shift / size;
-    switch (select) {
-    case 4u: value = image.gather(q, uv, int2(0), component::x); break;
-    case 5u: value = image.gather(q, uv, int2(0), component::y); break;
-    case 6u: value = image.gather(q, uv, int2(0), component::z); break;
-    default: value = image.gather(q, uv, int2(0), component::w); break;
-    }
-    return true;
-#else
-    return false;
-#endif
-}
 // Attributes arrive interpolated by Metal: p1 is a no-op, p2 the value.
 GCN_FN float gcn_interp1(thread GCNLane& L, uint attr, uint chan, float i) { return 0.0f; }
 GCN_FN float gcn_interp2(thread GCNLane& L, uint attr, uint chan, float j, float previous) { return L.attr[min(attr, GCN_ATTRS - 1u)][chan & 3u]; }
