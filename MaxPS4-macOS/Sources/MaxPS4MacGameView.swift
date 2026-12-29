@@ -113,6 +113,14 @@ struct MaxPS4MacGameView: View {
         .onReceive(NotificationCenter.default.publisher(for: MaxPS4MacQuit.notification)) { _ in
             input.stop(); session.stop()
         }
+        .onChange(of: session.running) { _, running in
+            MaxPS4MacProbe.shared?.setRunning(running, reason: session.report)
+        }
+        // The live page's Redémarrer: the game starts again in the same window.
+        .onReceive(NotificationCenter.default.publisher(for: MaxPS4MacProbe.restart)) { _ in
+            if session.running { session.stop() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { play() }
+        }
         .onReceive(probeReport) { _ in
             guard MaxPS4MacProbe.shared != nil, session.running else { return }
             MaxPS4MacProbe.shared?.update(report: session.report)

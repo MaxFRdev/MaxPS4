@@ -7,7 +7,9 @@ import AppKit
 //   GET /            the page
 //   GET /latest.png  the newest image (Metal), JPEG, at most one a second and
 //                    only while the page is open
-//   GET /status      {"frame", "count", "flips", "fps", "press", "dropped"}
+//   GET /status      {"frame", "count", "flips", "fps", "press", "dropped", "sound",
+//                     "running", "ended", "idle" (seconds since the last image),
+//                     "session" (1, then +1 per restart), "sessionFlips"}
 //   GET /report      the session's report (large: apart from /status)
 //   GET /log         the last 40 lines of the probe's log
 // and one more, to play from the page:
@@ -15,6 +17,7 @@ import AppKit
 //       (and stops the automatic presses)
 //   GET /press?on=1|0  starts or stops the automatic presses
 //   GET /sound?on=1|0  sound on or off (off at start)
+//   GET /restart       starts the game again (after it stopped or stalled)
 //   GET /quit          quits MaxPS4 (the app has no window or Dock icon with --serve)
 final class MaxPS4MacProbeServer {
     static let shared: MaxPS4MacProbeServer? = MaxPS4MacLaunch.serve.map { MaxPS4MacProbeServer(port: $0) }
@@ -73,6 +76,7 @@ final class MaxPS4MacProbeServer {
         let path = components?.path ?? "/"
         let query = Dictionary((components?.queryItems ?? []).map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { $1 })
         let state = probe.snapshot()
+        let health = probe.health()
         probe.pageAsked()
         switch path {
         case "/":
@@ -87,6 +91,8 @@ final class MaxPS4MacProbeServer {
             let object: [String: Any] = [
                 "frame": state.latest.map { Int($0.flip) } ?? -1, "count": state.count,
                 "flips": Int(state.flips), "press": probe.pressing, "fps": (state.fps * 10).rounded() / 10, "dropped": probe.droppedCaptures, "sound": probe.sound,
+                "running": health.running, "ended": health.ended, "idle": Int(health.idle),
+                "session": health.session, "sessionFlips": Int(health.sessionFlips),
             ]
             let body = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
             send(connection, type: "application/json", body: body)
@@ -94,6 +100,9 @@ final class MaxPS4MacProbeServer {
             let on = query["on"] == "1"
             DispatchQueue.main.async { MaxPS4GameAudio.muted = !on }
             send(connection, type: "text/plain; charset=utf-8", body: Data((on ? "son activé\n" : "son coupé\n").utf8))
+        case "/restart":
+            DispatchQueue.main.async { NotificationCenter.default.post(name: MaxPS4MacProbe.restart, object: nil) }
+            send(connection, type: "text/plain; charset=utf-8", body: Data("redémarrage du jeu\n".utf8))
         case "/quit":
             send(connection, type: "text/plain; charset=utf-8", body: Data("arrêt de MaxPS4\n".utf8))
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -154,6 +163,7 @@ final class MaxPS4MacProbeServer {
     </style></head><body>
     <h1>MaxPS4 - sonde Metal en direct</h1>
     <div id="info">…</div>
+    <div id="alert" style="display:none;background:#622;color:#fff;padding:8px;border-radius:6px;margin:0 0 8px"><span id="alerttext"></span> <button onclick="fetch('/restart')">Redémarrer le jeu</button></div>
     <img id="img" alt="">
     <div id="pad"></div>
     <div id="report"></div>
@@ -180,6 +190,9 @@ final class MaxPS4MacProbeServer {
         document.getElementById('info').textContent='Image '+s.frame+' · '+s.count+' images enregistrées · '+s.flips+' présentées · '+s.fps+' images/s · '+new Date().toLocaleTimeString();
         // Images keep arriving but none is shown: the window is hidden or covered.
         const hidden=lastFlips>=0&&s.flips>lastFlips&&s.fps===0;lastFlips=s.flips;
+        const alert=document.getElementById('alert');
+        const why=!s.running?'Session arrêtée'+(s.ended?' : '+s.ended:'')+'.':(s.idle>=20?'Le jeu ne produit plus d\\'image depuis '+s.idle+' s (bloqué ?).':'');
+        alert.style.display=why?'block':'none';document.getElementById('alerttext').textContent=why;
         if(ticks++%5===0)reportText=await (await fetch('/report')).text();
         document.getElementById('report').textContent=(hidden?'⚠ La présentation est à 0 images/s : la fenêtre MaxPS4 est masquée (normal en arrière-plan, la page continue).\\n':'')+reportText;
         auto.dataset.on=s.press?'1':'0';auto.textContent='Appuis auto : '+(s.press?'oui':'non');
