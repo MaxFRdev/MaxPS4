@@ -1441,7 +1441,8 @@ inline GCNTranslation translateGCN(const GCNMemory& memory, std::uint64_t entry,
 inline std::string gcnDeviceVote() { return "#define gcn_group_any(T, b) gcn_group_any_device(M.vote, b)\n"; }
 // `deviceVote` (with lds): threadgroup memory 0 holds only the program's LDS,
 // and buffer(3) one vote word per thread group (gcnDeviceVote).
-inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false, bool deviceVote = false) {
+// `native` (a prelude with native textures): the dispatch's GCNNativeTexture at buffer(4).
+inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = false, bool dirty = false, bool deviceVote = false, bool native = false) {
     return "struct GCNDispatchState { ulong base; ulong size; uint user[16]; uint userCount; uint rsrc2; uint rangeCount; uint ldsBytes; ulong ranges[48]; };\n"
            "kernel void gcn_compute(uint3 group [[threadgroup_position_in_grid]], uint3 local [[thread_position_in_threadgroup]],\n"
            "    device uchar* mem [[buffer(0)]], constant GCNDispatchState& D [[buffer(1)]]" +
@@ -1449,15 +1450,17 @@ inline std::string gcnMetalComputeEntry(const std::string& name, bool lds = fals
            std::string(dirty ? ", device atomic_uint* gcn_dirty [[buffer(2)]], device uchar* x0 [[buffer(5)]], device uchar* x1 [[buffer(6)]],\n"
                                "    device uchar* x2 [[buffer(7)]], device uchar* x3 [[buffer(8)]], device uchar* x4 [[buffer(9)]], device uchar* x5 [[buffer(10)]]" : "") +
            std::string(lds ? ", threadgroup atomic_uint* gcn_group [[threadgroup(0)]]" : "") +
-           std::string(lds && deviceVote ? ", device atomic_uint* gcn_votes [[buffer(3)]], uint3 gcn_groups [[threadgroups_per_grid]]" : "") + ") {\n"
+           std::string(lds && deviceVote ? ", device atomic_uint* gcn_votes [[buffer(3)]], uint3 gcn_groups [[threadgroups_per_grid]]" : "") +
+           std::string(native ? ", constant GCNNativeTexture& N [[buffer(4)]]" : "") + ") {\n"
            "    GCNLane L; gcn_lane_init(L);\n"
            "    uint n = min(D.userCount, 16u);\n"
            "    for (uint k = 0u; k < n; ++k) L.user[k] = D.user[k];\n"
            "    if ((D.rsrc2 & 0x80u) != 0u && n < 20u) L.user[n++] = group.x;\n"
            "    if ((D.rsrc2 & 0x100u) != 0u && n < 20u) L.user[n++] = group.y;\n"
            "    if ((D.rsrc2 & 0x200u) != 0u && n < 20u) L.user[n++] = group.z;\n"
-           "    L.vinit[0] = local.x; L.vinit[1] = local.y; L.vinit[2] = local.z;\n"
-           "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n" +
+           "    L.vinit[0] = local.x; L.vinit[1] = local.y; L.vinit[2] = local.z;\n" +
+           std::string(native ? "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount, &N }; GCNQuad Q = { 0u };\n"
+                              : "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u };\n") +
            std::string(dirty ? "    M.dirty = gcn_dirty; M.s = GCNSlots GCN_SLOT_ARGS;\n" : "") +
            std::string(lds && deviceVote ? "    M.vote = gcn_votes + (group.z * gcn_groups.y + group.y) * gcn_groups.x + group.x;\n" : "") +
            "    " + name + (!lds ? "(L, M, Q);\n}\n" : deviceVote ? "(L, M, Q, gcn_group, D.ldsBytes);\n}\n" : "(L, M, Q, gcn_group + 4, D.ldsBytes);\n}\n");

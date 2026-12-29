@@ -358,6 +358,8 @@ private:
     bool native_;
     std::function<std::int32_t(std::uint64_t, const void*, std::size_t, std::uint64_t*)> writeGuest_;
     id<MTLArgumentEncoder> nativeArguments_ = nil;
+    void makeNativeArguments();
+    unsigned computeNativeImages = 0; // T#s kernels read from a target through a native texture
     std::map<PipelineKey, id<MTLRenderPipelineState>> pipelines_;
     std::set<std::size_t> pipelineSources_;
     std::set<std::pair<std::uint64_t, std::uint64_t>> programPairs_;

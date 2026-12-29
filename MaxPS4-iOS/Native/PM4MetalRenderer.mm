@@ -778,8 +778,35 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     // An LDS that takes all of it (32 KiB) leaves no room for the group's
     // vote: that goes to device memory instead (gcnDeviceVote).
     const bool deviceVote = cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength;
-    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
-                                                             cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote), outline));
+    std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
+                                                       cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote, native_), outline));
+    // MAXPS4_DUMP_MSL=<adresse> et MAXPS4_OVERRIDE_MSL=<adresse> (diagnostic) valent aussi pour un
+    // programme de calcul : maxps4-cs-<adresse>.metal, et .override.metal lu à sa place.
+    {
+        static const std::uint64_t dumpCs = [] { const char* v = std::getenv("MAXPS4_DUMP_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        static const std::uint64_t overrideCs = [] { const char* v = std::getenv("MAXPS4_OVERRIDE_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        const char* folder = std::getenv("TMPDIR");
+        char path[512];
+        if (dumpCs && c.program == dumpCs) {
+            std::snprintf(path, sizeof path, "%s/maxps4-cs-%llx.metal", folder ? folder : "/tmp", (unsigned long long)c.program);
+            if (FILE* file = std::fopen(path, "w")) {
+                std::fprintf(file, "%s", source.c_str());
+                std::fclose(file);
+                std::fprintf(stderr, "[dump-msl] %s\n", path);
+            }
+        }
+        if (overrideCs && c.program == overrideCs) {
+            std::snprintf(path, sizeof path, "%s/maxps4-cs-%llx.override.metal", folder ? folder : "/tmp", (unsigned long long)c.program);
+            if (FILE* file = std::fopen(path, "r")) {
+                std::string text;
+                char chunk[65536];
+                for (std::size_t got; (got = std::fread(chunk, 1, sizeof chunk, file)) > 0;) text.append(chunk, got);
+                std::fclose(file);
+                source = std::move(text);
+                std::fprintf(stderr, "[override-msl] %s\n", path);
+            }
+        }
+    }
     // A dispatch waits for its kernel: the game's submission stops meanwhile
     // (CoD's mission: 5.9 s stuck on a kernel's compile behind the pipelines',
     // then closed by iOS). In game (asyncPipelines), it is built for size, which
@@ -1003,6 +1030,29 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
     ++fillsDone;
     lastDispatchNote_ = target ? "remplissage d'une cible" : "remplissage de la memoire du jeu";
     return true;
+}
+
+// The GCNNativeTexture argument encoder, made once (draws and kernels).
+void PM4MetalRenderer::makeNativeArguments() {
+    if (nativeArguments_) return;
+    auto argument = [](MTLDataType type, NSUInteger index) {
+        MTLArgumentDescriptor* a = [MTLArgumentDescriptor argumentDescriptor];
+        a.dataType = type; a.index = index;
+        if (type == MTLDataTypeTexture) a.textureType = MTLTextureType2D;
+        return a;
+    };
+    nativeArguments_ = [device_ newArgumentEncoderWithArguments:@[argument(MTLDataTypeTexture, 0), argument(MTLDataTypeUInt, 1),
+                                                                  argument(MTLDataTypeUInt4, 2), argument(MTLDataTypeUInt4, 3),
+                                                                  argument(MTLDataTypeTexture, 4), argument(MTLDataTypeUInt4, 5),
+                                                                  argument(MTLDataTypeUInt4, 6), argument(MTLDataTypeTexture, 7),
+                                                                  argument(MTLDataTypeUInt4, 8), argument(MTLDataTypeUInt4, 9),
+                                                                  argument(MTLDataTypeSampler, 10), argument(MTLDataTypeSampler, 11),
+                                                                  argument(MTLDataTypeSampler, 12), argument(MTLDataTypeUInt4, 13),
+                                                                  argument(MTLDataTypeUInt4, 14), argument(MTLDataTypeUInt4, 15),
+                                                                  argument(MTLDataTypeTexture, 16), argument(MTLDataTypeUInt4, 17),
+                                                                  argument(MTLDataTypeUInt4, 18), argument(MTLDataTypeSampler, 19),
+                                                                  argument(MTLDataTypeUInt4, 20),
+                                                                  argument(MTLDataTypeTexture, 21), argument(MTLDataTypeUInt4, 22), argument(MTLDataTypeUInt4, 23), argument(MTLDataTypeSampler, 24), argument(MTLDataTypeUInt4, 25), argument(MTLDataTypeTexture, 26), argument(MTLDataTypeUInt4, 27), argument(MTLDataTypeUInt4, 28), argument(MTLDataTypeSampler, 29), argument(MTLDataTypeUInt4, 30), argument(MTLDataTypeTexture, 31), argument(MTLDataTypeUInt4, 32), argument(MTLDataTypeUInt4, 33), argument(MTLDataTypeSampler, 34), argument(MTLDataTypeUInt4, 35), argument(MTLDataTypeTexture, 36), argument(MTLDataTypeUInt4, 37), argument(MTLDataTypeUInt4, 38), argument(MTLDataTypeSampler, 39), argument(MTLDataTypeUInt4, 40)]];
 }
 
 bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> commands) {
@@ -1257,6 +1307,53 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     }
     [compute setBytes:&dispatchState length:sizeof dispatchState atIndex:1];
     [compute setBuffer:dirty offset:0 atIndex:2];
+    if (native_) {
+        // The colour targets and depth copies the kernel only reads, as for a draw
+        // (GCNNativeTexture at buffer(4)): it sampled them in software from its
+        // copy in memory (Sleeping Dogs' lighting kernel: two gather4, 10 ms of
+        // its 3 ms without them).
+        makeNativeArguments();
+        id<MTLBuffer> arguments = nativeArguments_ ? uploadBuffer(nativeArguments_.encodedLength, commands) : nil;
+        if (!arguments) { [compute endEncoding]; return fail("compute native texture arguments"); }
+        [nativeArguments_ setArgumentBuffer:arguments offset:0];
+        static const NSUInteger fields[8] = {0, 4, 7, 16, 21, 26, 31, 36}, samplerFields[8] = {10, 11, 12, 19, 24, 29, 34, 39},
+                                wordFields[8] = {13, 14, 15, 20, 25, 30, 35, 40};
+        unsigned found = 0, enabled = 0;
+        const auto& images = scanner_.images();
+        const auto& samplerList = scanner_.samplers();
+        auto bind = [&](const std::array<std::uint32_t, 8>& words, const std::array<std::uint32_t, 4>& samplerWords, id<MTLTexture> texture) {
+            if (found >= 8) return;
+            const NSUInteger at = fields[found], low = found ? at + 1 : 2;
+            id<MTLSamplerState> sampler = refuseNativeSamplers ? nil : nativeSampler(samplerWords);
+            enabled |= 1u << (found < 4 ? found : found + 4);
+            if (sampler) enabled |= 1u << (found < 4 ? found + 4 : found + 8);
+            [nativeArguments_ setTexture:texture atIndex:at];
+            [nativeArguments_ setSamplerState:sampler atIndex:samplerFields[found]];
+            std::memcpy([nativeArguments_ constantDataAtIndex:wordFields[found]], samplerWords.data(), 16);
+            std::memcpy([nativeArguments_ constantDataAtIndex:low], words.data(), 16);
+            std::memcpy([nativeArguments_ constantDataAtIndex:low + 1], words.data() + 4, 16);
+            ++found;
+        };
+        for (std::size_t k = 0; k < images.size() && found < 8; ++k) {
+            const auto& t = images[k];
+            const std::uint64_t base = (std::uint64_t(t[0]) | std::uint64_t(t[1] & 0x3f) << 32) << 8;
+            if (stored(base, 1) || (t[3] >> 28) == 10) continue;
+            if (!targets_.count(base) && !depthCopies_.count(base) && !depthParts_.count(base)) continue;
+            id<MTLTexture> texture = nativeTexture(t, nil, nullptr, nullptr, 0, nil);
+            if (!texture) continue;
+            const std::array<std::uint32_t, 4> samplerWords = k < samplerList.size() ? samplerList[k] : std::array<std::uint32_t, 4>{};
+            // A kernel samples its T# linear (gcn_compute_linear) and loads it as it is: both match.
+            std::array<std::uint32_t, 8> linear = t;
+            const unsigned tiling = (t[3] >> 20) & 31;
+            if (tiling != 8 && tiling != 5 && tiling != 9 && tiling != 13) linear[3] = (t[3] & ~(0x1fu << 20)) | (8u << 20);
+            bind(linear, samplerWords, texture);
+            if (linear != t) bind(t, samplerWords, texture);
+            [compute useResource:texture usage:MTLResourceUsageRead];
+            ++computeNativeImages;
+        }
+        *static_cast<std::uint32_t*>([nativeArguments_ constantDataAtIndex:1]) = enabled;
+        [compute setBuffer:arguments offset:0 atIndex:4];
+    }
     for (unsigned k = 0; k < slotCount; ++k) [compute setBuffer:slotBuffers[k] ? slotBuffers[k] : memory offset:0 atIndex:5 + k];
     [compute dispatchThreadgroups:MTLSizeMake(c.groups[0], c.groups[1], c.groups[2])
             threadsPerThreadgroup:MTLSizeMake(tx, ty, tz)];
@@ -2514,26 +2611,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (native_) {
         Stopwatch nativeWatch{nativeMs};
         // GCNNativeTexture at buffer(3), always bound: `enabled` 0 means none.
-        if (!nativeArguments_) {
-            auto argument = [](MTLDataType type, NSUInteger index) {
-                MTLArgumentDescriptor* a = [MTLArgumentDescriptor argumentDescriptor];
-                a.dataType = type; a.index = index;
-                if (type == MTLDataTypeTexture) a.textureType = MTLTextureType2D;
-                return a;
-            };
-            nativeArguments_ = [device_ newArgumentEncoderWithArguments:@[argument(MTLDataTypeTexture, 0), argument(MTLDataTypeUInt, 1),
-                                                                          argument(MTLDataTypeUInt4, 2), argument(MTLDataTypeUInt4, 3),
-                                                                          argument(MTLDataTypeTexture, 4), argument(MTLDataTypeUInt4, 5),
-                                                                          argument(MTLDataTypeUInt4, 6), argument(MTLDataTypeTexture, 7),
-                                                                          argument(MTLDataTypeUInt4, 8), argument(MTLDataTypeUInt4, 9),
-                                                                          argument(MTLDataTypeSampler, 10), argument(MTLDataTypeSampler, 11),
-                                                                          argument(MTLDataTypeSampler, 12), argument(MTLDataTypeUInt4, 13),
-                                                                          argument(MTLDataTypeUInt4, 14), argument(MTLDataTypeUInt4, 15),
-                                                                          argument(MTLDataTypeTexture, 16), argument(MTLDataTypeUInt4, 17),
-                                                                          argument(MTLDataTypeUInt4, 18), argument(MTLDataTypeSampler, 19),
-                                                                          argument(MTLDataTypeUInt4, 20),
-                                                                          argument(MTLDataTypeTexture, 21), argument(MTLDataTypeUInt4, 22), argument(MTLDataTypeUInt4, 23), argument(MTLDataTypeSampler, 24), argument(MTLDataTypeUInt4, 25), argument(MTLDataTypeTexture, 26), argument(MTLDataTypeUInt4, 27), argument(MTLDataTypeUInt4, 28), argument(MTLDataTypeSampler, 29), argument(MTLDataTypeUInt4, 30), argument(MTLDataTypeTexture, 31), argument(MTLDataTypeUInt4, 32), argument(MTLDataTypeUInt4, 33), argument(MTLDataTypeSampler, 34), argument(MTLDataTypeUInt4, 35), argument(MTLDataTypeTexture, 36), argument(MTLDataTypeUInt4, 37), argument(MTLDataTypeUInt4, 38), argument(MTLDataTypeSampler, 39), argument(MTLDataTypeUInt4, 40)]];
-        }
+        makeNativeArguments();
         // Up to eight T#s (a video's Y, U and V planes, Mortal Kombat 1's
         // lighting, a deferred light's G-buffer: programs with many samples
         // read any T# left out as zero), see GCNNativeTexture for the fields.
