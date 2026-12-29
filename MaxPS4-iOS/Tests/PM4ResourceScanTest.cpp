@@ -467,6 +467,26 @@ int main(int argc, char** argv) {
     compareDraw.psUser[8] |= 0x7000u; // comparison always passes
     capturing.scan(compareDraw);
     assert(capturing.pixelError().empty() && capturing.images().size() == 1 && capturing.scalarLoads().size() == 1);
+    {
+        // A vertex program's constants that feed only its position: the load is
+        // named (its V#'s span kept), not read, when the exports are not wanted.
+        constexpr std::uint64_t constantVS = 0x14200;
+        arena.code(constantVS, {
+            0xc2880d00, // s_buffer_load_dwordx4 s[16:19], s[12:15], 0x0
+            0x7e020210, // v_mov_b32 v1, s16
+            0xbf810000});
+        assert(gcnScanSkips(arena.memory, constantVS, 0, 8192, true)(constantVS) == GCNScanSkips::resourceOnly);
+        assert(gcnScanSkips(arena.memory, constantVS)(constantVS) == GCNScanSkips::run);
+        PM4Draw vertexOnly = d;
+        vertexOnly.vs = constantVS;
+        vertexOnly.vsUserCount = 16;
+        for (unsigned k = 12; k < 16; ++k) vertexOnly.vsUser[k] = tiledDraw.psUser[k];
+        PM4ResourceScanner named(arena.memory);
+        named.vertexExportsWanted = false;
+        bool kept = false;
+        for (const auto& range : named.scan(vertexOnly, false)) kept |= range.base <= 0x13000 && 0x13000 < range.base + range.size;
+        assert(kept);
+    }
     PM4ResourceScanner reused(arena.memory);
     auto check = [&] {
         const auto& current = reused.scan(d);
