@@ -20,6 +20,7 @@
 #include <limits>
 #include <string>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 
 namespace maxps4::gpu {
@@ -222,11 +223,12 @@ private:
     std::unordered_map<std::uint64_t, CodeHead> heads_;
     // Pixel programs' instructions the lane leaves out (gcnScanSkips), by
     // address, dropped with the decoded instructions (checkCode).
-    std::map<std::pair<std::uint64_t, std::uint64_t>, GCNScanSkips> skips_; // by program and fetch shader
-    const GCNScanSkips* skipsFor(std::uint64_t address, std::uint64_t call) {
+    std::map<std::tuple<std::uint64_t, std::uint64_t, bool>, GCNScanSkips> skips_; // by program, fetch shader and namedLoads
+    const GCNScanSkips* skipsFor(std::uint64_t address, std::uint64_t call, bool namedLoads = false) {
         if (!useSkips) return nullptr;
-        auto found = skips_.find({address, call});
-        if (found == skips_.end()) found = skips_.emplace(std::make_pair(address, call), gcnScanSkips(memory_, address, call)).first;
+        const auto key = std::make_tuple(address, call, namedLoads);
+        auto found = skips_.find(key);
+        if (found == skips_.end()) found = skips_.emplace(key, gcnScanSkips(memory_, address, call, 8192, namedLoads)).first;
         return found->second.at.empty() ? nullptr : &found->second;
     }
     void trimCodeCache() {
@@ -306,7 +308,7 @@ private:
             vsRan_ = wave.run(d.vs); // a failure keeps what was found before it
         };
         const Mark before = mark();
-        vertexLane(vertexExportsWanted || !d.vs ? nullptr : skipsFor(d.vs, fetch));
+        vertexLane(vertexExportsWanted || !d.vs ? nullptr : skipsFor(d.vs, fetch, true));
         if (wave.skipsMissed) { back(before); ++skipsMissed; vertexLane(nullptr); }
         vsError_ = wave.error;
         vsExports_.clear();

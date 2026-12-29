@@ -128,7 +128,12 @@ struct GCNScanSkips {
         return pc >= base && k < at.size() ? at[k] : 0;
     }
 };
-inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, std::uint64_t call = 0, std::size_t limit = 8192) {
+// `namedLoads`: a scalar load whose registers nothing kept reads is named only
+// (its V# or address span noted, nothing read): a vertex program's matrices
+// and constants feed only its position, which the lane leaves out. Not for a
+// pixel program, whose loads fill the draw's table of scalar values.
+inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, std::uint64_t call = 0, std::size_t limit = 8192,
+                                 bool namedLoads = false) {
     struct Item { std::uint64_t pc; GCNInstruction i; bool keep = true, whole = true; };
     std::vector<Item> items;
     std::unordered_map<std::uint64_t, bool> seen;
@@ -165,7 +170,7 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
     // `always`: kept whatever (scalar and memory instructions, v_cmpx);
     // a vector instruction or interpolation is kept when something kept
     // reads what it writes; an image sample is run whole only then.
-    enum class Kind : std::uint8_t { always, vector, image };
+    enum class Kind : std::uint8_t { always, vector, image, load };
     struct Effect {
         Kind kind = Kind::always;
         std::uint8_t vRead[3] = {0, 0, 0}, vReadCount[3] = {0, 0, 0}; // VGPR ranges read when kept
@@ -197,6 +202,10 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
         case GCNEncoding::smrd:
             scalarRead(e, ((w >> 9) & 0x3f) * 2, 4);
             if (!((w >> 8) & 1)) scalarRead(e, w & 0xff, 1);
+            if (namedLoads && (i.opcode & 7) <= 4 && i.opcode <= 12) {
+                static const std::uint8_t counts[] = {1, 2, 4, 8, 16};
+                e.kind = Kind::load; e.sWrite = std::uint8_t((w >> 15) & 0x7f); e.sWriteCount = counts[i.opcode & 7];
+            }
             break;
         case GCNEncoding::mubuf: case GCNEncoding::mtbuf: {
             scalarRead(e, ((w1 >> 16) & 0x1f) * 4, 4); scalarRead(e, w1 >> 24, 1);
@@ -307,7 +316,7 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
             VSet v; SSet sc;
             for (const std::size_t k : next[n]) { v |= vLive[k]; sc |= sLive[k]; }
             const Effect& e = effects[n];
-            whole[n] = e.kind != Kind::image || (vWrites[n] & v).any();
+            whole[n] = e.kind == Kind::image ? (vWrites[n] & v).any() : e.kind == Kind::load ? (sWrites[n] & (sc | always)).any() : true;
             kept[n] = e.kind != Kind::vector || (vWrites[n] & v).any() || (sWrites[n] & (sc | always)).any();
             if (kept[n]) {
                 sc |= sReads[n];
@@ -882,6 +891,7 @@ private:
             if (i.opcode >= 8) resource(address - offset, limit);
             else resource(address, 4ull * count);
         }
+        if (resultsUnneeded_) return true; // named only (gcnScanSkips' namedLoads): nothing reads its registers
         std::uint32_t words[16];
         // One read for the whole load when it is within its limit (a read goes
         // through the game's memory lock: one per word cost resource scans dearly).
