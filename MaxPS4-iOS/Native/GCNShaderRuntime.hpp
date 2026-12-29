@@ -158,6 +158,7 @@ GCN_FN void gcn_st8(GCNMemory M, ulong a, uint v) { ulong o; if (gcn_locate(M, a
 GCN_FN bool gcn_native_texel(GCNMemory, GCNRes8, int, int, float4&) { return false; }
 GCN_FN bool gcn_native_sample(GCNMemory, GCNRes8, GCNRes4, bool, float, float, float4&) { return false; }
 GCN_FN bool gcn_native_sample3(GCNMemory, GCNRes8, GCNRes4, bool, float, float, float, float4&) { return false; }
+GCN_FN bool gcn_native_gather(GCNMemory, GCNRes8, GCNRes4, bool, float, float, uint, uint, float4&) { return false; }
 #define GCN_SHARED_SOURCE(...) __VA_ARGS__
 #include "GCNShaderRuntimeShared.inc"
 #undef GCN_SHARED_SOURCE
