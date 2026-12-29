@@ -10,6 +10,7 @@
 #include "bcdec.h"
 #pragma clang diagnostic pop
 #include <algorithm>
+#include <mach/mach_time.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -95,9 +96,20 @@ unsigned colourSlots(const PM4Draw& d) {
 
 namespace {
 // Adds the time until it goes out of scope to `total`, in milliseconds.
+// mach_absolute_time reads the counter from the commpage: steady_clock went
+// through clock_gettime and mach_continuous_time, about 5% of the submission
+// thread for the fifteen watches a draw (Sleeping Dogs, sample in game).
+inline double stopwatchMsPerTick() {
+    static const double scale = [] {
+        mach_timebase_info_data_t base{};
+        mach_timebase_info(&base);
+        return base.denom ? double(base.numer) / double(base.denom) / 1e6 : 1e-6;
+    }();
+    return scale;
+}
 struct Stopwatch {
-    double& total; std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-    ~Stopwatch() { total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(); }
+    double& total; std::uint64_t since = mach_absolute_time();
+    ~Stopwatch() { total += double(mach_absolute_time() - since) * stopwatchMsPerTick(); }
 };
 }
 
@@ -1065,8 +1077,8 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     // A fill writes guest memory at once: stores still pending go back first.
     if (!pendingGuestWrites_.empty() && fillProgram(c.program)) { flushWanted_ = true; ++flushesWanted; return false; }
     struct Timed {
-        double& ms; std::chrono::steady_clock::time_point since = std::chrono::steady_clock::now();
-        ~Timed() { ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - since).count(); }
+        double& ms; std::uint64_t since = mach_absolute_time();
+        ~Timed() { ms += double(mach_absolute_time() - since) * stopwatchMsPerTick(); }
     };
     {
         Timed timed{dispatchFillMs};
