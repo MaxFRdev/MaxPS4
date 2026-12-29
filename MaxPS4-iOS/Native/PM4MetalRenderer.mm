@@ -778,8 +778,35 @@ id<MTLComputePipelineState> PM4MetalRenderer::kernel(const PM4Dispatch& c) {
     // An LDS that takes all of it (32 KiB) leaves no room for the group's
     // vote: that goes to device memory instead (gcnDeviceVote).
     const bool deviceVote = cs.lds && 16 + ldsBytes > device_.maxThreadgroupMemoryLength;
-    const std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
-                                                             cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote), outline));
+    std::string source = gcnPruneMetal(gcnOutlineMetal(gcnMetalPrelude(native_, 1, 1, 1) + (deviceVote ? gcnDeviceVote() : std::string()) +
+                                                       cs.source + gcnMetalComputeEntry("cs_program", cs.lds, true, deviceVote), outline));
+    // MAXPS4_DUMP_MSL=<adresse> et MAXPS4_OVERRIDE_MSL=<adresse> (diagnostic) valent aussi pour un
+    // programme de calcul : maxps4-cs-<adresse>.metal, et .override.metal lu à sa place.
+    {
+        static const std::uint64_t dumpCs = [] { const char* v = std::getenv("MAXPS4_DUMP_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        static const std::uint64_t overrideCs = [] { const char* v = std::getenv("MAXPS4_OVERRIDE_MSL"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
+        const char* folder = std::getenv("TMPDIR");
+        char path[512];
+        if (dumpCs && c.program == dumpCs) {
+            std::snprintf(path, sizeof path, "%s/maxps4-cs-%llx.metal", folder ? folder : "/tmp", (unsigned long long)c.program);
+            if (FILE* file = std::fopen(path, "w")) {
+                std::fprintf(file, "%s", source.c_str());
+                std::fclose(file);
+                std::fprintf(stderr, "[dump-msl] %s\n", path);
+            }
+        }
+        if (overrideCs && c.program == overrideCs) {
+            std::snprintf(path, sizeof path, "%s/maxps4-cs-%llx.override.metal", folder ? folder : "/tmp", (unsigned long long)c.program);
+            if (FILE* file = std::fopen(path, "r")) {
+                std::string text;
+                char chunk[65536];
+                for (std::size_t got; (got = std::fread(chunk, 1, sizeof chunk, file)) > 0;) text.append(chunk, got);
+                std::fclose(file);
+                source = std::move(text);
+                std::fprintf(stderr, "[override-msl] %s\n", path);
+            }
+        }
+    }
     // A dispatch waits for its kernel: the game's submission stops meanwhile
     // (CoD's mission: 5.9 s stuck on a kernel's compile behind the pipelines',
     // then closed by iOS). In game (asyncPipelines), it is built for size, which
