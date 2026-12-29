@@ -211,6 +211,10 @@ int main(int argc, char** argv) {
                dropped.source.find("gcn_buffer_atomic(") == std::string::npos);
     }
     assert(gcnMetalComputeEntry("cs_copy").find("kernel void gcn_compute(") != std::string::npos);
+    // A kernel with native textures reads the dispatch's at buffer(4).
+    assert(gcnMetalComputeEntry("cs_copy", false, true, false, true).find("constant GCNNativeTexture& N [[buffer(4)]]") != std::string::npos);
+    assert(gcnMetalComputeEntry("cs_copy", false, true, false, true).find("D.rangeCount, &N };") != std::string::npos);
+    assert(gcnMetalComputeEntry("cs_copy").find("GCNNativeTexture") == std::string::npos);
     // LDS and s_barrier: the group's LDS after Q, branches decided for the group.
     loadLdsCS(arena);
     GCNTranslateOptions ldsOptions = cs; ldsOptions.name = "cs_lds";
