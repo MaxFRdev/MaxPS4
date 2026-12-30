@@ -120,9 +120,7 @@ public:
         const auto found = recall_.find(key);
         if (found == recall_.end()) return false;
         const Recalled& e = found->second;
-        if (!sameCode(d.vs, view) || (pixel && !sameCode(d.ps, view)) ||
-            (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, view)) ||
-            !sameHeads(e, d, pixel) || !stillRead(e.reads, e.bytes, view)) {
+        if (!sameHeads(e, view) || !stillRead(e.reads, e.bytes, view)) {
             ++recallsStale;
             return false;
         }
@@ -249,36 +247,68 @@ private:
         std::vector<std::array<std::uint32_t, 5>> exports;
         bool vsRan = false;
         std::string vsError, psError;
-        CodeHead heads[3]; // its programs' first words when it ran: vertex, pixel, fetch
+        std::uint64_t at[3] = {}; // its programs: vertex, pixel, fetch
+        CodeHead heads[3]; // their first words when it ran
     };
-    // sameCode checked the programs against heads_, which follow their code:
-    // an entry is valid only for the code it ran.
-    bool sameHeads(const Recalled& e, const PM4Draw& d, bool pixel) const {
-        const std::uint64_t at[3] = {d.vs, pixel ? d.ps : 0, d.vsUserCount >= 2 ? std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32 : 0};
+    // An entry is valid only for the code it ran: its programs' first words
+    // then, compared with the current ones.
+    bool sameHeads(const Recalled& e, const MemoryView& view) const {
         for (unsigned k = 0; k < 3; ++k) {
-            if (!at[k]) continue;
-            const auto known = heads_.find(at[k]);
-            if (known == heads_.end() || !(known->second == e.heads[k])) return false;
+            const std::uint64_t address = e.at[k];
+            if (!address) continue;
+            const CodeHead& head = e.heads[k];
+            if (head.count == head.words.size() && view) {
+                if (const void* host = view(address, sizeof head.words)) {
+                    if (std::memcmp(host, head.words.data(), sizeof head.words) != 0) return false;
+                    continue;
+                }
+            }
+            if (!head.count || !(head == readHead(address))) return false;
         }
         return true;
     }
+    void fill(Recalled& e) const {
+        e.reads = reads_; e.bytes = readBytes_; e.merged = merged_; e.found = found_; e.images = images_; e.samplers = samplers_;
+        e.loads = scalarLoads_; e.exports = vsExports_; e.vsRan = vsRan_; e.vsError = vsError_; e.psError = psError_;
+        e.at[0] = last_.vs; e.at[1] = last_.ps;
+        e.at[2] = last_.vsUserCount >= 2 ? std::uint64_t(last_.vsUser[0]) | std::uint64_t(last_.vsUser[1]) << 32 : 0;
+        for (unsigned k = 0; k < 3; ++k) {
+            const auto known = e.at[k] ? heads_.find(e.at[k]) : heads_.end();
+            e.heads[k] = known != heads_.end() ? known->second : CodeHead{};
+        }
+    }
+    static std::size_t weight(const Recalled& e) {
+        return e.bytes.size() + e.reads.size() * sizeof(Read) + e.loads.size() * sizeof(PM4ScalarLoad);
+    }
+    void store(const Inputs& key, Recalled&& entry) {
+        if (recall_.size() >= recallMax || recallBytes_ >= recallBytesMax) { recall_.clear(); recallBytes_ = 0; ++recallClears; }
+        Recalled& e = recall_[key];
+        recallBytes_ -= std::min(recallBytes_, weight(e));
+        e = std::move(entry);
+        recallBytes_ += weight(e);
+    }
+public:
+    // A draw scanned on another thread (PM4ResourceScanner::prepare), for
+    // adopt: its results stand as a remembered scan, checked by recall.
+    struct Prepared { Inputs key; Recalled entry; bool ok = false; };
+    // Scans `d` as the renderer would (tableLoads and vertexExportsWanted
+    // set by the caller) and keeps the result in `out` (ok false: not reusable).
+    void prepare(const PM4Draw& d, bool pixel, Prepared& out) {
+        scan(d, pixel);
+        out.ok = lastDraw_;
+        if (out.ok) { out.key = last_; fill(out.entry); }
+    }
+    void adopt(Prepared&& p) { if (p.ok) store(p.key, std::move(p.entry)); p.ok = false; }
+private:
     // A few frames of draws (Sleeping Dogs: ~3,400 a frame), at most 32 MiB
     // of read bytes: all dropped when either is reached.
     static constexpr std::size_t recallMax = 16384, recallBytesMax = 32u << 20;
     std::unordered_map<Inputs, Recalled, InputsHash> recall_;
     std::size_t recallBytes_ = 0;
     void remember() {
-        if (recall_.size() >= recallMax || recallBytes_ >= recallBytesMax) { recall_.clear(); recallBytes_ = 0; ++recallClears; }
-        Recalled& e = recall_[last_];
-        recallBytes_ -= std::min(recallBytes_, e.bytes.size());
-        e.reads = reads_; e.bytes = readBytes_; e.merged = merged_; e.found = found_; e.images = images_; e.samplers = samplers_;
-        e.loads = scalarLoads_; e.exports = vsExports_; e.vsRan = vsRan_; e.vsError = vsError_; e.psError = psError_;
-        const std::uint64_t at[3] = {last_.vs, last_.ps, last_.vsUserCount >= 2 ? std::uint64_t(last_.vsUser[0]) | std::uint64_t(last_.vsUser[1]) << 32 : 0};
-        for (unsigned k = 0; k < 3; ++k) {
-            const auto known = at[k] ? heads_.find(at[k]) : heads_.end();
-            e.heads[k] = known != heads_.end() ? known->second : CodeHead{};
-        }
-        recallBytes_ += e.bytes.size() + e.reads.size() * sizeof(Read) + e.loads.size() * sizeof(PM4ScalarLoad);
+        Recalled e;
+        fill(e);
+        store(last_, std::move(e));
     }
     CodeHead readHead(std::uint64_t address) const {
         CodeHead head;

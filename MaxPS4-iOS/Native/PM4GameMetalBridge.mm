@@ -125,6 +125,10 @@ struct GameMetalState {
     std::uint64_t commandReads = 0, commandReadBytes = 0;
     int inCallback = 0;
     bool collecting = false; // inside collector.execute (the submission thread, under `mutex`)
+    // Draws held back to be scanned together (PM4MetalRenderer::prescan),
+    // encoded before any guest write a packet makes (DMA_DATA) and any dispatch.
+    std::function<void()> beforeGuestWrite;
+    std::vector<PM4Draw> heldDraws;
     // A capture (PM4Capture.hpp): armed until the next displayed frame, then
     // recording until `captureFrames` more were displayed. Under `mutex`.
     std::unique_ptr<PM4CaptureWriter> capture;
@@ -317,6 +321,7 @@ struct GameMetalState {
                  // DMA_DATA packets copy guest memory in submission order (PM4DrawCollector::dmaData).
                  // The renderer's copies of what they overwrite are dropped.
                  writer ? std::function<bool(uint64_t, const void*, size_t)>([this, writer](uint64_t a, const void* d, size_t n) {
+                     if (beforeGuestWrite) beforeGuestWrite();
                      uint64_t failed = 0;
                      if (writer(a, d, n, &failed) != 0) return false;
                      renderer.guestWritten(a, n);
@@ -326,6 +331,11 @@ struct GameMetalState {
                        std::function<int32_t(uint64_t,const void*,size_t,uint64_t*)>{}), device(device),
           queue([device newCommandQueue]), displayEvent([device newSharedEvent]), nativeTextures(nativeTextures) {
         captureReader = reader;
+        // The engine's reader (PS4GuestMemory::read) is safe on any thread:
+        // draws' scans are made ahead on other threads (PM4MetalRenderer::prescan).
+        // MAXPS4_PRESCAN=0 leaves them all on the submission thread.
+        if (const char* v = std::getenv("MAXPS4_PRESCAN"); !(v && std::strcmp(v, "0") == 0))
+            renderer.threadSafeRead = [reader](uint64_t a, void* d, size_t n) { return bool(reader(a, d, n)); };
         collector.depthOnlyDraws = true; // Depth pre-passes and clears reach the renderer.
         renderer.manySamples = 1; // Every textured program native only: see PM4MetalRenderer::manySamples.
         collector.otherTargetFormats = true; // 16-bit float and other targets too.
@@ -544,16 +554,16 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         s.enter(3);
         const auto executeStarted = Clock::now();
         s.collecting = true;
-        s.collector.execute(words, count, [&](const PM4Draw& draw) {
+        const auto encodeDraw = [&](const PM4Draw& draw) {
             struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDraw{s.drawCallMs, s.inCallback};
-            ++s.phaseDraw; s.phasePS = draw.ps;
-            if (s.capture) s.captureDraw(draw);
+            s.phasePS = draw.ps;
             // After a refused draw the rest of this submission is left out too:
             // its state may be misread, and the next one starts afresh.
             if (s.stats.failed != failed || barrierFailure || encodeFailure || !ensureCommand()) return;
             // It reads what a compute kernel stored: wait for those results, then encode it.
             bool encoded = s.renderer.encode(draw, command);
             if (!encoded && s.renderer.takeFlushWanted()) {
+                s.renderer.prescanEnd(); // no worker reads while results are written back
                 flushComputeWrites();
                 if (barrierFailure) return;
                 encoded = s.renderer.encode(draw, command);
@@ -566,7 +576,29 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 s.stats.fail(s.renderer.error + where);
                 encodeFailure = true;
             }
+        };
+        // Draws are held back in runs of up to 64, their resource scans made
+        // on other threads, then encoded in order. A run ends before a
+        // dispatch and before a guest write, so each draw is encoded with
+        // the memory it had (prescans are checked against it anyway).
+        std::vector<PM4Draw>& run = s.heldDraws;
+        run.clear();
+        const auto flushRun = [&]() {
+            if (run.empty()) return;
+            const bool prescanned = run.size() >= 2 && !timing;
+            if (prescanned) s.renderer.prescan(run);
+            for (const auto& draw : run) encodeDraw(draw);
+            if (prescanned) s.renderer.prescanEnd();
+            run.clear();
+        };
+        s.beforeGuestWrite = flushRun;
+        s.collector.execute(words, count, [&](const PM4Draw& draw) {
+            ++s.phaseDraw;
+            if (s.capture) s.captureDraw(draw);
+            run.push_back(draw);
+            if (run.size() >= 64) flushRun();
         }, [&](const PM4Dispatch& dispatch) {
+            flushRun();
             struct Timed { double& ms; int& depth; Clock::time_point since = (++depth, Clock::now()); ~Timed() { ms += elapsedMs(since); --depth; } } timedDispatch{s.dispatchCallMs, s.inCallback};
             if (s.capture) s.captureDispatch(dispatch);
             // A dispatch that cannot run is skipped, as before compute support.
@@ -593,6 +625,8 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
                 if (s.computeReasons.size() < 32 || s.computeReasons.count(reason)) ++s.computeReasons[reason];
             }
         });
+        flushRun();
+        s.beforeGuestWrite = nullptr;
         // Stores still pending go back before the queue retires the submission's labels.
         if (!allocationFailure && !barrierFailure && s.renderer.hasPendingGuestWrites()) {
             const auto flushStarted = Clock::now();

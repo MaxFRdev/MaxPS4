@@ -2,6 +2,7 @@
 // Guest memory as a capture (PM4Capture.hpp) recorded it, for the tools that
 // replay one away from the iPhone (Tools/pm4-replay, Tools/pm4-metal-replay).
 #include "PM4Capture.hpp"
+#include <atomic>
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -23,7 +24,7 @@ struct PM4CapturedMemory {
     // Each recorded or written page's bytes: in a span after place(), else its own.
     std::unordered_map<std::uint64_t, std::uint8_t*> pages;
     std::unordered_map<std::uint64_t, std::vector<bool>> partial; // pages recorded in 256-byte pieces: which are known
-    std::uint64_t misses = 0;
+    std::atomic<std::uint64_t> misses{0}; // read from the renderer's prescan threads too
 
     PM4CapturedMemory() = default;
     PM4CapturedMemory(const PM4CapturedMemory&) = delete;

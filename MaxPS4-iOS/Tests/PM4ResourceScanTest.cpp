@@ -1,4 +1,5 @@
 #include "../Native/PM4ResourceScan.hpp"
+#include "../Native/PM4Prescan.hpp"
 #include "GCNTestPrograms.h"
 #include <cassert>
 #include <cstdio>
@@ -527,6 +528,42 @@ int main(int argc, char** argv) {
         loadQuadPS(arena);
         recalling.scan(other);
         assert(!recalling.recall(d)); // that scan ran other code
+    }
+    {
+        // Draws scanned on worker threads, then taken in order as remembered scans.
+        std::vector<PM4Draw> run(40, d);
+        for (std::size_t k = 0; k < run.size(); ++k) run[k].psUser[0] ^= std::uint32_t(k << 8);
+        PM4ResourceScanner main(arena.memory, true);
+        std::vector<std::vector<PM4Range>> expected;
+        for (const auto& draw : run) expected.push_back(main.scan(draw));
+        PM4ResourceScanner fresh(arena.memory, true);
+        fresh.useRecall = true;
+        PM4Prescan prescan([&](std::uint64_t a, void* out, std::size_t n) { return arena.memory.read(a, out, n); }, 3, true);
+        for (unsigned round = 0; round < 20; ++round) {
+            prescan.start(run.data(), std::vector<PM4Prescan::Job>(run.size()), true);
+            unsigned taken = 0;
+            for (std::size_t k = 0; k < run.size(); ++k) {
+                PM4ResourceScanner::Prepared prepared;
+                if (prescan.take(k, prepared)) { fresh.adopt(std::move(prepared)); ++taken; }
+                const auto& ranges = fresh.recall(run[k]) ? fresh.lastRanges() : fresh.scan(run[k]);
+                assert(ranges.size() == expected[k].size());
+                for (std::size_t r = 0; r < ranges.size(); ++r) assert(ranges[r].base == expected[k][r].base && ranges[r].size == expected[k][r].size);
+            }
+            prescan.finish();
+            assert(taken <= run.size());
+        }
+        // A byte a prepared scan read changed before its draw is encoded: made again.
+        prescan.start(run.data(), std::vector<PM4Prescan::Job>(run.size()), true);
+        PM4ResourceScanner::Prepared first;
+        while (!prescan.take(0, first) && prescan.scanned.load() == 0) {}
+        prescan.finish();
+        PM4ResourceScanner checking(arena.memory, true);
+        if (first.ok) {
+            checking.adopt(std::move(first));
+            arena.put(vertexTable, 0x18000);
+            assert(!checking.recall(run[0]));
+            arena.put(vertexTable, 0x10e00);
+        }
     }
     assert(reused.scan(lost).empty());
     check(); // Errors, registers and exports from the failed scan must be cleared.

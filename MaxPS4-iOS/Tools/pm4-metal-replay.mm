@@ -200,7 +200,7 @@ bool replay(const PM4Capture& capture, id<MTLDevice> device, bool native, const 
             at = end + 1;
         }
     }
-    if (memory.misses) std::printf("lectures hors capture : %llu\n", (unsigned long long)memory.misses);
+    if (memory.misses) std::printf("lectures hors capture : %llu\n", (unsigned long long)memory.misses.load());
     return true;
 }
 

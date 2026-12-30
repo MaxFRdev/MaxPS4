@@ -2028,6 +2028,30 @@ id<MTLSamplerState> PM4MetalRenderer::nativeSampler(const std::array<std::uint32
 // guest bytes it read were the same (PM4ResourceScanner::sameDraw), in this
 // command buffer, with no guest write since: a mesh drawn again, a pass over
 // the same programs and tables.
+void PM4MetalRenderer::prescan(const std::vector<PM4Draw>& draws) {
+    if (!threadSafeRead || !prescanThreads || draws.size() < 2) return;
+    if (!prescan_) prescan_ = std::make_unique<PM4Prescan>(threadSafeRead, prescanThreads, native_);
+    prescan_->finish(); // the tables below are the workers'
+    prescanTables_.clear();
+    // As encode and scanDraw will set them (a pipeline built meanwhile can
+    // change them: that draw's scan is then not found, and made again).
+    std::vector<PM4Prescan::Job> jobs(draws.size());
+    for (std::size_t k = 0; k < draws.size(); ++k) {
+        const PM4Draw& d = draws[k];
+        bool pixel = d.colour;
+        if (!pixel && d.ps) {
+            const auto kill = psMayKill_.find(d.ps);
+            pixel = kill == psMayKill_.end() || kill->second;
+        }
+        jobs[k].pixel = pixel;
+        const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
+        // A copy: building a pipeline rewrites its table while the workers run.
+        if (sites != scalarSites_.end() && !sites->second.table.empty())
+            jobs[k].table = &prescanTables_.try_emplace(d.ps, sites->second.table).first->second;
+    }
+    prescan_->start(draws.data(), std::move(jobs), details_ || (displayProbes && probeFrame_));
+}
+
 const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTLCommandBuffer> commands, bool pixel) {
     if (!pixel) ++scansWithoutPixel;
     // The vertex lane's exports (position, parameters) only feed the
@@ -2042,6 +2066,22 @@ const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTL
     }
     Stopwatch watch{scanMs};
     scanCommands_ = commands; scanWrites_ = guestWrites_;
+    // Scanned by a worker (prescan): checked as a remembered scan below.
+    if (prescan_) {
+        const PM4Draw* draws = prescan_->draws();
+        if (draws && &d >= draws && &d < draws + prescan_->count()) {
+            PM4ResourceScanner::Prepared prepared;
+            if (prescan_->take(std::size_t(&d - draws), prepared)) {
+                // Made with a copy of the table this draw now reads, if still the same.
+                const auto* table = static_cast<const std::vector<std::uint64_t>*>(prepared.key.table);
+                if (table == scanner_.tableLoads || (table && scanner_.tableLoads && *table == *scanner_.tableLoads)) {
+                    prepared.key.table = scanner_.tableLoads;
+                    scanner_.adopt(std::move(prepared));
+                    ++prescansTaken;
+                }
+            }
+        }
+    }
     // The same draw in an earlier frame, its bytes unchanged.
     if (scanner_.recall(d, pixel, hostView)) return scanner_.lastRanges();
     return scanner_.scan(d, pixel);
