@@ -27,7 +27,6 @@ struct Clock {
     using rep = duration::rep;
     using period = duration::period;
     using time_point = std::chrono::time_point<Clock>;
-    static constexpr bool is_steady = true;
     static time_point now() noexcept {
         static const mach_timebase_info_data_t base = [] { mach_timebase_info_data_t b{}; mach_timebase_info(&b); if (!b.denom) b = {1, 1}; return b; }();
         const std::uint64_t ticks = mach_absolute_time();
