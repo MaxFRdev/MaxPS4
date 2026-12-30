@@ -113,7 +113,7 @@ public:
     // and every byte read are unchanged gives what scanning again would.
     // Restores its results as the last draw's (lastRanges, images, ...).
     bool useRecall = true;
-    unsigned recalled = 0, recallsStale = 0;
+    unsigned recalled = 0, recallsStale = 0, recallClears = 0; // clears: full (recallMax, recallBytesMax)
     bool recall(const PM4Draw& d, bool pixel = true, const MemoryView& view = {}) {
         if (!useRecall || recall_.empty()) return false;
         const Inputs key = inputs(d, pixel);
@@ -122,7 +122,7 @@ public:
         const Recalled& e = found->second;
         if (!sameCode(d.vs, view) || (pixel && !sameCode(d.ps, view)) ||
             (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, view)) ||
-            !stillRead(e.reads, e.bytes, view)) {
+            !sameHeads(e, d, pixel) || !stillRead(e.reads, e.bytes, view)) {
             ++recallsStale;
             return false;
         }
@@ -219,6 +219,13 @@ private:
         }
         return true;
     }
+    struct CodeHead {
+        std::array<std::uint32_t, 8> words{};
+        std::size_t count = 0;
+        bool operator==(const CodeHead& other) const {
+            return count == other.count && std::memcmp(words.data(), other.words.data(), count * sizeof(words[0])) == 0;
+        }
+    };
     struct InputsHash {
         std::size_t operator()(const Inputs& i) const {
             std::uint64_t h = 1469598103934665603ull;
@@ -242,27 +249,37 @@ private:
         std::vector<std::array<std::uint32_t, 5>> exports;
         bool vsRan = false;
         std::string vsError, psError;
+        CodeHead heads[3]; // its programs' first words when it ran: vertex, pixel, fetch
     };
+    // sameCode checked the programs against heads_, which follow their code:
+    // an entry is valid only for the code it ran.
+    bool sameHeads(const Recalled& e, const PM4Draw& d, bool pixel) const {
+        const std::uint64_t at[3] = {d.vs, pixel ? d.ps : 0, d.vsUserCount >= 2 ? std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32 : 0};
+        for (unsigned k = 0; k < 3; ++k) {
+            if (!at[k]) continue;
+            const auto known = heads_.find(at[k]);
+            if (known == heads_.end() || !(known->second == e.heads[k])) return false;
+        }
+        return true;
+    }
     // A few frames of draws (Sleeping Dogs: ~3,400 a frame), at most 32 MiB
     // of read bytes: all dropped when either is reached.
     static constexpr std::size_t recallMax = 16384, recallBytesMax = 32u << 20;
     std::unordered_map<Inputs, Recalled, InputsHash> recall_;
     std::size_t recallBytes_ = 0;
     void remember() {
-        if (recall_.size() >= recallMax || recallBytes_ >= recallBytesMax) { recall_.clear(); recallBytes_ = 0; }
+        if (recall_.size() >= recallMax || recallBytes_ >= recallBytesMax) { recall_.clear(); recallBytes_ = 0; ++recallClears; }
         Recalled& e = recall_[last_];
         recallBytes_ -= std::min(recallBytes_, e.bytes.size());
         e.reads = reads_; e.bytes = readBytes_; e.merged = merged_; e.found = found_; e.images = images_; e.samplers = samplers_;
         e.loads = scalarLoads_; e.exports = vsExports_; e.vsRan = vsRan_; e.vsError = vsError_; e.psError = psError_;
+        const std::uint64_t at[3] = {last_.vs, last_.ps, last_.vsUserCount >= 2 ? std::uint64_t(last_.vsUser[0]) | std::uint64_t(last_.vsUser[1]) << 32 : 0};
+        for (unsigned k = 0; k < 3; ++k) {
+            const auto known = at[k] ? heads_.find(at[k]) : heads_.end();
+            e.heads[k] = known != heads_.end() ? known->second : CodeHead{};
+        }
         recallBytes_ += e.bytes.size() + e.reads.size() * sizeof(Read) + e.loads.size() * sizeof(PM4ScalarLoad);
     }
-    struct CodeHead {
-        std::array<std::uint32_t, 8> words{};
-        std::size_t count = 0;
-        bool operator==(const CodeHead& other) const {
-            return count == other.count && std::memcmp(words.data(), other.words.data(), count * sizeof(words[0])) == 0;
-        }
-    };
     CodeHead readHead(std::uint64_t address) const {
         CodeHead head;
         if (memory_.read(address, head.words.data(), sizeof head.words)) {
@@ -306,7 +323,6 @@ private:
         if (cache_.size() <= limit && heads_.size() <= limit) return;
         cache_.clear(); heads_.clear(); skips_.clear(); forget();
     }
-    // Scans remembered under code that changed: its heads now match the new code.
     void forget() { recall_.clear(); recallBytes_ = 0; }
     void checkCode(std::uint64_t address) {
         if (!address) return;
@@ -316,7 +332,7 @@ private:
             if (known->second == head) return;
             // Drop old instructions and skip maps, retaining the fingerprints
             // of other stages that this scan may already have checked.
-            cache_.clear(); skips_.clear(); forget();
+            cache_.clear(); skips_.clear(); // remembered scans keep their own heads (sameHeads)
             if (head.count) known->second = head;
             else heads_.erase(known);
             return;

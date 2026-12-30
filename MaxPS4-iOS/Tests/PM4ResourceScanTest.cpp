@@ -517,12 +517,16 @@ int main(int argc, char** argv) {
         assert(recalling.recall(d));
         arena.code(quadPS, {0xbf810000}); // its code
         assert(!recalling.recall(d));
-        recalling.scan(d); // the new code's head, every remembered scan forgotten
-        loadQuadPS(arena);
-        recalling.scan(other); // the old code back: d's scan under the edited code is dropped
+        recalling.scan(other); // the edited code's head known: d's scan still ran the old code
         assert(!recalling.recall(d));
-        recalling.scan(d);
+        loadQuadPS(arena);
+        recalling.scan(other); // the old code back: d's scan stands again
         assert(recalling.recall(d) && recalling.lastRanges().size() == first.size());
+        arena.code(quadPS, {0xbf810000});
+        recalling.scan(d); // d under the edited code
+        loadQuadPS(arena);
+        recalling.scan(other);
+        assert(!recalling.recall(d)); // that scan ran other code
     }
     assert(reused.scan(lost).empty());
     check(); // Errors, registers and exports from the failed scan must be cleared.

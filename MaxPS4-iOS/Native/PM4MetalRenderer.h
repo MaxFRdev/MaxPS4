@@ -269,6 +269,7 @@ public:
     unsigned scansWithoutPixel = 0; // draws scanned without their pixel program (no fragment function)
     unsigned scansRecalled() const { return scanner_.recalled; } // draws that took an earlier frame's scan (PM4ResourceScanner::recall)
     unsigned scansRecallStale() const { return scanner_.recallsStale; }
+    unsigned scanRecallClears() const { return scanner_.recallClears; }
     unsigned scanLanesAgain() const { return scanner_.skipsMissed; } // lanes run again whole (gcnScanSkips did not follow them)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
