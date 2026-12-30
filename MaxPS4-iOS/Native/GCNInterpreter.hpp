@@ -118,6 +118,10 @@ struct GCNScanSkips {
     // starting there, which the lane goes past without decoding them.
     std::uint64_t base = 0;
     std::vector<std::uint16_t> at;
+    // The instructions it keeps, decoded (by `slot`, indexed as `at`): a lane
+    // reads them here, not through the code cache (9 % of a scan's time).
+    std::vector<GCNInstruction> code;
+    std::vector<std::uint16_t> slot;
     std::size_t left = 0, namedOnly = 0; // instructions left out, images named only
     // The jumps it followed: s_swappc to `call`, s_setpc back after an s_swappc.
     std::uint64_t call = 0;
@@ -333,6 +337,7 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
     if (span > (1u << 20)) return {};
     skips.base = base;
     skips.at.assign(span, 0);
+    skips.slot.assign(span, 0);
     // From the last instruction back: a left-out one starts a run that goes
     // on through the next instruction when that one, right after it, is left out too.
     std::uint64_t nextPc = ~0ull;
@@ -351,6 +356,11 @@ inline GCNScanSkips gcnScanSkips(const GCNMemory& memory, std::uint64_t entry, s
             skips.at[k] = GCNScanSkips::resourceOnly;
             ++skips.namedOnly;
         } else skips.at[k] = GCNScanSkips::run;
+        if (!out) {
+            if (skips.code.size() >= 0xffff) return {};
+            skips.slot[k] = std::uint16_t(skips.code.size());
+            skips.code.push_back(i);
+        }
         nextPc = item->pc; nextRun = run;
     }
     return skips;
@@ -551,8 +561,11 @@ public:
             return true;
         };
         for (std::size_t steps = 0; steps < maxInstructions; ++steps) {
+            const GCNInstruction* fetched = nullptr;
+            GCNInstruction decoded;
             if (skips) {
-                const std::uint16_t at = (*skips)(pc);
+                const std::uint64_t k = (pc - skips->base) >> 2;
+                const std::uint16_t at = pc >= skips->base && k < skips->at.size() ? skips->at[k] : 0;
                 if (!at) { // not followed by gcnScanSkips: the caller runs it again without
                     skipsMissed = true;
                     char text[64]; std::snprintf(text, sizeof text, "scan skips: 0x%llx not followed", (unsigned long long)pc);
@@ -561,10 +574,8 @@ public:
                 }
                 if (at < GCNScanSkips::run) { pc += 4ull * at; continue; }
                 resultsUnneeded_ = at == GCNScanSkips::resourceOnly;
-            }
-            GCNInstruction decoded;
-            const GCNInstruction* fetched = fetch(pc, decoded);
-            if (!fetched) return false;
+                fetched = &skips->code[skips->slot[k]];
+            } else if (!(fetched = fetch(pc, decoded))) return false;
             const GCNInstruction& i = *fetched;
             std::uint64_t next = pc + 4ull * i.size;
             bool ended = false;
