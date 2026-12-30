@@ -267,6 +267,8 @@ public:
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
     unsigned scansWithoutPixel = 0; // draws scanned without their pixel program (no fragment function)
+    unsigned scansRecalled() const { return scanner_.recalled; } // draws that took an earlier frame's scan (PM4ResourceScanner::recall)
+    unsigned scansRecallStale() const { return scanner_.recallsStale; }
     unsigned scanLanesAgain() const { return scanner_.skipsMissed; } // lanes run again whole (gcnScanSkips did not follow them)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When

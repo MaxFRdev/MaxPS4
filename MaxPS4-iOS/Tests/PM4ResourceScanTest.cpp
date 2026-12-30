@@ -495,6 +495,35 @@ int main(int argc, char** argv) {
             assert(current[k].base == ranges[k].base && current[k].size == ranges[k].size);
     };
     check();
+    {
+        // An earlier draw's scan stands for a draw with the same inputs while
+        // its code and every byte it read are the same.
+        PM4ResourceScanner recalling(arena.memory, true);
+        const auto first = recalling.scan(d);
+        const auto firstImages = recalling.images();
+        PM4Draw other = d; other.psUser[0] ^= 0x100;
+        recalling.scan(other);
+        assert(recalling.recall(d));
+        assert(recalling.recalled == 1 && recalling.lastRanges().size() == first.size());
+        for (std::size_t k = 0; k < first.size(); ++k)
+            assert(recalling.lastRanges()[k].base == first[k].base && recalling.lastRanges()[k].size == first[k].size);
+        assert(recalling.images() == firstImages);
+        assert(recalling.sameDraw(d)); // now the last draw
+        PM4Draw unseen = d; unseen.vsUser[3] ^= 1;
+        assert(!recalling.recall(unseen));
+        arena.put(vertexTable, 0x18000); // a byte it read
+        assert(!recalling.recall(d) && recalling.recallsStale == 1);
+        arena.put(vertexTable, 0x10e00);
+        assert(recalling.recall(d));
+        arena.code(quadPS, {0xbf810000}); // its code
+        assert(!recalling.recall(d));
+        recalling.scan(d); // the new code's head, every remembered scan forgotten
+        loadQuadPS(arena);
+        recalling.scan(other); // the old code back: d's scan under the edited code is dropped
+        assert(!recalling.recall(d));
+        recalling.scan(d);
+        assert(recalling.recall(d) && recalling.lastRanges().size() == first.size());
+    }
     assert(reused.scan(lost).empty());
     check(); // Errors, registers and exports from the failed scan must be cleared.
     arena.code(quadPS, {0xbf810000});

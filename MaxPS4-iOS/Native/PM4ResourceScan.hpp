@@ -90,6 +90,7 @@ public:
         last_ = inputs(d, pixel);
         // A window around the draw's indices depends on all of them.
         lastDraw_ = !indexBoundsUsed_ && readsReusable_;
+        if (lastDraw_ && useRecall) remember();
         return found;
     }
     // The last scan was of a draw with the same inputs (programs, user SGPRs,
@@ -103,17 +104,35 @@ public:
         if (!lastDraw_ || !(last_ == inputs(d, pixel))) return false;
         if (!sameCode(d.vs, view) || (pixel && !sameCode(d.ps, view))) return false;
         if (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, view)) return false;
-        for (const auto& r : reads_) {
-            if (r.read && view) {
-                if (const void* host = view(r.address, r.size)) {
-                    if (std::memcmp(host, readBytes_.data() + r.at, r.size) != 0) return false;
-                    continue;
-                }
-            }
-            if (again_.size() < r.size) again_.resize(r.size);
-            const bool read = memory_.read(r.address, again_.data(), r.size);
-            if (read != r.read || (read && std::memcmp(again_.data(), readBytes_.data() + r.at, r.size) != 0)) return false;
+        return stillRead(reads_, readBytes_, view);
+    }
+    // Scans of earlier draws, by inputs: a game draws the same meshes with
+    // the same programs and registers from frame to frame, and sameDraw only
+    // knows the last draw. A scan depends on its inputs, its programs' code
+    // and the guest bytes it read, nothing else: an earlier scan whose code
+    // and every byte read are unchanged gives what scanning again would.
+    // Restores its results as the last draw's (lastRanges, images, ...).
+    bool useRecall = true;
+    unsigned recalled = 0, recallsStale = 0;
+    bool recall(const PM4Draw& d, bool pixel = true, const MemoryView& view = {}) {
+        if (!useRecall || recall_.empty()) return false;
+        const Inputs key = inputs(d, pixel);
+        const auto found = recall_.find(key);
+        if (found == recall_.end()) return false;
+        const Recalled& e = found->second;
+        if (!sameCode(d.vs, view) || (pixel && !sameCode(d.ps, view)) ||
+            (d.vsUserCount >= 2 && !sameCode(std::uint64_t(d.vsUser[0]) | std::uint64_t(d.vsUser[1]) << 32, view)) ||
+            !stillRead(e.reads, e.bytes, view)) {
+            ++recallsStale;
+            return false;
         }
+        merged_ = e.merged; found_ = e.found; images_ = e.images; samplers_ = e.samplers; scalarLoads_ = e.loads;
+        vsExports_ = e.exports; vsRan_ = e.vsRan; vsError_ = e.vsError; psError_ = e.psError;
+        psUserCount_ = pixel && d.ps ? d.psUserCount : 0;
+        if (psUserCount_) std::copy(d.psUser, d.psUser + 16, psUser_.begin());
+        // Now the last draw, for sameDraw.
+        reads_ = e.reads; readBytes_ = e.bytes; last_ = key; lastDraw_ = true; indexBoundsUsed_ = false;
+        ++recalled;
         return true;
     }
     const std::vector<PM4Range>& lastRanges() const { return merged_; }
@@ -186,6 +205,57 @@ private:
         reads_.push_back({address, std::uint32_t(size), std::uint32_t(readBytes_.size()), read});
         if (read) readBytes_.insert(readBytes_.end(), bytes, bytes + size);
     }
+    bool stillRead(const std::vector<Read>& reads, const std::vector<std::uint8_t>& bytes, const MemoryView& view) {
+        for (const auto& r : reads) {
+            if (r.read && view) {
+                if (const void* host = view(r.address, r.size)) {
+                    if (std::memcmp(host, bytes.data() + r.at, r.size) != 0) return false;
+                    continue;
+                }
+            }
+            if (again_.size() < r.size) again_.resize(r.size);
+            const bool read = memory_.read(r.address, again_.data(), r.size);
+            if (read != r.read || (read && std::memcmp(again_.data(), bytes.data() + r.at, r.size) != 0)) return false;
+        }
+        return true;
+    }
+    struct InputsHash {
+        std::size_t operator()(const Inputs& i) const {
+            std::uint64_t h = 1469598103934665603ull;
+            auto mix = [&](std::uint64_t x) { h = (h ^ x) * 1099511628211ull; };
+            mix(i.vs); mix(i.ps); mix(i.first); mix(i.psInputAddr);
+            mix(i.vsUserCount | std::uint64_t(i.psUserCount) << 8 | std::uint64_t(i.exports) << 16);
+            mix(reinterpret_cast<std::uintptr_t>(i.table));
+            for (const auto x : i.vsUser) mix(x);
+            for (const auto x : i.psUser) mix(x);
+            for (const auto x : i.scissor) mix(x);
+            return std::size_t(h ^ (h >> 32));
+        }
+    };
+    struct Recalled {
+        std::vector<Read> reads;
+        std::vector<std::uint8_t> bytes;
+        std::vector<PM4Range> merged, found;
+        std::vector<std::array<std::uint32_t, 8>> images;
+        std::vector<std::array<std::uint32_t, 4>> samplers;
+        std::vector<PM4ScalarLoad> loads;
+        std::vector<std::array<std::uint32_t, 5>> exports;
+        bool vsRan = false;
+        std::string vsError, psError;
+    };
+    // A few frames of draws (Sleeping Dogs: ~3,400 a frame), at most 32 MiB
+    // of read bytes: all dropped when either is reached.
+    static constexpr std::size_t recallMax = 16384, recallBytesMax = 32u << 20;
+    std::unordered_map<Inputs, Recalled, InputsHash> recall_;
+    std::size_t recallBytes_ = 0;
+    void remember() {
+        if (recall_.size() >= recallMax || recallBytes_ >= recallBytesMax) { recall_.clear(); recallBytes_ = 0; }
+        Recalled& e = recall_[last_];
+        recallBytes_ -= std::min(recallBytes_, e.bytes.size());
+        e.reads = reads_; e.bytes = readBytes_; e.merged = merged_; e.found = found_; e.images = images_; e.samplers = samplers_;
+        e.loads = scalarLoads_; e.exports = vsExports_; e.vsRan = vsRan_; e.vsError = vsError_; e.psError = psError_;
+        recallBytes_ += e.bytes.size() + e.reads.size() * sizeof(Read) + e.loads.size() * sizeof(PM4ScalarLoad);
+    }
     struct CodeHead {
         std::array<std::uint32_t, 8> words{};
         std::size_t count = 0;
@@ -234,8 +304,10 @@ private:
     void trimCodeCache() {
         constexpr std::size_t limit = 1u << 20;
         if (cache_.size() <= limit && heads_.size() <= limit) return;
-        cache_.clear(); heads_.clear(); skips_.clear();
+        cache_.clear(); heads_.clear(); skips_.clear(); forget();
     }
+    // Scans remembered under code that changed: its heads now match the new code.
+    void forget() { recall_.clear(); recallBytes_ = 0; }
     void checkCode(std::uint64_t address) {
         if (!address) return;
         const auto head = readHead(address);
@@ -244,7 +316,7 @@ private:
             if (known->second == head) return;
             // Drop old instructions and skip maps, retaining the fingerprints
             // of other stages that this scan may already have checked.
-            cache_.clear(); skips_.clear();
+            cache_.clear(); skips_.clear(); forget();
             if (head.count) known->second = head;
             else heads_.erase(known);
             return;

@@ -2042,6 +2042,8 @@ const std::vector<PM4Range>& PM4MetalRenderer::scanDraw(const PM4Draw& d, id<MTL
     }
     Stopwatch watch{scanMs};
     scanCommands_ = commands; scanWrites_ = guestWrites_;
+    // The same draw in an earlier frame, its bytes unchanged.
+    if (scanner_.recall(d, pixel, hostView)) return scanner_.lastRanges();
     return scanner_.scan(d, pixel);
 }
 
