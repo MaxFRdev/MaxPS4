@@ -2,6 +2,7 @@
 #include "PM4MetalRenderer.h"
 #include "PM4Capture.hpp"
 #include "PM4DiagnosticCadence.hpp"
+#include <mach/mach_time.h>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -18,7 +19,20 @@
 
 using namespace maxps4::gpu;
 namespace {
-using Clock = std::chrono::steady_clock;
+// A steady clock on mach_absolute_time (read from the commpage): steady_clock
+// went through clock_gettime and mach_continuous_time, which with the
+// renderer's watches were about 5% of the submission thread in game.
+struct Clock {
+    using duration = std::chrono::nanoseconds;
+    using rep = duration::rep;
+    using period = duration::period;
+    using time_point = std::chrono::time_point<Clock>;
+    static time_point now() noexcept {
+        static const mach_timebase_info_data_t base = [] { mach_timebase_info_data_t b{}; mach_timebase_info(&b); if (!b.denom) b = {1, 1}; return b; }();
+        const std::uint64_t ticks = mach_absolute_time();
+        return time_point(duration(rep(ticks / base.denom * base.numer + ticks % base.denom * base.numer / base.denom)));
+    }
+};
 double elapsedMs(Clock::time_point started) {
     return std::chrono::duration<double, std::milli>(Clock::now() - started).count();
 }
@@ -522,7 +536,7 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         };
         // CoD can issue ~80 submissions for one image. A batch-count based
         // diagnostic schedule can run more than once per displayed frame.
-        const bool details = s.detailCadence.take(Clock::now());
+        const bool details = s.detailCadence.take(std::chrono::steady_clock::now());
         if (details) ++s.detailedBatches;
         s.renderer.beginBatch(details);
         s.phaseDraw = 0; s.phasePS = 0;
