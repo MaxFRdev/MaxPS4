@@ -128,7 +128,9 @@ public:
         vsExports_ = e.exports; vsRan_ = e.vsRan; vsError_ = e.vsError; psError_ = e.psError;
         psUserCount_ = pixel && d.ps ? d.psUserCount : 0;
         if (psUserCount_) std::copy(d.psUser, d.psUser + 16, psUser_.begin());
-        // Now the last draw, for sameDraw.
+        // Now the last draw, for sameDraw, whose sameCode needs these
+        // programs' heads (a scan made on another thread recorded none here).
+        for (const auto address : e.at) if (address && !heads_.count(address)) checkCode(address);
         reads_ = e.reads; readBytes_ = e.bytes; last_ = key; lastDraw_ = true; indexBoundsUsed_ = false;
         ++recalled;
         return true;

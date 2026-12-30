@@ -545,7 +545,9 @@ int main(int argc, char** argv) {
             for (std::size_t k = 0; k < run.size(); ++k) {
                 PM4ResourceScanner::Prepared prepared;
                 if (prescan.take(k, prepared)) { fresh.adopt(std::move(prepared)); ++taken; }
-                const auto& ranges = fresh.recall(run[k]) ? fresh.lastRanges() : fresh.scan(run[k]);
+                const bool recalled = fresh.recall(run[k]);
+                if (recalled) assert(fresh.sameDraw(run[k])); // the next identical draw takes it as the last one
+                const auto& ranges = recalled ? fresh.lastRanges() : fresh.scan(run[k]);
                 assert(ranges.size() == expected[k].size());
                 for (std::size_t r = 0; r < ranges.size(); ++r) assert(ranges[r].base == expected[k][r].base && ranges[r].size == expected[k][r].size);
             }

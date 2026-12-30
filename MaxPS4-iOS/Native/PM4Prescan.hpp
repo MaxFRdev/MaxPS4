@@ -59,15 +59,18 @@ public:
         ++generation_;
         wake_.notify_all();
     }
-    // The scan of draws[k] if a worker made it (waiting while one makes it);
-    // false when none did, the draw then claimed for the caller to scan.
+    // The scan of draws[k] if a worker made it; false otherwise, the draw then
+    // the caller's to scan. One a worker is still making is not waited for
+    // (a worker preempted mid-scan held the submission thread for
+    // milliseconds in the replay): the worker drops it when done.
     bool take(std::size_t k, PM4ResourceScanner::Prepared& out) {
         if (k >= count_) return false;
         Slot& slot = slots_[k];
-        int state = free;
-        if (slot.state.compare_exchange_strong(state, taken, std::memory_order_acq_rel)) return false;
-        while ((state = slot.state.load(std::memory_order_acquire)) == scanning) std::this_thread::yield();
-        if (state != done) return false;
+        int state = slot.state.load(std::memory_order_acquire);
+        while (state != done) {
+            if (state == taken) return false;
+            if (slot.state.compare_exchange_weak(state, taken, std::memory_order_acq_rel)) return false;
+        }
         out = std::move(slot.prepared);
         slot.state.store(taken, std::memory_order_relaxed);
         return true;
@@ -82,7 +85,7 @@ public:
     }
     const PM4Draw* draws() const { return live_ ? draws_ : nullptr; }
     std::size_t count() const { return live_ ? count_ : 0; }
-    std::atomic<unsigned> scanned{0};
+    std::atomic<unsigned> scanned{0}, dropped{0};
 
 private:
     enum : int { free = 0, scanning = 1, done = 2, taken = 3 };
@@ -109,8 +112,9 @@ private:
                 w.scanner->vertexExportsWanted = exports_;
                 w.scanner->prepare(draws[k], jobs_[k].pixel, slot.prepared);
                 w.scanner->tableLoads = nullptr;
-                scanned.fetch_add(1, std::memory_order_relaxed);
-                slot.state.store(done, std::memory_order_release);
+                state = scanning;
+                if (slot.state.compare_exchange_strong(state, done, std::memory_order_acq_rel)) scanned.fetch_add(1, std::memory_order_relaxed);
+                else { slot.prepared = {}; ++dropped; } // taken meanwhile: the caller scanned it
             }
             lock.lock();
             if (--active_ == 0) idle_.notify_all();
