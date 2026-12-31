@@ -504,6 +504,9 @@ int main(int argc, char** argv) {
         const auto firstImages = recalling.images();
         PM4Draw other = d; other.psUser[0] ^= 0x100;
         recalling.scan(other);
+        assert(!recalling.recall(d)); // seen once: not kept
+        recalling.scan(d); // seen again: kept
+        recalling.scan(other);
         assert(recalling.recall(d));
         assert(recalling.recalled == 1 && recalling.lastRanges().size() == first.size());
         for (std::size_t k = 0; k < first.size(); ++k)

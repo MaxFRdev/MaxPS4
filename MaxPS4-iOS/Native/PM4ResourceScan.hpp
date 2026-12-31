@@ -22,6 +22,7 @@
 #include <map>
 #include <tuple>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace maxps4::gpu {
 struct PM4Range { std::uint64_t base = 0, size = 0; };
@@ -307,7 +308,13 @@ private:
     static constexpr std::size_t recallMax = 16384, recallBytesMax = 32u << 20;
     std::unordered_map<Inputs, Recalled, InputsHash> recall_;
     std::size_t recallBytes_ = 0;
+    // Only a draw seen before is kept: in Sleeping Dogs most keys never come
+    // back (their registers point into per-frame rings), and keeping every
+    // scan only copied it and cleared the store (948 times in 5 min).
+    std::unordered_set<std::uint64_t> seen_;
     void remember() {
+        if (seen_.size() >= 4 * recallMax) seen_.clear();
+        if (seen_.insert(InputsHash{}(last_)).second) return;
         Recalled e;
         fill(e);
         store(last_, std::move(e));
