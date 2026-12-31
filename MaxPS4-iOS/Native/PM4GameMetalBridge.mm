@@ -343,9 +343,11 @@ struct GameMetalState {
           queue([device newCommandQueue]), displayEvent([device newSharedEvent]), nativeTextures(nativeTextures) {
         captureReader = reader;
         // The engine's reader (PS4GuestMemory::read) is safe on any thread:
-        // draws' scans are made ahead on other threads (PM4MetalRenderer::prescan).
-        // MAXPS4_PRESCAN=0 leaves them all on the submission thread.
-        if (const char* v = std::getenv("MAXPS4_PRESCAN"); !(v && std::strcmp(v, "0") == 0))
+        // with MAXPS4_PRESCAN=1, draws' scans are made ahead on other threads
+        // (PM4MetalRenderer::prescan). Off by default: Sleeping Dogs is limited
+        // by the GPU once the scans are cheap, and three more busy threads only
+        // heat a fanless Mac or an iPhone, whose GPU then slows down.
+        if (const char* v = std::getenv("MAXPS4_PRESCAN"); v && std::strcmp(v, "1") == 0)
             renderer.threadSafeRead = [reader](uint64_t a, void* d, size_t n) { return bool(reader(a, d, n)); };
         collector.depthOnlyDraws = true; // Depth pre-passes and clears reach the renderer.
         renderer.manySamples = 1; // Every textured program native only: see PM4MetalRenderer::manySamples.
