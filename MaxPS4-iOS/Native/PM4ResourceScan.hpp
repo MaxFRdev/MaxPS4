@@ -548,9 +548,19 @@ public:
     // from the user SGPRs, as most are constants of the same tables. A wrong guess
     // is harmless, the program checks the address and searches. False: no site.
     bool scalarTable(const std::vector<GCNScalarSite>& sites, std::size_t words, std::vector<std::uint32_t>& table) const {
+        return scalarTable(sites, words, table, psUser_.data(), psUserCount_, true);
+    }
+    // A vertex program's table: its lane does not read its loads, so they
+    // are rebuilt in program order from the draw's user SGPRs.
+    bool vertexScalarTable(const std::vector<GCNScalarSite>& sites, std::size_t words, std::vector<std::uint32_t>& table,
+                           const std::uint32_t* user, unsigned userCount) const {
+        return scalarTable(sites, words, table, user, userCount, false);
+    }
+    bool scalarTable(const std::vector<GCNScalarSite>& sites, std::size_t words, std::vector<std::uint32_t>& table,
+                     const std::uint32_t* user, unsigned userCount, bool scanned) const {
         table.assign(words, 0);
         bool any = false;
-        for (const auto& load : scalarLoads_) {
+        if (scanned) for (const auto& load : scalarLoads_) {
             const auto site = std::lower_bound(sites.begin(), sites.end(), load.pc, [](const GCNScalarSite& s, std::uint64_t pc) { return s.pc < pc; });
             if (site == sites.end() || site->pc != load.pc || site->count != load.count) continue;
             table[site->offset] = std::uint32_t(load.address);
@@ -560,12 +570,12 @@ public:
         }
         // A straight-line shader's loads already supplied the whole table.
         // Reconstructing the scalar registers only helps on paths not scanned.
-        if (scalarLoads_.size() >= sites.size() && std::all_of(sites.begin(), sites.end(), [&](const GCNScalarSite& site) {
+        if (scanned && scalarLoads_.size() >= sites.size() && std::all_of(sites.begin(), sites.end(), [&](const GCNScalarSite& site) {
             return table[site.offset] || table[site.offset + 1];
         })) return any;
 
         std::array<std::uint32_t, 128> s{};
-        std::copy(psUser_.begin(), psUser_.begin() + std::min<std::size_t>(psUserCount_, 16), s.begin());
+        std::copy(user, user + std::min<unsigned>(userCount, 16), s.begin());
         for (const auto& site : sites) {
             std::uint32_t word = 0;
             if (!memory_.read(site.pc, &word, 4) || (word >> 27) != 0x18) continue; // Not a scalar load.
@@ -579,7 +589,7 @@ public:
                 for (unsigned k = 0; k < 4; ++k) {
                     const std::uint32_t from = site.from[k];
                     if (!from) continue;
-                    if (from < 0x1000) s[base + k] = from - 1 < std::min<unsigned>(psUserCount_, 16) ? psUser_[from - 1] : 0;
+                    if (from < 0x1000) s[base + k] = from - 1 < std::min<unsigned>(userCount, 16) ? user[from - 1] : 0;
                     else s[base + k] = table[sites[(from - 0x1000) / 16].offset + 2 + from % 16];
                 }
                 const std::uint64_t offset = word & 0x100 ? 4ull * (word & 0xff) : s[word & 0xff];

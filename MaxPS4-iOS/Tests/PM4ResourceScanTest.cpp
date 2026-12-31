@@ -625,6 +625,18 @@ int main(int argc, char** argv) {
     const std::vector<GCNScalarSite> skipped = {{skipping + 4, 1, 0}};
     assert(reused.scalarTable(skipped, 3, table));
     assert(table[0] == 0x13800 && table[1] == 0 && table[2] == 0xabcd1234);
+    // A vertex program's table: rebuilt from the user SGPRs given, never from
+    // the pixel lane's loads (the last scan's ps reads nothing here).
+    {
+        std::uint32_t vsUser[16] = {};
+        vsUser[12] = 0x13800;
+        assert(reused.vertexScalarTable(skipped, 3, table, vsUser, 14));
+        assert(table[0] == 0x13800 && table[1] == 0 && table[2] == 0xabcd1234);
+        reused.scan(d); // Its pixel lane reads quadPS + 8: not part of a vertex table.
+        assert(!reused.vertexScalarTable(sites, 7, table, vsUser, 0) || (table[3] == 0 && table[4] == 0));
+        vsUser[12] = 0;
+        assert(!reused.vertexScalarTable(skipped, 3, table, vsUser, 14) && table[2] == 0);
+    }
     {
         unsigned reads = 0;
         bool splitRead = false;

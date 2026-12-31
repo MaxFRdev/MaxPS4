@@ -41,6 +41,10 @@ struct GCNTranslateOptions {
     // Each draw gets a complete table of scalar values (PM4ResourceScanner::scalarTable):
     // loads whose address is proved the same on every path read it without a check.
     bool directLoads = false;
+    // A vertex program's scalar loads too (its constants, read for every
+    // vertex with a search through the draw's ranges): their values come from
+    // the draw's table (gcnMetalVertexPart's U, GCN_DRAW_VS_SITES).
+    bool vertexSites = false;
 };
 struct GCNTranslation {
     std::string error;           // empty on success
@@ -689,7 +693,8 @@ private:
         // the draw's ranges: the value the CPU scan read at this same address comes
         // from the table instead, a load that costs a fraction of it.
         std::string hitOne, hitMany;
-        if (options_.stage == GCNStage::pixel) {
+        const bool vertex = options_.stage == GCNStage::vertex;
+        if (options_.stage == GCNStage::pixel || (vertex && options_.vertexSites)) {
             const std::string at = std::to_string(out_.siteWords) + "u";
             const std::uint32_t site = std::uint32_t(out_.sites.size());
             out_.sites.push_back({4ull * i.word, count, out_.siteWords});
@@ -697,6 +702,9 @@ private:
             // The base registers proved: no address to compute, check or search.
             const unsigned regs = i.opcode >= 8 ? 4 : 2;
             bool direct = options_.directLoads && inOrder_ && (i.word0 & 0x100) && base + regs <= 104;
+            // A vertex table is rebuilt from the user SGPRs alone, not read by
+            // a scan: each of its loads checks its address (a miss reads memory).
+            direct = direct && !vertex;
             for (unsigned k = 0; direct && k < regs; ++k) direct = known_[base + k] != 0;
             if (direct) {
                 std::array<std::uint32_t, 6> key{i.opcode, i.word0 & 0xff, 0, 0, 0, 0};
@@ -1662,6 +1670,7 @@ struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; 
 #define GCN_DRAW_FLIP_Y 2u
 #define GCN_DRAW_SITES 4u
 #define GCN_DRAW_INDEXED 8u
+#define GCN_DRAW_VS_SITES 16u
 GCN_FN float gf(uint x) { return as_type<float>(x); }
 GCN_FN uint gu(float f) { return as_type<uint>(f); }
 GCN_FN ulong gcn_u64(uint lo, uint hi) { return ulong(lo) | (ulong(hi) << 32); }
@@ -2069,7 +2078,10 @@ inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::strin
                 s += "    float4 p" + std::to_string(p) + " [[user(locn" + std::to_string(p) + ")" + ((flatParams >> p) & 1 ? ", flat" : "") + "]];\n";
         s += "};\n";
     }
-    s += "GCN_FN GCNVaryings gcn_run_vertex(uint index, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
+    const bool sites = !vs.sites.empty();
+    // U before iid: gcnMetalNativeEntry's patterns still find the ends.
+    s += "GCN_FN GCNVaryings gcn_run_vertex(uint index, " + std::string(sites ? "constant uint* U, " : "") +
+         "uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D) {\n"
          "    GCNLane L; gcn_lane_init(L);\n";
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    L.param[" + std::to_string(p) + "] = float4(0.0f);\n";
@@ -2077,14 +2089,15 @@ inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::strin
          // v1/v2: the instance divided by VGT_INSTANCE_STEP_RATE_0/1 (0 in a
          // state left unset reads as 1); v3: the instance.
          "    L.vinit[0] = index; L.vinit[1] = iid / max(1u, D.stepRate[0]); L.vinit[2] = iid / max(1u, D.stepRate[1]); L.vinit[3] = iid;\n"
-         "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u }; M.s = S;\n"
+         "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u }; M.s = S;\n" +
+         std::string(sites ? "    if ((D.flags & GCN_DRAW_VS_SITES) != 0u) M.u = U;\n" : "") +
          "    " + vsName + "(L, M, Q);\n"
          "    GCNVaryings o; o.position = L.pos;\n";
     for (unsigned p = 0; p < 32; ++p)
         if ((vs.params >> p) & 1) s += "    o.p" + std::to_string(p) + " = L.param[" + std::to_string(p) + "];\n";
     s += "    return o;\n}\n"
          "vertex " + std::string(pointSize > 0.0f ? "GCNPointVaryings" : "GCNVaryings") + " gcn_vertex(uint vid [[vertex_id]], uint iid [[instance_id]],\n"
-         "    device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]],\n"
+         "    " + std::string(sites ? "constant uint* U [[buffer(4)]], " : "") + "device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]],\n"
          "    device const uint* indices [[buffer(2)]] GCN_SLOT_PARAMS) {\n"
          "    GCNSlots S = GCN_SLOT_ARGS;\n"
          // One call site for the program, in a loop: with a call per corner
@@ -2102,7 +2115,7 @@ inline std::string gcnMetalVertexPart(const GCNTranslation& vs, const std::strin
          // index itself (the GPU then runs the program once per vertex
          // reused, not once per index).
          "    const bool indexed = (D.flags & GCN_DRAW_INDEXED) != 0u;\n"
-         "    for (uint j = 0u; j < n; ++j) got[j] = gcn_run_vertex(indexed ? at[j] : indices[at[j]], iid, mem, S, D);\n"
+         "    for (uint j = 0u; j < n; ++j) got[j] = gcn_run_vertex(indexed ? at[j] : indices[at[j]], " + std::string(sites ? "U, " : "") + "iid, mem, S, D);\n"
          "    GCNVaryings o = got[0];\n"
          "    if (n == 3u) {\n"
          "        o.position = got[1].position + got[2].position - got[0].position;\n";
