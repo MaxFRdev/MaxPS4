@@ -79,6 +79,17 @@ struct FrameTimingSamples {
         return out;
     }
 };
+// The GPU slows down with heat on a fanless Mac or an iPhone: measurements
+// are only comparable at the same state (NSProcessInfo.thermalState).
+NSString* thermalText() {
+    switch (NSProcessInfo.processInfo.thermalState) {
+    case NSProcessInfoThermalStateNominal: return @"normal";
+    case NSProcessInfoThermalStateFair: return @"tiède";
+    case NSProcessInfoThermalStateSerious: return @"chaud (bridé)";
+    case NSProcessInfoThermalStateCritical: return @"critique";
+    }
+    return @"inconnu";
+}
 struct GameMetalState {
     std::mutex mutex;
     GCNMemory memory;
@@ -296,7 +307,7 @@ struct GameMetalState {
         if (renderer.rangeRefusedDraws) point(std::to_string(renderer.rangeRefusedDraws) + " dessins écartés : trop de mémoire à copier");
         if (!error.empty()) point("rendu arrêté : " + error);
         NSString* head = summary.empty() ? @"" : [NSString stringWithFormat:@"À regarder d'abord :%@\n", U(summary)];
-        return [head stringByAppendingString:[NSString stringWithFormat:@"Metal : %u dessins, %u rendus, %u échecs, %u passes, %u buffers créés, %u réutilisés, %u grandes zones partagées (%u lues sans copie) · %llu Mio alloués par Metal\nIgnorés : %u dessins sans cible couleur · %zu cibles\nCalculs : %u reçus, %u exécutés, %u sans effet visible, %u refusés%@%@ · %u kernels (%u avec LDS, %u optimisés ensuite, premières compilations attendues %.1f s, au plus %.1f s) · %u images synchronisées · dernier : %@\nSondes de copie : %llu (dernier échantillon, une image sur 60 au plus)\nPixel central affiché : R %u V %u B %u A %u\nPixel central des cibles (octets dans l'ordre de la texture) :%@\nÉchantillons dessinés par dessin (dernier lot) :%@\nDessins du dernier lot :%@\nProgrammes des premiers dessins :%@\nDernier ignoré : %@\nDernier calcul : %@\nAffichage : %u images copiées, %u sans cible Metal (dernière 0x%llx)\nDernier lot : CPU %.2f ms · GPU %@ ms · attente %.2f ms\nCopie image : CPU %.2f ms · GPU %@ ms%@%@",
+        return [head stringByAppendingString:[NSString stringWithFormat:@"Metal : %u dessins, %u rendus, %u échecs, %u passes, %u buffers créés, %u réutilisés, %u grandes zones partagées (%u lues sans copie) · %llu Mio alloués par Metal\nIgnorés : %u dessins sans cible couleur · %zu cibles\nCalculs : %u reçus, %u exécutés, %u sans effet visible, %u refusés%@%@ · %u kernels (%u avec LDS, %u optimisés ensuite, premières compilations attendues %.1f s, au plus %.1f s) · %u images synchronisées · dernier : %@\nSondes de copie : %llu (dernier échantillon, une image sur 60 au plus)\nPixel central affiché : R %u V %u B %u A %u\nPixel central des cibles (octets dans l'ordre de la texture) :%@\nÉchantillons dessinés par dessin (dernier lot) :%@\nDessins du dernier lot :%@\nProgrammes des premiers dessins :%@\nDernier ignoré : %@\nDernier calcul : %@\nAffichage : %u images copiées, %u sans cible Metal (dernière 0x%llx)\nDernier lot : CPU %.2f ms · GPU %@ ms · attente %.2f ms · état thermique %@\nCopie image : CPU %.2f ms · GPU %@ ms%@%@",
             stats.draws, stats.rendered, stats.failed, renderer.renderPasses, renderer.buffersBuilt, renderer.buffersReused, renderer.rangesShared, renderer.rangesMapped, (unsigned long long)(renderer.metalBytes() >> 20),
             stats.skipped, renderer.targetCount(), stats.dispatches, computeRun - renderer.dispatchesWithoutEffect,
             renderer.dispatchesWithoutEffect, computeRefused,
@@ -304,7 +315,7 @@ struct GameMetalState {
             U(renderer.lastDispatchNote().empty() ? std::string("aucun détail") : renderer.lastDispatchNote()),
             (unsigned long long)displayProbeCopies, (centre >> (centreBGRA ? 16 : 0)) & 0xff, (centre >> 8) & 0xff, (centre >> (centreBGRA ? 0 : 16)) & 0xff, centre >> 24, U(targetPixels),
             U(samples), U(lastDraws.empty() ? std::string(" aucun") : lastDraws), U(renderer.programListings), U(stats.lastSkipped + stats.depthReport() + renderer.depthReport() + stats.ignoredReport()), U(stats.lastDispatch), shown, absent, (unsigned long long)lastShown,
-            encodeMs, gpuText(renderGpuMs), waitMs, copyMs, gpuText(copyGpuMs), native,
+            encodeMs, gpuText(renderGpuMs), waitMs, thermalText(), copyMs, gpuText(copyGpuMs), native,
             // Why rendering stopped (the draw that failed is in no batch list).
             error.empty() ? (drawRefusal.empty() ? @"" : [NSString stringWithFormat:@"\nDernier dessin écarté : %@", U(drawRefusal)])
                           : [NSString stringWithFormat:@"\nÉchec Metal : %@", U(error)]]];
