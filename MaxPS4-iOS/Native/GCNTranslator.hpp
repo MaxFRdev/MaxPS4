@@ -2004,20 +2004,18 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
 }
 // The f16 conversions of translated programs by the GPU's own (v_cvt_pkrtz
 // for each exported colour: Sleeping Dogs' MRT programs made 12 and read 12
-// back per pixel, each a dozen integer steps and branches). Half's normal
-// range only, where the hardware is exact: a round to nearest moved back
-// toward zero (one unit of the result's bits) where it rounded away.
+// back per pixel, each a dozen integer steps and branches). No branch and no
+// call to the integer version: with them, Metal's compiler ran for over 18
+// minutes on MK1's PS 1800 (GCNCompileCostMetalTest). A round to nearest is
+// moved back toward zero (one unit of the result's bits) where it rounded
+// away; a NaN is GCN's 0x7e00. GCNComputeMetalTest checks every half and
+// 16 M floats against gcn_f16rtz and gcn_f16.
 GCN_FN uint gcn_cvt_f16rtz(float f) {
-    const float a = fabs(f);
-    if (!(a >= 6.103515625e-05f)) return gcn_f16rtz(f); // NaN, zero and f16 denormals
-    uint b = uint(as_type<ushort>(half(f)));
-    if (fabs(float(as_type<half>(ushort(b)))) > a) b -= 1u;
-    return b;
+    const uint b = uint(as_type<ushort>(half(f)));
+    const uint r = b - (fabs(float(as_type<half>(ushort(b)))) > fabs(f) ? 1u : 0u);
+    return isnan(f) ? 0x7e00u : r;
 }
-GCN_FN float gcn_cvt_f16(uint h) {
-    const uint e = (h >> 10) & 0x1fu;
-    return e == 0u || e == 31u ? gcn_f16(h) : float(as_type<half>(ushort(h & 0xffffu)));
-}
+GCN_FN float gcn_cvt_f16(uint h) { return float(as_type<half>(ushort(h & 0xffffu))); }
 // The draw's own pick (GCNTranslation::picks), the same for every pixel.
 GCN_FN bool gcn_pick_ready(GCNMemory M, uint at) { return M.u && (M.u[at] & 1u) != 0u; }
 GCN_FN GCNPick gcn_pick_at(GCNMemory M, uint at) {
