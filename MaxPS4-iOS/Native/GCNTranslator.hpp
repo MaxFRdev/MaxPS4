@@ -64,11 +64,21 @@ struct GCNTranslation {
     // draw's table of scalar values (address, then words: gcn_site_hit).
     std::vector<GCNScalarSite> sites;
     std::uint32_t siteWords = 0;
+    // pixel: the native texture choices (gcn_native_pick), each the T# and S#
+    // words as SGPR origins (1-20: L.user[n - 1]; 0x1000 + 16 * site + word: a
+    // site's word). The draw may make them on the CPU: gcnPickWords words each
+    // after the sites in the same table (gcn_pick_ready), read by every pixel
+    // instead of matched against the eight slots.
+    std::vector<std::array<std::uint32_t, 12>> picks;
     // The user SGPRs (bit N: s[N]) the translation read: s_swappc_b64 targets.
     // The rest of userData does not change it (a cache's key leaves them out).
     std::uint32_t userRead = 0;
     explicit operator bool() const { return error.empty(); }
 };
+
+// A pick made by the draw (GCNTranslation::picks): flags (1 made, 2 ok,
+// 4 sunorm, 8 exact), k, cx, cy, then w, h, iw, ih as floats.
+constexpr unsigned gcnPickWords = 8;
 
 class GCNTranslator {
 public:
@@ -149,9 +159,12 @@ private:
         const auto [found, added] = picks_.emplace(key, unsigned(picks_.size()));
         const std::string name = "gcn_pick" + std::to_string(found->second);
         if (added) {
-            pickHead_ += "    GCNPick " + name + " = gcn_native_pick(M, GCNRes8{{";
+            // Its table offset is known once every site is (emit: GCN_PICK_AT).
+            pickHead_ += "    GCNPick " + name + " = gcn_pick_ready(M, GCN_PICK_AT" + std::to_string(found->second) +
+                         ") ? gcn_pick_at(M, GCN_PICK_AT" + std::to_string(found->second) + ") : gcn_native_pick(M, GCNRes8{{";
             for (unsigned n = 0; n < 8; ++n) pickHead_ += words[n] + (n < 7 ? ", " : "}}, GCNRes4{{");
             for (unsigned n = 8; n < 12; ++n) pickHead_ += words[n] + (n < 11 ? ", " : "}});\n");
+            out_.picks.push_back(key);
         }
         return name;
     }
@@ -385,6 +398,10 @@ private:
             head += "    uint v" + std::to_string(n) + " = " + (n < 24 ? "L.vinit[" + std::to_string(n) + "]" : std::string("0u")) + ";\n";
         // Blocks are numbered by address: a fetch shader below the program
         // comes first, so execution starts at the entry's own block.
+        for (std::size_t n = out_.picks.size(); n-- > 0;) { // gcn_pick10 before gcn_pick1
+            const std::string mark = "GCN_PICK_AT" + std::to_string(n), at = std::to_string(out_.siteWords + gcnPickWords * n) + "u";
+            for (auto k = pickHead_.find(mark); k != std::string::npos; k = pickHead_.find(mark, k + at.size())) pickHead_.replace(k, mark.size(), at);
+        }
         head += pickHead_;
         head += "    bool scc = false; uint pc = " + std::to_string(index(entry)) + "u; bool running = true;\n"
                 "    (void)scc; (void)M; (void)Q; (void)running;\n";
@@ -1985,6 +2002,14 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
 #endif
     return p;
 }
+// The draw's own pick (GCNTranslation::picks), the same for every pixel.
+GCN_FN bool gcn_pick_ready(GCNMemory M, uint at) { return M.u && (M.u[at] & 1u) != 0u; }
+GCN_FN GCNPick gcn_pick_at(GCNMemory M, uint at) {
+    const uint f = M.u[at];
+    GCNPick p = { int(M.u[at + 1u]), (f & 2u) != 0u, (f & 4u) != 0u, (f & 8u) != 0u, M.u[at + 2u], M.u[at + 3u],
+                  as_type<float>(M.u[at + 4u]), as_type<float>(M.u[at + 5u]), as_type<float>(M.u[at + 6u]), as_type<float>(M.u[at + 7u]) };
+    return p;
+}
 #if GCN_NATIVE_TEXTURES
 // gcn_native_sample with the choice made: the same coordinates (gcn_native_uv).
 GCN_FN float4 gcn_sample_picked(GCNMemory M, GCNRes8 t, GCNPick p, bool unorm, float u, float v) {
@@ -2156,7 +2181,7 @@ inline std::string gcnMetalFragmentPart(std::uint32_t vsParams, const GCNTransla
     }
     s += std::string("fragment ")+(mrt ? "GCNFragmentMRT" : ps.mayKill ? "GCNFragment" : "float4")+
          " gcn_fragment(GCNVaryings in [[stage_in]], uint sampleCoverage [[sample_mask]],\n"
-         "    " + std::string(ps.sites.empty() ? "" : "constant uint* U [[buffer(4)]], ") +
+         "    " + std::string(ps.sites.empty() && ps.picks.empty() ? "" : "constant uint* U [[buffer(4)]], ") +
          "device const uchar* mem [[buffer(0)]], constant GCNDrawState& D [[buffer(1)]] GCN_SLOT_PARAMS) {\n"
          // Incoming raster coverage is independent of later fragment kills.
          "    const bool covered = sampleCoverage != 0u;\n"
@@ -2191,7 +2216,7 @@ inline std::string gcnMetalFragmentPart(std::uint32_t vsParams, const GCNTransla
         reg += sizes[bit];
     }
     s += "    GCNMemory M = { mem, D.base, D.size, D.ranges, D.rangeCount }; GCNQuad Q = { 0u }; M.s = GCNSlots GCN_SLOT_ARGS;\n";
-    if (!ps.sites.empty()) s += "    if ((D.flags & GCN_DRAW_SITES) != 0u) M.u = U;\n";
+    if (!ps.sites.empty() || !ps.picks.empty()) s += "    if ((D.flags & GCN_DRAW_SITES) != 0u) M.u = U;\n";
     s += "    " + psName + "(L, M, Q);\n";
     // An ordinary shader's saved-EXEC/WQM/restore sequence cannot kill a
     // covered pixel. Do not ask Metal to suppress helpers again at export.
