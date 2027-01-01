@@ -282,6 +282,9 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     if (!depthOnly) {
         ScalarSites& sites = scalarSites_[d.ps];
         sites.list = ps.sites; sites.words = ps.siteWords;
+        sites.picks = ps.picks;
+        sites.offsets.clear();
+        for (const auto& site : ps.sites) sites.offsets.push_back(site.offset);
         scalarLoadsAll += unsigned(ps.sites.size());
         sites.table.clear();
         for (const auto& site : ps.sites) if (site.from[0]) { ++scalarLoadsDirect; sites.table.push_back(site.pc); }
@@ -2665,19 +2668,15 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // The pixel program's scalar values as this draw's scan read them. Always
     // bound for a program that declares them, even empty: the compiler may read
     // a buffer argument before the test that guards it.
-    id<MTLBuffer> siteBuffer = nil;
-    bool siteBytes = false;
+    // Bound after the native textures, whose choices (picks) it ends with.
+    bool siteTableBound = false;
     const auto sites = pixel ? scalarSites_.find(d.ps) : scalarSites_.end();
-    if (sites != scalarSites_.end() && sites->second.words) {
+    if (sites != scalarSites_.end() && (sites->second.words || !sites->second.picks.empty())) {
         if (guest_ && !native_) siteTable_.assign(sites->second.words, 0); // Not scanned.
         else scanner_.scalarTable(sites->second.list, sites->second.words, siteTable_);
-        const std::size_t length = siteTable_.size() * sizeof(std::uint32_t);
-        if (length <= 4096) siteBytes = true;
-        else if ((siteBuffer = uploadBuffer(length, commands))) std::memcpy(siteBuffer.contents, siteTable_.data(), length);
-        else {
-            if (!batching_) endPass(encoder, commands);
-            return fail("scalar value table");
-        }
+        // Picks left 0: each pixel makes its own (gcn_pick_ready).
+        siteTable_.resize(sites->second.words + gcnPickWords * sites->second.picks.size(), 0u);
+        siteTableBound = true;
         drawState.flags |= scalarSites;
     }
     // The vertex program's constants, read here once instead of per vertex.
@@ -2709,8 +2708,6 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (pixel) [encoder setFragmentBytes:&drawState length:sizeof drawState atIndex:1];
     if (vertexSiteBytes) [encoder setVertexBytes:vertexSiteTable_.data() length:vertexSiteTable_.size() * sizeof(std::uint32_t) atIndex:4];
     else if (vertexSiteBuffer) [encoder setVertexBuffer:vertexSiteBuffer offset:0 atIndex:4];
-    if (siteBytes) [encoder setFragmentBytes:siteTable_.data() length:siteTable_.size() * sizeof(std::uint32_t) atIndex:4];
-    else if (siteBuffer) [encoder setFragmentBuffer:siteBuffer offset:0 atIndex:4];
     if (native_) {
         Stopwatch nativeWatch{nativeMs};
         // GCNNativeTexture at buffer(3), always bound: `enabled` 0 means none.
@@ -2733,7 +2730,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // scene that way, which read as zero, without a native texture.
         siteImages_.assign(scanner_.images().begin(), scanner_.images().end());
         siteSamplers_.assign(scanner_.samplers().begin(), scanner_.samplers().end());
-        if (sites != scalarSites_.end() && sites->second.words && siteTable_.size() == sites->second.words) {
+        if (sites != scalarSites_.end() && sites->second.words && siteTable_.size() >= sites->second.words) {
             const auto& list = sites->second.list;
             for (std::size_t n = 0; n < list.size() && siteImages_.size() < slotsMax; ++n) {
                 if (list[n].count != 8 || list[n].offset + 10 > siteTable_.size()) continue;
@@ -2779,6 +2776,50 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             descriptors[found++] = t;
         }
         nativeBound_ = found; nativeFiltered_ = filtered;
+        // The program's texture choices, as gcn_native_pick makes them from
+        // the same words and slots: made once here, not by every pixel.
+        // MAXPS4_CPU_PICKS=0: every pixel makes them, as before.
+        static const bool cpuPicks = [] { const char* v = std::getenv("MAXPS4_CPU_PICKS"); return !v || std::strcmp(v, "0") != 0; }();
+        if (cpuPicks && siteTableBound && !sites->second.picks.empty()) {
+            const auto& info = sites->second;
+            for (std::size_t n = 0; n < info.picks.size(); ++n) {
+                std::uint32_t w[12];
+                bool known = true;
+                for (unsigned j = 0; j < 12 && known; ++j) {
+                    const std::uint32_t from = info.picks[n][j];
+                    if (from >= 0x1000) {
+                        const std::uint32_t site = (from - 0x1000) / 16, word = (from - 0x1000) % 16;
+                        known = site < info.offsets.size() && info.offsets[site] + 2 + word < info.words;
+                        if (known) w[j] = siteTable_[info.offsets[site] + 2 + word];
+                    } else if (from >= 1 && from <= 17) w[j] = drawState.psUser[from - 1];
+                    else known = false;
+                }
+                if (!known) continue;
+                std::uint32_t* out = siteTable_.data() + info.words + gcnPickWords * n;
+                const std::array<std::uint32_t, 8> t = {w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]};
+                const std::array<std::uint32_t, 4> sd = {w[8], w[9], w[10], w[11]};
+                int k = -1;
+                for (unsigned m = 0; m < found && k < 0; ++m) if (descriptors[m] == t) k = int(m);
+                const float one = 1.0f;
+                std::uint32_t oneBits; std::memcpy(&oneBits, &one, 4);
+                // gcn_native_pick's defaults: no slot, or a 3D image.
+                out[0] = 1u | 8u; out[1] = std::uint32_t(-1); out[2] = out[3] = 0;
+                out[4] = out[5] = out[6] = out[7] = oneBits;
+                ++picksMade;
+                if (k < 0 || (t[3] >> 28) == 10u) continue;
+                const bool usable = ((enabled >> unsigned(k < 4 ? 4 + k : 8 + k)) & 1u) && samplerWords[k] == sd;
+                const std::uint32_t tw = (t[2] & 0x3fff) + 1, th = ((t[2] >> 14) & 0x3fff) + 1;
+                const std::uint32_t iw = std::uint32_t(images[k].width), ih = std::uint32_t(images[k].height);
+                const bool sunorm = (sd[0] >> 15) & 1, exact = iw == tw && ih == th;
+                const std::uint32_t cx = sd[0] & 7, cy = (sd[0] >> 3) & 7;
+                const bool ok = usable && iw >= tw && ih >= th && (exact || ((cx == 0 || cx == 2) && (cy == 0 || cy == 2)));
+                const float sizes[4] = {float(tw), float(th), float(iw), float(ih)};
+                out[0] = 1u | (ok ? 2u : 0u) | (sunorm ? 4u : 0u) | (exact ? 8u : 0u);
+                out[1] = std::uint32_t(k); out[2] = cx; out[3] = cy;
+                std::memcpy(out + 4, sizes, sizeof sizes);
+                if (ok) ++picksOk;
+            }
+        }
         // MAXPS4_TRACE_PS=<adresse> : les T# d'un programme de pixels, lues ou refusées, et sa table de sites.
         // MAXPS4_TRACE_TARGET=<adresse> : de même pour chaque dessin dans cette cible de couleur.
         static const std::uint64_t tracePs = [] { const char* v = std::getenv("MAXPS4_TRACE_PS"); return v ? std::strtoull(v, nullptr, 0) : 0ull; }();
@@ -2867,6 +2908,19 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (pixel) [encoder setFragmentBuffer:arguments offset:0 atIndex:3];
             if (found) ++nativeDraws;
             nativeViews += found;
+        }
+    }
+    // Always bound for a program that declares it, even empty: the compiler
+    // may read a buffer argument before the test that guards it.
+    if (siteTableBound) {
+        const std::size_t length = siteTable_.size() * sizeof(std::uint32_t);
+        if (length <= 4096) [encoder setFragmentBytes:siteTable_.data() length:length atIndex:4];
+        else if (id<MTLBuffer> siteBuffer = uploadBuffer(length, commands)) {
+            std::memcpy(siteBuffer.contents, siteTable_.data(), length);
+            [encoder setFragmentBuffer:siteBuffer offset:0 atIndex:4];
+        } else {
+            if (!batching_) endPass(encoder, commands);
+            return fail("scalar value table");
         }
     }
     const std::size_t bytes = d.indices.size() * sizeof(std::uint32_t);

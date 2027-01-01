@@ -85,13 +85,22 @@ int main(int argc, char** argv) {
     arena.code(coverageProgram,{0xc0c80100,0xc08c0108,0xf0800f00,0x00c40802,0xf800180f,0x0b0a0908,0xbf810000});
     const auto picked=translateGCN(arena.memory,coverageProgram,direct);
     if (!picked) std::printf("%s\n", picked.error.c_str());
-    assert(picked && picked.source.find("GCNPick gcn_pick0 = gcn_native_pick(M, GCNRes8{{gcn_site_word(M, 0u, 0u), ")!=std::string::npos);
+    // The draw may make the choice itself, after the sites in their table.
+    assert(picked && picked.siteWords == 16 && picked.picks.size() == 1);
+    assert(picked.picks[0][0] == 0x1000 && picked.picks[0][7] == 0x1007 && picked.picks[0][8] == 0x1010 && picked.picks[0][11] == 0x1013);
+    assert(picked.source.find("GCNPick gcn_pick0 = gcn_pick_ready(M, 16u) ? gcn_pick_at(M, 16u) : gcn_native_pick(M, GCNRes8{{gcn_site_word(M, 0u, 0u), ")!=std::string::npos);
+    {
+        const std::uint32_t cntl[32] = {};
+        const std::string entry = gcnMetalFragmentEntry(1, picked, "ps_quad", 0x302, cntl, true);
+        assert(entry.find("constant uint* U [[buffer(4)]]") != std::string::npos && entry.find("M.u = U;") != std::string::npos);
+    }
     assert(picked.source.find("GCNRes4{{gcn_site_word(M, 10u, 0u), ")!=std::string::npos);
     assert(picked.source.find("gcn_sample_pick(M, t, sm, gcn_pick0, false, gf(v2), gf(v3), gf(v4))")!=std::string::npos);
     {
         const std::string kept = gcnPruneMetal(gcnMetalPrelude(true) + picked.source +
             "fragment float4 gcn_fragment(GCNMemory M) { GCNLane L; GCNQuad Q; ps_quad(L, M, Q); return L.color[0]; }\n");
         assert(kept.find("GCNPick gcn_native_pick(") != std::string::npos && kept.find("float4 gcn_sample_picked(") != std::string::npos && kept.find("gcn_sample_unpicked3(") != std::string::npos);
+        assert(kept.find("GCNPick gcn_pick_at(") != std::string::npos && kept.find("bool gcn_pick_ready(") != std::string::npos);
         assert(kept.find("struct GCNPick {") != std::string::npos && kept.find("gcn_native_match(GCNMemory") != std::string::npos);
     }
     const auto unpicked=translateGCN(arena.memory,coverageProgram,ps);

@@ -95,7 +95,8 @@ public:
     std::string fillRefusal;
     unsigned pipelinesReplaced = 0; // Size builds replaced by their default build.
     unsigned scalarLoadsDirect = 0, scalarLoadsAll = 0; // Pixel programs translated so far.
-    unsigned vertexSiteDraws = 0; // Draws whose vertex program read its constants from a table.
+    unsigned vertexSiteDraws = 0;
+    unsigned picksMade = 0, picksOk = 0; // Native texture choices made per draw on the CPU. // Draws whose vertex program read its constants from a table.
     bool nativeSamplesOnly = false; // Tests only: no software filtering, see the pipeline source.
     bool refuseNativeSamplers = false; // Tests only: every S# refused by Metal, filtered in software (the reference).
     GCNOutline outline;             // runtime functions kept out of line (gcnOutlineMetal)
@@ -386,7 +387,11 @@ private:
     std::map<std::uint64_t, bool> psMayKill_;
     // Each pixel program's scalar loads, by program address, sorted by pc.
     // `table`: the sites read from the table alone (from[0] set), sorted, for the scan.
-    struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
+    // `picks`: its native texture choices (GCNTranslation::picks), made here
+    // per draw, after the sites in the table; `offsets`: the sites' offsets
+    // in the translation's order, which the picks name.
+    struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table;
+                         std::vector<std::array<std::uint32_t, 12>> picks; std::vector<std::uint32_t> offsets; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
     // Each vertex program's scalar loads, by address, per translation (its
