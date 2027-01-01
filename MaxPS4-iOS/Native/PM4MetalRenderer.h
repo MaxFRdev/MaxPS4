@@ -95,6 +95,7 @@ public:
     std::string fillRefusal;
     unsigned pipelinesReplaced = 0; // Size builds replaced by their default build.
     unsigned scalarLoadsDirect = 0, scalarLoadsAll = 0; // Pixel programs translated so far.
+    unsigned vertexSiteDraws = 0; // Draws whose vertex program read its constants from a table.
     bool nativeSamplesOnly = false; // Tests only: no software filtering, see the pipeline source.
     bool refuseNativeSamplers = false; // Tests only: every S# refused by Metal, filtered in software (the reference).
     GCNOutline outline;             // runtime functions kept out of line (gcnOutlineMetal)
@@ -388,6 +389,13 @@ private:
     struct ScalarSites { std::vector<GCNScalarSite> list; std::size_t words = 0; std::vector<std::uint64_t> table; };
     std::map<std::uint64_t, ScalarSites> scalarSites_;
     std::vector<std::uint32_t> siteTable_;
+    // Each vertex program's scalar loads, by address, per translation (its
+    // fetch shader: the user SGPRs it read). Their values, the same for every
+    // vertex, are read once per draw (vertexSiteTable_, GCN_DRAW_VS_SITES).
+    struct VertexSites { std::uint32_t userRead = 0; std::uint32_t user[16] = {}; std::vector<GCNScalarSite> list; std::size_t words = 0; };
+    std::map<std::uint64_t, std::vector<VertexSites>> vertexSites_;
+    std::vector<std::uint32_t> vertexSiteTable_;
+    const VertexSites* findVertexSites(const PM4Draw& d) const;
     std::vector<std::pair<std::array<std::uint32_t, 8>, id<MTLTexture>>> preNative_; // this draw's images looked up before its copies
     std::vector<std::array<std::uint32_t, 8>> siteImages_;
     std::vector<std::array<std::uint32_t, 4>> siteSamplers_;

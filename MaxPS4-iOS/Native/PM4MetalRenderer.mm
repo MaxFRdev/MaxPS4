@@ -31,7 +31,12 @@ static_assert(sizeof(DrawState) == 552, "GCNDrawState layout");
 // Must match GCNDispatchState in gcnMetalComputeEntry().
 struct DispatchState { std::uint64_t base, size; std::uint32_t user[16], userCount, rsrc2, rangeCount, ldsBytes; std::uint64_t ranges[48]; };
 static_assert(sizeof(DispatchState) == 480, "GCNDispatchState layout");
-constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4, indexedDraw = 8;
+constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4, indexedDraw = 8, vertexScalarSites = 16;
+// MAXPS4_VS_SITES=0: vertex programs read their constants from memory per vertex.
+bool vertexSitesEnabled() {
+    static const bool on = [] { const char* v = std::getenv("MAXPS4_VS_SITES"); return !v || std::strcmp(v, "0") != 0; }();
+    return on;
+}
 
 // CB_BLEND factor codes to Metal; dual-source factors remain unsupported.
 bool blendFactor(unsigned code, MTLBlendFactor& out) {
@@ -226,6 +231,7 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
     GCNTranslateOptions vsOptions;
     vsOptions.stage = GCNStage::vertex; vsOptions.name = "vs_program"; vsOptions.userCount = d.vsUserCount;
     for (unsigned k = 0; k < 16; ++k) vsOptions.userData[k] = d.vsUser[k];
+    vsOptions.vertexSites = vertexSitesEnabled() && (native_ || !guest_); // A table built from memory each draw.
     GCNTranslateOptions psOptions;
     psOptions.name = "ps_program"; psOptions.userCount = d.psUserCount;
     psOptions.directLoads = native_ || !guest_; // Each draw is scanned: its table is complete.
@@ -259,6 +265,19 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
         if (untranslatedPrograms_.insert({d.vs, d.ps}).second) ++untranslatedReasons[reason];
         untranslated_ = true;
         return nil;
+    }
+    if (!vs.sites.empty()) {
+        auto& kept = vertexSites_[d.vs];
+        auto same = std::find_if(kept.begin(), kept.end(), [&](const VertexSites& e) {
+            if (e.userRead != vs.userRead) return false;
+            for (unsigned k = 0; k < 16; ++k) if ((vs.userRead >> k & 1) && e.user[k] != d.vsUser[k]) return false;
+            return true;
+        });
+        if (same == kept.end()) { if (kept.size() >= 16) kept.clear(); kept.emplace_back(); same = kept.end() - 1; }
+        same->userRead = vs.userRead;
+        std::copy(d.vsUser, d.vsUser + 16, same->user);
+        same->list = vs.sites; same->words = vs.siteWords;
+        std::sort(same->list.begin(), same->list.end(), [](const GCNScalarSite& a, const GCNScalarSite& b) { return a.pc < b.pc; });
     }
     if (!depthOnly) {
         ScalarSites& sites = scalarSites_[d.ps];
@@ -599,9 +618,20 @@ id<MTLRenderPipelineState> PM4MetalRenderer::findPipeline(const PM4Draw& d, MTLP
 // SGPRs only matter where the translation read them (userRead: the fetch
 // shader's address): CoD's draws change the others (constant buffers,
 // tables) all the time, and of 1302 translations, 5 were found here.
+const PM4MetalRenderer::VertexSites* PM4MetalRenderer::findVertexSites(const PM4Draw& d) const {
+    const auto found = vertexSites_.find(d.vs);
+    if (found == vertexSites_.end()) return nullptr;
+    for (const auto& e : found->second) {
+        bool same = true;
+        for (unsigned k = 0; k < 16 && same; ++k) same = !(e.userRead >> k & 1) || e.user[k] == d.vsUser[k];
+        if (same) return &e;
+    }
+    return nullptr;
+}
+
 GCNTranslation PM4MetalRenderer::translateCached(std::uint64_t address, const GCNTranslateOptions& options) {
     std::string key(reinterpret_cast<const char*>(&address), sizeof address);
-    const std::uint32_t flags[3] = {std::uint32_t(options.stage), options.userCount, options.directLoads};
+    const std::uint32_t flags[3] = {std::uint32_t(options.stage), options.userCount, options.directLoads | std::uint32_t(options.vertexSites) << 1};
     key.append(reinterpret_cast<const char*>(flags), sizeof flags);
     key += options.name;
     // The program's memory may hold another program later (a level loaded):
@@ -2650,6 +2680,23 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         }
         drawState.flags |= scalarSites;
     }
+    // The vertex program's constants, read here once instead of per vertex.
+    // A load whose address the table does not hold reads memory as before.
+    id<MTLBuffer> vertexSiteBuffer = nil;
+    bool vertexSiteBytes = false;
+    if (vertexSitesEnabled() && (native_ || !guest_)) {
+        const VertexSites* vsSites = findVertexSites(d);
+        if (vsSites && vsSites->words &&
+            scanner_.vertexScalarTable(vsSites->list, vsSites->words, vertexSiteTable_, d.vsUser, d.vsUserCount)) {
+            const std::size_t length = vertexSiteTable_.size() * sizeof(std::uint32_t);
+            if (length <= 4096) vertexSiteBytes = true;
+            else if ((vertexSiteBuffer = uploadBuffer(length, commands))) std::memcpy(vertexSiteBuffer.contents, vertexSiteTable_.data(), length);
+            if (vertexSiteBytes || vertexSiteBuffer) { drawState.flags |= vertexScalarSites; ++vertexSiteDraws; }
+        }
+        // A program that declares the table has it bound, even unused (its
+        // flag clear): the compiler may read a buffer before the test.
+        if (!vertexSiteBytes && !vertexSiteBuffer) { vertexSiteTable_.assign(4, 0); vertexSiteBytes = true; }
+    }
     // A pipeline without a pixel program (most of CoD's draws, depth only)
     // reads nothing bound to the fragment stage.
     [encoder setVertexBuffer:memory offset:0 atIndex:0];
@@ -2660,6 +2707,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     if (pixel) [encoder setFragmentBuffers:slots offsets:slotOffsets withRange:NSMakeRange(5, slotCount)];
     [encoder setVertexBytes:&drawState length:sizeof drawState atIndex:1];
     if (pixel) [encoder setFragmentBytes:&drawState length:sizeof drawState atIndex:1];
+    if (vertexSiteBytes) [encoder setVertexBytes:vertexSiteTable_.data() length:vertexSiteTable_.size() * sizeof(std::uint32_t) atIndex:4];
+    else if (vertexSiteBuffer) [encoder setVertexBuffer:vertexSiteBuffer offset:0 atIndex:4];
     if (siteBytes) [encoder setFragmentBytes:siteTable_.data() length:siteTable_.size() * sizeof(std::uint32_t) atIndex:4];
     else if (siteBuffer) [encoder setFragmentBuffer:siteBuffer offset:0 atIndex:4];
     if (native_) {

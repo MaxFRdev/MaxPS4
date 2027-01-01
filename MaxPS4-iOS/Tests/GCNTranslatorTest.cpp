@@ -157,6 +157,22 @@ int main(int argc, char** argv) {
     // The translation depends on the call's user SGPRs alone (s[0:1]): the
     // others (here the vertex table) leave it unchanged (translateCached).
     assert(fetched.userRead == 3u && fetchedBelow.userRead == 3u);
+    // Vertex sites: the fetch shader's V# load checks the draw's table first,
+    // and the entry takes the table before the native patterns' anchors.
+    {
+        assert(fetched.sites.empty() && gcnMetalVertexEntry(fetched, "vs_fetch").find("buffer(4)") == std::string::npos);
+        GCNTranslateOptions tabled = fetch; tabled.vertexSites = true; tabled.directLoads = true;
+        const auto t = translateGCN(arena.memory, fetchVS, tabled);
+        assert(t && !t.sites.empty() && t.siteWords >= 2 + t.sites[0].count);
+        assert(t.source.find("gcn_site_hit(M, ") != std::string::npos);
+        for (const auto& site : t.sites) assert(!site.from[0]); // Never direct: each load checks its address.
+        const std::string entry = gcnMetalVertexEntry(t, "vs_fetch", 0, true);
+        assert(entry.find("constant uint* U [[buffer(4)]], device const uchar* mem [[buffer(0)]]") != std::string::npos);
+        assert(entry.find("gcn_run_vertex(uint index, constant uint* U, uint iid, device const uchar* mem, thread const GCNSlots& S, constant GCNDrawState& D, constant GCNNativeTexture& N) {") != std::string::npos);
+        assert(entry.find("indices[at[j]], U, iid, mem, S, D, N);") != std::string::npos);
+        assert(entry.find("if ((D.flags & GCN_DRAW_VS_SITES) != 0u) M.u = U;") != std::string::npos);
+        assert(entry.find("constant GCNNativeTexture& N [[buffer(3)]]") != std::string::npos);
+    }
     GCNTranslateOptions otherTable = fetch; otherTable.userData[2] = 0x12345678u; otherTable.userData[3] = 9;
     assert(translateGCN(arena.memory, fetchVS, otherTable).source == fetched.source);
     // With a loop the dispatcher stays; straight, a call to a fetch shader
