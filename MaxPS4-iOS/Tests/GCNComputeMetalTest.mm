@@ -438,46 +438,6 @@ int main() {
         }
         if (failed) { std::printf("FAIL GCN random ALU programs on Metal: %u of %u differ\n", failed, randomPrograms); return 1; }
         std::printf("PASS GCN compute on Metal: %u random ALU programs match the interpreter\n", randomPrograms);
-        {
-            // The f16 conversions by the GPU's own (gcn_cvt_f16rtz, gcn_cvt_f16)
-            // give the integer versions' bits: floats spread over every exponent,
-            // around half's smallest normal and its largest value, and every half.
-            const std::string f16Source = gcnMetalPrelude() + R"MSL(
-kernel void f16_check(device atomic_uint* bad [[buffer(0)]], device uint* first [[buffer(1)]], uint id [[thread_position_in_grid]]) {
-    const uint xs[4] = { id * 1021u + (id >> 12), 0x38000000u + (id & 0x00ffffffu), 0x477fc000u + (id & 0xffffu), (id * 1021u + (id >> 12)) ^ 0x80000000u };
-    for (uint n = 0u; n < 4u; ++n) {
-        const float f = as_type<float>(xs[n]);
-        if (gcn_cvt_f16rtz(f) != gcn_f16rtz(f)) { if (atomic_fetch_add_explicit(bad, 1u, memory_order_relaxed) == 0u) first[0] = xs[n]; }
-    }
-    const uint h = id & 0xffffu;
-    if (as_type<uint>(gcn_cvt_f16(h)) != as_type<uint>(gcn_f16(h))) { if (atomic_fetch_add_explicit(bad, 1u, memory_order_relaxed) == 0u) first[0] = 0xf1600000u | h; }
-}
-)MSL";
-            NSError* f16Error = nil;
-            MTLCompileOptions* f16Options = [MTLCompileOptions new];
-            if (@available(macOS 15.0, iOS 18.0, *)) f16Options.mathMode = MTLMathModeSafe;
-            id<MTLLibrary> f16Library = [device newLibraryWithSource:[NSString stringWithUTF8String:f16Source.c_str()] options:f16Options error:&f16Error];
-            if (!f16Library) { std::printf("FAIL f16 MSL: %s\n", f16Error.localizedDescription.UTF8String); return 1; }
-            id<MTLComputePipelineState> f16State = [device newComputePipelineStateWithFunction:[f16Library newFunctionWithName:@"f16_check"] error:&f16Error];
-            if (!f16State) { std::printf("FAIL f16 pipeline: %s\n", f16Error.localizedDescription.UTF8String); return 1; }
-            id<MTLBuffer> bad = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-            id<MTLBuffer> first = [device newBufferWithLength:4 options:MTLResourceStorageModeShared];
-            std::memset(bad.contents, 0, 4);
-            id<MTLCommandBuffer> f16Commands = [queue commandBuffer];
-            id<MTLComputeCommandEncoder> f16Encoder = [f16Commands computeCommandEncoder];
-            [f16Encoder setComputePipelineState:f16State];
-            [f16Encoder setBuffer:bad offset:0 atIndex:0];
-            [f16Encoder setBuffer:first offset:0 atIndex:1];
-            const NSUInteger f16Threads = NSUInteger(1) << 22;
-            [f16Encoder dispatchThreads:MTLSizeMake(f16Threads, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-            [f16Encoder endEncoding];
-            [f16Commands commit];
-            [f16Commands waitUntilCompleted];
-            if (f16Commands.error) { std::printf("FAIL f16 GPU: %s\n", f16Commands.error.localizedDescription.UTF8String); return 1; }
-            const std::uint32_t wrong = *static_cast<const std::uint32_t*>(bad.contents);
-            if (wrong) { std::printf("FAIL GCN f16 conversions on Metal: %u differ, first 0x%08x\n", wrong, *static_cast<const std::uint32_t*>(first.contents)); return 1; }
-            std::printf("PASS GCN f16 conversions on Metal: %lu floats and every half match the integer versions\n", (unsigned long)(4 * f16Threads));
-        }
     }
     return 0;
 }

@@ -161,9 +161,6 @@ GCN_FN bool gcn_native_sample3(GCNMemory, GCNRes8, GCNRes4, bool, float, float, 
 #define GCN_SHARED_SOURCE(...) __VA_ARGS__
 #include "GCNShaderRuntimeShared.inc"
 #undef GCN_SHARED_SOURCE
-// The translated programs' f16 conversions (the Metal build's use the GPU's).
-GCN_FN uint gcn_cvt_f16rtz(float f) { return gcn_f16rtz(f); }
-GCN_FN float gcn_cvt_f16(uint h) { return gcn_f16(h); }
 // No native textures here: every pick samples as gcn_sample.
 struct GCNPick { int k; bool ok; };
 GCN_FN GCNPick gcn_native_pick(GCNMemory, GCNRes8, GCNRes4) { return GCNPick{-1, false}; }
