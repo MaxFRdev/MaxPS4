@@ -29,6 +29,7 @@
 #include "PM4CompilePriority.hpp"
 #include "PM4DrawCollector.hpp"
 #include "PM4ResourceScan.hpp"
+#include "PM4Prescan.hpp"
 #include "GCNTranslator.hpp"
 #include <array>
 #include <atomic>
@@ -267,6 +268,18 @@ public:
     unsigned scansReused = 0;  // draws that took the previous draw's resource scan (the same inputs, no write since)
     unsigned pipelinesRecalled = 0; // draws that took the previous draw's pipeline without a lookup
     unsigned scansWithoutPixel = 0; // draws scanned without their pixel program (no fragment function)
+    // Resource scans of a run of draws on other threads (PM4Prescan), before
+    // they are encoded in order: `draws` stay in place until prescanEnd.
+    // Nothing without threadSafeRead (a guest reader safe on any thread).
+    void prescan(const std::vector<PM4Draw>& draws);
+    void prescanEnd() { if (prescan_) prescan_->finish(); }
+    std::function<bool(std::uint64_t, void*, std::size_t)> threadSafeRead;
+    unsigned prescanThreads = 3;
+    unsigned prescansTaken = 0; // draws whose scan a worker made
+    unsigned prescansMade() const { return prescan_ ? prescan_->scanned.load() : 0; }
+    unsigned scansRecalled() const { return scanner_.recalled; } // draws that took an earlier frame's scan (PM4ResourceScanner::recall)
+    unsigned scansRecallStale() const { return scanner_.recallsStale; }
+    unsigned scanRecallClears() const { return scanner_.recallClears; }
     unsigned scanLanesAgain() const { return scanner_.skipsMissed; } // lanes run again whole (gcnScanSkips did not follow them)
     unsigned rangesMapped = 0; // of which, textures read in place through hostView instead
     // The host bytes backing guest [address, address + size), or null. When
@@ -355,6 +368,8 @@ private:
     std::uint64_t guestBase_;
     GCNMemory scanMemory_; // code_ reads; scanned lanes' stores are dropped
     PM4ResourceScanner scanner_;
+    std::unique_ptr<PM4Prescan> prescan_;
+    std::map<std::uint64_t, std::vector<std::uint64_t>> prescanTables_; // the pixel programs' tables, as the workers read them
     bool native_;
     std::function<std::int32_t(std::uint64_t, const void*, std::size_t, std::uint64_t*)> writeGuest_;
     id<MTLArgumentEncoder> nativeArguments_ = nil;
