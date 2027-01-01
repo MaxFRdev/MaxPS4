@@ -2011,13 +2011,13 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
 // away; a NaN is GCN's 0x7e00. GCNComputeMetalTest checks every half and
 // 16 M floats against gcn_f16rtz and gcn_f16.
 GCN_FN uint gcn_cvt_f16rtz(float f) {
+    return gcn_f16rtz(f); // diag: only gcn_cvt_f16 by the GPU
     const uint b = uint(as_type<ushort>(half(f)));
     const uint r = b - (fabs(float(as_type<half>(ushort(b)))) > fabs(f) ? 1u : 0u);
     return isnan(f) ? 0x7e00u : r;
 }
 // A NaN keeps its payload and sign (the GPU's conversion makes them canonical).
 GCN_FN float gcn_cvt_f16(uint h) {
-    return gcn_f16(h); // diag: only gcn_cvt_f16rtz by the GPU
     const float v = float(as_type<half>(ushort(h & 0xffffu)));
     const bool nan = (h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0u;
     return nan ? as_type<float>(((h & 0x8000u) << 16) | 0x7f800000u | ((h & 0x3ffu) << 13)) : v;
