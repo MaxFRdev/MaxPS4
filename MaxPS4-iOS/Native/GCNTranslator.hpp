@@ -2017,6 +2017,7 @@ GCN_FN uint gcn_cvt_f16rtz(float f) {
 }
 // A NaN keeps its payload and sign (the GPU's conversion makes them canonical).
 GCN_FN float gcn_cvt_f16(uint h) {
+    return gcn_f16(h); // diag: only gcn_cvt_f16rtz by the GPU
     const float v = float(as_type<half>(ushort(h & 0xffffu)));
     const bool nan = (h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0u;
     return nan ? as_type<float>(((h & 0x8000u) << 16) | 0x7f800000u | ((h & 0x3ffu) << 13)) : v;
