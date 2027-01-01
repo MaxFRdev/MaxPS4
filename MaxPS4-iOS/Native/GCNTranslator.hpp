@@ -2015,7 +2015,12 @@ GCN_FN uint gcn_cvt_f16rtz(float f) {
     const uint r = b - (fabs(float(as_type<half>(ushort(b)))) > fabs(f) ? 1u : 0u);
     return isnan(f) ? 0x7e00u : r;
 }
-GCN_FN float gcn_cvt_f16(uint h) { return float(as_type<half>(ushort(h & 0xffffu))); }
+// A NaN keeps its payload and sign (the GPU's conversion makes them canonical).
+GCN_FN float gcn_cvt_f16(uint h) {
+    const float v = float(as_type<half>(ushort(h & 0xffffu)));
+    const bool nan = (h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0u;
+    return nan ? as_type<float>(((h & 0x8000u) << 16) | 0x7f800000u | ((h & 0x3ffu) << 13)) : v;
+}
 // The draw's own pick (GCNTranslation::picks), the same for every pixel.
 GCN_FN bool gcn_pick_ready(GCNMemory M, uint at) { return M.u && (M.u[at] & 1u) != 0u; }
 GCN_FN GCNPick gcn_pick_at(GCNMemory M, uint at) {
