@@ -1003,7 +1003,7 @@ private:
         case 297: carry = "ulong sub = ulong(b) + " + cin + "; r = uint(ulong(a) - sub); co = sub > ulong(a) ? 1u : 0u;"; break;
         case 298: carry = "ulong sub = ulong(a) + " + cin + "; r = uint(ulong(b) - sub); co = sub > ulong(b) ? 1u : 0u;"; break;
         case 299: expr = "gu(gcn_ldexp(fa, int(b)))"; break;
-        case 303: expr = "gcn_f16rtz(fa) | (gcn_f16rtz(fb) << 16)"; break;
+        case 303: expr = "gcn_cvt_f16rtz(fa) | (gcn_cvt_f16rtz(fb) << 16)"; break;
         case 300: expr = "(" + D + " & ~(0xffu << (8u * (b & 3u)))) | (gcn_minu(gcn_cvt_u32(gcn_rint(fa)), 255u) << (8u * (b & 3u)))"; break;
         case 301: expr = "gcn_pknorm(fa, fb, true)"; break;
         case 302: expr = "gcn_pknorm(fa, fb, false)"; break;
@@ -1066,8 +1066,8 @@ private:
         case 390: expr = "gu(float(a))"; break;
         case 391: expr = "gcn_cvt_u32(fa)"; break;
         case 392: expr = "uint(gcn_cvt_i32(fa))"; break;
-        case 394: expr = "gcn_f16rtz(fa)"; break;
-        case 395: expr = "gu(gcn_f16(a & 0xffffu))"; break;
+        case 394: expr = "gcn_cvt_f16rtz(fa)"; break;
+        case 395: expr = "gu(gcn_cvt_f16(a & 0xffffu))"; break;
         case 396: expr = "uint(gcn_cvt_i32(gcn_floor(fa + 0.5f)))"; break;
         case 397: expr = "uint(gcn_cvt_i32(gcn_floor(fa)))"; break;
         case 398: expr = "gu(float(int(a << 28) >> 28) / 16.0f)"; break;
@@ -1414,8 +1414,8 @@ private:
         std::string r[4];
         for (unsigned c = 0; c < 4; ++c) r[c] = v((i.word1 >> (8 * c)) & 0xff);
         std::string value;
-        if (compressed) value = "float4(gcn_f16(" + r[0] + " & 0xffffu), gcn_f16(" + r[0] + " >> 16), gcn_f16(" + r[1] +
-                                " & 0xffffu), gcn_f16(" + r[1] + " >> 16))";
+        if (compressed) value = "float4(gcn_cvt_f16(" + r[0] + " & 0xffffu), gcn_cvt_f16(" + r[0] + " >> 16), gcn_cvt_f16(" + r[1] +
+                                " & 0xffffu), gcn_cvt_f16(" + r[1] + " >> 16))";
         else {
             value = "float4(";
             for (unsigned c = 0; c < 4; ++c)
@@ -2001,6 +2001,25 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
     p.ok = usable && iw >= w && ih >= h && (p.exact || ((p.cx == 0u || p.cx == 2u) && (p.cy == 0u || p.cy == 2u)));
 #endif
     return p;
+}
+// The f16 conversions of translated programs by the GPU's own (v_cvt_pkrtz
+// for each exported colour: Sleeping Dogs' MRT programs made 12 and read 12
+// back per pixel, each a dozen integer steps and branches). No branch and no
+// call to the integer version: with them, Metal's compiler ran for over 18
+// minutes on MK1's PS 1800 (GCNCompileCostMetalTest). A round to nearest is
+// moved back toward zero (one unit of the result's bits) where it rounded
+// away; a NaN is GCN's 0x7e00. GCNComputeMetalTest checks every half and
+// 16 M floats against gcn_f16rtz and gcn_f16.
+GCN_FN uint gcn_cvt_f16rtz(float f) {
+    const uint b = uint(as_type<ushort>(half(f)));
+    const uint r = b - (fabs(float(as_type<half>(ushort(b)))) > fabs(f) ? 1u : 0u);
+    return isnan(f) ? 0x7e00u : r;
+}
+// A NaN keeps its payload and sign (the GPU's conversion makes them canonical).
+GCN_FN float gcn_cvt_f16(uint h) {
+    const float v = float(as_type<half>(ushort(h & 0xffffu)));
+    const bool nan = (h & 0x7c00u) == 0x7c00u && (h & 0x3ffu) != 0u;
+    return nan ? as_type<float>(((h & 0x8000u) << 16) | 0x7f800000u | ((h & 0x3ffu) << 13)) : v;
 }
 // The draw's own pick (GCNTranslation::picks), the same for every pixel.
 GCN_FN bool gcn_pick_ready(GCNMemory M, uint at) { return M.u && (M.u[at] & 1u) != 0u; }
