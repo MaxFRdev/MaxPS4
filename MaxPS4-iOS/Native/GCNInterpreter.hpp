@@ -33,7 +33,8 @@ struct GCNMemory {
 // words go in the draw's table of scalar values (see GCNTranslation::sites).
 // `from`: where the base registers of a load read without an address check come
 // from (GCNTranslator::Known); all zero for the others.
-struct GCNScalarSite { std::uint64_t pc; std::uint32_t count, offset; std::uint32_t from[4] = {0, 0, 0, 0}; };
+// word0: the load's first instruction word, as translated (0: read it at pc).
+struct GCNScalarSite { std::uint64_t pc; std::uint32_t count, offset; std::uint32_t from[4] = {0, 0, 0, 0}; std::uint32_t word0 = 0; };
 inline std::size_t readGCNWords(const GCNMemory& memory, std::uint64_t pc, std::uint32_t words[3]) {
     if (memory.read(pc, words, 3 * sizeof(std::uint32_t))) return 3;
     std::fill(words, words + 3, 0);

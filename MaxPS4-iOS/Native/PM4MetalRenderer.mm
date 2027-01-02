@@ -1277,7 +1277,24 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         dispatchState.ranges[3 * k] = ranges[k].base;
         dispatchState.ranges[3 * k + 1] = ranges[k].size;
         if (placed[k].buffer) { dispatchState.ranges[3 * k + 2] = std::uint64_t(++slot) << 48 | placed[k].offset; ++computeRangesInPlace; continue; }
-        copyGuest(ranges[k].base, bytes + dispatchState.ranges[3 * k + 2], ranges[k].size);
+        // A colour target wholly inside the range is blitted over its bytes
+        // below (they live in its texture): its guest bytes are not copied
+        // (Sleeping Dogs' lighting kernel copied its 1024x576 targets each time).
+        const std::uint64_t rangeBase = ranges[k].base, rangeEnd = rangeBase + ranges[k].size;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> covered;
+        if (!refuseTargetCopySkip)
+            for (const auto& [address, target] : targets_) {
+                if (!target.texture || target.fresh) continue;
+                const std::uint64_t end = address + std::uint64_t(target.width()) * target.height() * bytesPerPixel(target.texture.pixelFormat);
+                if (address >= rangeBase && end <= rangeEnd && end > address) covered.push_back({address, end});
+            }
+        std::sort(covered.begin(), covered.end());
+        std::uint64_t from = rangeBase;
+        for (const auto& [start, end] : covered) {
+            if (start > from) copyGuest(from, bytes + dispatchState.ranges[3 * k + 2] + (from - rangeBase), start - from);
+            if (end > from) { targetBytesNotCopied += end - std::max(from, start); from = end; }
+        }
+        if (rangeEnd > from) copyGuest(from, bytes + dispatchState.ranges[3 * k + 2] + (from - rangeBase), rangeEnd - from);
     }
     dispatchCopyMs += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - copyStarted).count();
     dispatchCopyBytes += total;

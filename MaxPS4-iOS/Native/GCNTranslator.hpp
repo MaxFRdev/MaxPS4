@@ -715,6 +715,7 @@ private:
             const std::string at = std::to_string(out_.siteWords) + "u";
             const std::uint32_t site = std::uint32_t(out_.sites.size());
             out_.sites.push_back({4ull * i.word, count, out_.siteWords});
+            out_.sites.back().word0 = i.word0; // the table needs no read of the program per draw
             out_.siteWords += 2 + count;
             // The base registers proved: no address to compute, check or search.
             const unsigned regs = i.opcode >= 8 ? 4 : 2;
