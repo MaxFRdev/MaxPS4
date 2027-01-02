@@ -26,12 +26,13 @@ static NSURL* archiveFolder() {
 }
 namespace {
 // Must match GCNDrawState in gcnMetalPrelude().
-struct DrawState { std::uint64_t base, size; std::uint32_t vsUser[16], psUser[17]; std::uint32_t flags, rangeCount; std::uint64_t ranges[48]; std::uint32_t stepRate[2]; };
+// posScale: the game's pixels per texture pixel of a scaled target (GCN_DRAW_SCALED), in what was padding.
+struct DrawState { std::uint64_t base, size; std::uint32_t vsUser[16], psUser[17]; std::uint32_t flags, rangeCount; float posScale; std::uint64_t ranges[48]; std::uint32_t stepRate[2]; };
 static_assert(sizeof(DrawState) == 552, "GCNDrawState layout");
 // Must match GCNDispatchState in gcnMetalComputeEntry().
 struct DispatchState { std::uint64_t base, size; std::uint32_t user[16], userCount, rsrc2, rangeCount, ldsBytes; std::uint64_t ranges[48]; };
 static_assert(sizeof(DispatchState) == 480, "GCNDispatchState layout");
-constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4, indexedDraw = 8, vertexScalarSites = 16;
+constexpr std::uint32_t rectList = 1, flipY = 2, scalarSites = 4, indexedDraw = 8, vertexScalarSites = 16, scaledTarget = 32;
 // MAXPS4_VS_SITES=0: vertex programs read their constants from memory per vertex.
 bool vertexSitesEnabled() {
     static const bool on = [] { const char* v = std::getenv("MAXPS4_VS_SITES"); return !v || std::strcmp(v, "0") != 0; }();
@@ -1023,7 +1024,7 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
     Target* target = nullptr;
     for (auto& [at, candidate] : targets_) {
         if (!candidate.texture) continue;
-        const std::uint64_t row = candidate.texture.width * bytesPerPixel(candidate.texture.pixelFormat), length = row * candidate.texture.height;
+        const std::uint64_t row = candidate.width() * bytesPerPixel(candidate.texture.pixelFormat), length = row * candidate.height();
         if (!overlaps(at, length)) continue;
         if (target) return refuse("deux cibles", address, bytes);
         if (at != address) return refuse("cible decalee", at, bytes);
@@ -1044,11 +1045,15 @@ bool PM4MetalRenderer::fillDispatch(const PM4Dispatch& c, id<MTLCommandBuffer> c
     }
     if (target) {
         if (encoder_) { ++passEnds[0]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+        // Rendered smaller: the whole target filled at its own size, a part of it once back at the game's.
+        const std::uint64_t guestRow = target->width() * bytesPerPixel(target->texture.pixelFormat);
+        if (target->scaled() && bytes != guestRow * target->height() && !unscale(*target, commands)) return refuse("cible reduite partielle", address, bytes);
         id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
         if (!blit) return false;
         const std::uint64_t row = target->texture.width * bytesPerPixel(target->texture.pixelFormat);
-        [blit copyFromBuffer:fill->second sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:bytes
-                  sourceSize:MTLSizeMake(target->texture.width, bytes / row, 1)
+        const std::uint64_t rows = target->scaled() ? target->texture.height : bytes / row;
+        [blit copyFromBuffer:fill->second sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row * rows
+                  sourceSize:MTLSizeMake(target->texture.width, rows, 1)
                    toTexture:target->texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
         target->fresh = false;
@@ -1097,7 +1102,8 @@ void PM4MetalRenderer::makeNativeArguments() {
                                                                   argument(MTLDataTypeTexture, 16), argument(MTLDataTypeUInt4, 17),
                                                                   argument(MTLDataTypeUInt4, 18), argument(MTLDataTypeSampler, 19),
                                                                   argument(MTLDataTypeUInt4, 20),
-                                                                  argument(MTLDataTypeTexture, 21), argument(MTLDataTypeUInt4, 22), argument(MTLDataTypeUInt4, 23), argument(MTLDataTypeSampler, 24), argument(MTLDataTypeUInt4, 25), argument(MTLDataTypeTexture, 26), argument(MTLDataTypeUInt4, 27), argument(MTLDataTypeUInt4, 28), argument(MTLDataTypeSampler, 29), argument(MTLDataTypeUInt4, 30), argument(MTLDataTypeTexture, 31), argument(MTLDataTypeUInt4, 32), argument(MTLDataTypeUInt4, 33), argument(MTLDataTypeSampler, 34), argument(MTLDataTypeUInt4, 35), argument(MTLDataTypeTexture, 36), argument(MTLDataTypeUInt4, 37), argument(MTLDataTypeUInt4, 38), argument(MTLDataTypeSampler, 39), argument(MTLDataTypeUInt4, 40)]];
+                                                                  argument(MTLDataTypeTexture, 21), argument(MTLDataTypeUInt4, 22), argument(MTLDataTypeUInt4, 23), argument(MTLDataTypeSampler, 24), argument(MTLDataTypeUInt4, 25), argument(MTLDataTypeTexture, 26), argument(MTLDataTypeUInt4, 27), argument(MTLDataTypeUInt4, 28), argument(MTLDataTypeSampler, 29), argument(MTLDataTypeUInt4, 30), argument(MTLDataTypeTexture, 31), argument(MTLDataTypeUInt4, 32), argument(MTLDataTypeUInt4, 33), argument(MTLDataTypeSampler, 34), argument(MTLDataTypeUInt4, 35), argument(MTLDataTypeTexture, 36), argument(MTLDataTypeUInt4, 37), argument(MTLDataTypeUInt4, 38), argument(MTLDataTypeSampler, 39), argument(MTLDataTypeUInt4, 40),
+                                                                  argument(MTLDataTypeUInt4, 41), argument(MTLDataTypeUInt4, 42), argument(MTLDataTypeUInt4, 43), argument(MTLDataTypeUInt4, 44)]];
 }
 
 bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> commands) {
@@ -1148,18 +1154,18 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
             // shorter than the texture, so the copy below was skipped and the
             // city's light read zero.
             if (held != targets_.end() && held->second.texture && !held->second.fresh)
-                augmented.push_back({base, std::uint64_t(held->second.texture.width) * held->second.texture.height *
+                augmented.push_back({base, std::uint64_t(held->second.width()) * held->second.height() *
                                                bytesPerPixel(held->second.texture.pixelFormat)});
             continue;
         }
         if (std::any_of(outputs.begin(), outputs.end(), [&](const Output& o) { return o.base == base; })) continue;
         if (held != targets_.end() && held->second.texture) {
             if (tiling == 8) continue;
-            if (held->second.texture.width != pitch) {
+            if (held->second.width() != pitch) {
                 lastDispatchNote_ = "compute refusé : image tuilée écrite avec un pas différent de sa cible";
                 return fail("compute writes a tiled image whose pitch differs from its target");
             }
-            augmented.push_back({base, std::uint64_t(pitch) * held->second.texture.height * bytesPerPixel(held->second.texture.pixelFormat)});
+            augmented.push_back({base, std::uint64_t(pitch) * held->second.height() * bytesPerPixel(held->second.texture.pixelFormat)});
             continue;
         }
         // T# NUM_FORMAT to CB NUMBER_TYPE: SRGB is 9 in a T#, 6 in a CB.
@@ -1231,7 +1237,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     auto holdsImage = [&](const PM4Range& r) {
         for (const auto& [address, target] : targets_)
             if (target.texture && address < r.base + r.size &&
-                r.base < address + std::uint64_t(target.texture.width) * target.texture.height * bytesPerPixel(target.texture.pixelFormat)) return true;
+                r.base < address + std::uint64_t(target.width()) * target.height() * bytesPerPixel(target.texture.pixelFormat)) return true;
         for (const auto& o : outputs)
             if (o.base < r.base + r.size && r.base < o.base + std::uint64_t(o.pitch) * o.height * bytesPerPixel(o.format)) return true;
         return false;
@@ -1310,7 +1316,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     };
     for (const auto& output : outputs) subtractTexture(output.base, std::uint64_t(output.pitch) * output.height * bytesPerPixel(output.format));
     for (const auto& [address, target] : targets_) if (target.texture)
-        subtractTexture(address, std::uint64_t(target.texture.width) * target.texture.height * bytesPerPixel(target.texture.pixelFormat));
+        subtractTexture(address, std::uint64_t(target.width()) * target.height() * bytesPerPixel(target.texture.pixelFormat));
     std::vector<PendingGuestWrite> pending;
     for (const auto& span : guestWrites) {
         std::uint64_t at = 0;
@@ -1321,6 +1327,15 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
     }
     if (!pending.empty() && !writeGuest_) return fail("compute guest-memory writeback is unavailable");
     if (encoder_) { ++passEnds[1]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    // A kernel reads and writes targets in the game's size: those rendered
+    // smaller (renderScale) go back to it first, the next draw scales them again.
+    for (auto& [address, target] : targets_) {
+        if (!target.scaled()) continue;
+        std::uint64_t at = 0;
+        const std::uint64_t length = std::uint64_t(target.width()) * target.height() * bytesPerPixel(target.texture.pixelFormat);
+        if ((!target.fresh && locate(address, length, at)) || stored(address, length))
+            if (!unscale(target, commands)) return fail("compute on a target rendered smaller");
+    }
     // Colour targets live in their textures: the kernel reads their current contents.
     id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder];
     if (!blit) return fail("compute blit encoder");
@@ -1364,6 +1379,7 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
         static const NSUInteger fields[8] = {0, 4, 7, 16, 21, 26, 31, 36}, samplerFields[8] = {10, 11, 12, 19, 24, 29, 34, 39},
                                 wordFields[8] = {13, 14, 15, 20, 25, 30, 35, 40};
         unsigned found = 0, enabled = 0;
+        std::array<std::uint32_t, 16> guestWords{};
         const auto& images = scanner_.images();
         const auto& samplerList = scanner_.samplers();
         auto bind = [&](const std::array<std::uint32_t, 8>& words, const std::array<std::uint32_t, 4>& samplerWords, id<MTLTexture> texture) {
@@ -1377,6 +1393,11 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
             std::memcpy([nativeArguments_ constantDataAtIndex:wordFields[found]], samplerWords.data(), 16);
             std::memcpy([nativeArguments_ constantDataAtIndex:low], words.data(), 16);
             std::memcpy([nativeArguments_ constantDataAtIndex:low + 1], words.data() + 4, 16);
+            const auto g = guestSize(texture);
+            if (texture && (g.first != texture.width || g.second != texture.height)) {
+                guestWords[2 * found] = g.first; guestWords[2 * found + 1] = g.second;
+                enabled |= 1u << 24;
+            }
             ++found;
         };
         for (std::size_t k = 0; k < images.size() && found < 8; ++k) {
@@ -1397,6 +1418,8 @@ bool PM4MetalRenderer::dispatch(const PM4Dispatch& c, id<MTLCommandBuffer> comma
             ++computeNativeImages;
         }
         *static_cast<std::uint32_t*>([nativeArguments_ constantDataAtIndex:1]) = enabled;
+        if (enabled & (1u << 24))
+            for (unsigned k = 0; k < 4; ++k) std::memcpy([nativeArguments_ constantDataAtIndex:41 + k], guestWords.data() + 4 * k, 16);
         [compute setBuffer:arguments offset:0 atIndex:4];
     }
     for (unsigned k = 0; k < slotCount; ++k) [compute setBuffer:slotBuffers[k] ? slotBuffers[k] : memory offset:0 atIndex:5 + k];
@@ -1928,12 +1951,12 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
     // the tiled decoders below: a tiled T# of a target reads the target too.
     if (dfmt == 4 || dfmt == 2) {
         if (const auto copy = depthCopies_.find(base); copy != depthCopies_.end() && copy->second.texture &&
-            copy->second.texture.width >= width && copy->second.texture.height >= height) {
+            guestSize(copy->second.texture).first >= width && guestSize(copy->second.texture).second >= height) {
             ++depthReads;
             return copy->second.texture;
         }
         if (const auto part = depthParts_.find(base); part != depthParts_.end() && part->second.texture &&
-            part->second.texture.width >= width && part->second.texture.height >= height) {
+            guestSize(part->second.texture).first >= width && guestSize(part->second.texture).second >= height) {
             ++depthReads;
             return part->second.texture;
         }
@@ -1943,7 +1966,7 @@ id<MTLTexture> PM4MetalRenderer::nativeTexture(const std::array<std::uint32_t, 8
         bool attached = texture == drawing;
         for (id<MTLTexture> other : drawingMore_) attached = attached || (other && texture == other);
         // texture2d<float> cannot read an integer target.
-        if (texture && !attached && !rendered->second.fresh && texture.width >= width && texture.height >= height &&
+        if (texture && !attached && !rendered->second.fresh && rendered->second.width() >= width && rendered->second.height() >= height &&
             !integerFormat(texture.pixelFormat)) {
             ++targetReads;
             return texture;
@@ -2488,18 +2511,29 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     traceExit.stage = "copies et analyse";
     Target none{nil, false};
     Target& target = d.colour ? targets_[d.target] : none;
-    if (d.colour && (!target.texture || target.texture.width != d.pitch || target.texture.height != d.height ||
+    // The texture size of this draw's attachments (renderScale).
+    NSUInteger drawWidth = d.pitch, drawHeight = d.height;
+    const bool drawScaled = scaledSize(d.pitch, d.height, drawWidth, drawHeight);
+    if (drawScaled) ++scaledDraws;
+    if (d.colour && (!target.texture || target.texture.width != drawWidth || target.texture.height != drawHeight ||
         target.texture.pixelFormat != format)) {
         MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
-                                                                                              width:d.pitch height:d.height mipmapped:NO];
+                                                                                              width:drawWidth height:drawHeight mipmapped:NO];
         descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
         // These colour targets are rendered, sampled and copied only by the
         // GPU. CPU-visible shared storage is unnecessary for this path.
         descriptor.storageMode = MTLStorageModePrivate;
         id<MTLTexture> previous = target.texture;
-        const bool kept = previous && !target.fresh && previous.width == d.pitch && previous.pixelFormat == format;
-        target = {[device_ newTextureWithDescriptor:descriptor], true, d.format};
+        const unsigned previousWidth = previous ? target.width() : 0, previousHeight = previous ? target.height() : 0;
+        const bool kept = previous && !target.fresh && previous.width == drawWidth && previous.pixelFormat == format;
+        // The same game size at another scale (a kernel's output, made at the
+        // game's size): its picture carries over, filtered to the new size.
+        const bool rescaled = previous && !target.fresh && !kept && previousWidth == d.pitch && previousHeight == d.height &&
+                              previous.pixelFormat == format;
+        target = {[device_ newTextureWithDescriptor:descriptor], true, d.format, drawScaled ? d.pitch : 0u, drawScaled ? d.height : 0u};
         if (!target.texture) return fail("colour target texture");
+        noteGuestSize(target.texture, d.pitch, d.height);
+        if (rescaled && resample(previous, target.texture, commands)) target.fresh = false;
         // Only its height changed (a kernel made it from a T# of 540 rows, the
         // draw's CB says 576): its rows carry over, as the guest's memory would
         // keep them, instead of a cleared texture losing what the kernel wrote.
@@ -2507,7 +2541,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (encoder_) { ++passEnds[5]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
             if (id<MTLBlitCommandEncoder> blit = [commands blitCommandEncoder]) {
                 [blit copyFromTexture:previous sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                           sourceSize:MTLSizeMake(previous.width, std::min<NSUInteger>(previous.height, d.height), 1)
+                           sourceSize:MTLSizeMake(previous.width, std::min<NSUInteger>(previous.height, drawHeight), 1)
                             toTexture:target.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
                 [blit endEncoding];
                 target.fresh = false;
@@ -2520,13 +2554,18 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     for (unsigned k = 0; k < 7; ++k) {
         if (!d.colour || !d.more[k].base) continue;
         Target& extra = targets_[d.more[k].base];
-        if (!extra.texture || extra.texture.width != d.pitch || extra.texture.height != d.height || extra.texture.pixelFormat != moreFormats[k]) {
+        if (!extra.texture || extra.texture.width != drawWidth || extra.texture.height != drawHeight || extra.texture.pixelFormat != moreFormats[k]) {
             MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:moreFormats[k]
-                                                                                                  width:d.pitch height:d.height mipmapped:NO];
+                                                                                                  width:drawWidth height:drawHeight mipmapped:NO];
             descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
             descriptor.storageMode = MTLStorageModePrivate;
-            extra = {[device_ newTextureWithDescriptor:descriptor], true, d.more[k].format};
+            id<MTLTexture> previous = extra.texture;
+            const bool rescaled = previous && !extra.fresh && extra.width() == d.pitch && extra.height() == d.height &&
+                                  previous.pixelFormat == moreFormats[k];
+            extra = {[device_ newTextureWithDescriptor:descriptor], true, d.more[k].format, drawScaled ? d.pitch : 0u, drawScaled ? d.height : 0u};
             if (!extra.texture) return fail("colour target texture");
+            noteGuestSize(extra.texture, d.pitch, d.height);
+            if (rescaled && resample(previous, extra.texture, commands)) extra.fresh = false;
         }
         more[k] = &extra;
     }
@@ -2624,6 +2663,14 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     MTLViewport viewport;
     viewport.originX = xo - xs; viewport.width = 2 * xs;
     viewport.originY = yo - std::fabs(ys); viewport.height = 2 * std::fabs(ys);
+    // Attachments rendered smaller (renderScale): the game's pixels to theirs.
+    double scaleX = 1.0, scaleY = 1.0;
+    if (const Target* sizedBy = target.texture ? &target : depth; sizedBy && sizedBy->scaled()) {
+        scaleX = double(sizedBy->texture.width) / sizedBy->gw;
+        scaleY = double(sizedBy->texture.height) / sizedBy->gh;
+        viewport.originX *= scaleX; viewport.width *= scaleX;
+        viewport.originY *= scaleY; viewport.height *= scaleY;
+    }
     viewport.znear = d.viewport[5]; viewport.zfar = d.viewport[5] + d.viewport[4];
     // A depth clear writes DB_DEPTH_CLEAR wherever the draw covers.
     if (d.depthClear) viewport.znear = viewport.zfar = d.depthClearValue;
@@ -2635,17 +2682,19 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
         // Inside the attachments: a depth-only draw may keep a depth texture
         // smaller than its buffer (depthTexture).
         id<MTLTexture> sized = target.texture ? target.texture : depth ? depth->texture : nil;
-        NSUInteger right = sized ? std::min<NSUInteger>(d.scissor[2], sized.width) : d.scissor[2];
-        NSUInteger bottom = sized ? std::min<NSUInteger>(d.scissor[3], sized.height) : d.scissor[3];
+        const NSUInteger left = NSUInteger(std::floor(d.scissor[0] * scaleX)), top = NSUInteger(std::floor(d.scissor[1] * scaleY));
+        const NSUInteger scissorRight = NSUInteger(std::ceil(d.scissor[2] * scaleX)), scissorBottom = NSUInteger(std::ceil(d.scissor[3] * scaleY));
+        NSUInteger right = sized ? std::min<NSUInteger>(scissorRight, sized.width) : scissorRight;
+        NSUInteger bottom = sized ? std::min<NSUInteger>(scissorBottom, sized.height) : scissorBottom;
         // Riding in a colour pass: inside its colour targets too.
         if (riding_ && attachment_) { right = std::min<NSUInteger>(right, attachment_.width); bottom = std::min<NSUInteger>(bottom, attachment_.height); }
         for (unsigned k = 0; riding_ && k < 7; ++k)
             if (moreAttachments_[k]) { right = std::min<NSUInteger>(right, moreAttachments_[k].width); bottom = std::min<NSUInteger>(bottom, moreAttachments_[k].height); }
-        if (right <= d.scissor[0] || bottom <= d.scissor[1]) {
+        if (right <= left || bottom <= top) {
             if (!batching_) endPass(encoder, commands);
             return true; // nothing inside
         }
-        [encoder setScissorRect:MTLScissorRect{d.scissor[0], d.scissor[1], right - d.scissor[0], bottom - d.scissor[1]}];
+        [encoder setScissorRect:MTLScissorRect{left, top, right - left, bottom - top}];
     }
     // Encoders are shared by draws: every draw sets its own depth and faces.
     unsigned stencilRef[2] = {0, 0};
@@ -2665,6 +2714,7 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     // times per vertex of a mesh, most of the city's GPU time.
     const bool indexed = d.primitive != 0x11 && !refuseIndexed;
     drawState.flags = (d.primitive == 0x11 ? rectList : 0) | (ys > 0 ? flipY : 0) | (indexed ? indexedDraw : 0);
+    if (scaleX != 1.0) { drawState.flags |= scaledTarget; drawState.posScale = float(1.0 / scaleX); }
     // The pixel program's scalar values as this draw's scan read them. Always
     // bound for a program that declares them, even empty: the compiler may read
     // a buffer argument before the test that guards it.
@@ -2809,7 +2859,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 if (k < 0 || (t[3] >> 28) == 10u) continue;
                 const bool usable = ((enabled >> unsigned(k < 4 ? 4 + k : 8 + k)) & 1u) && samplerWords[k] == sd;
                 const std::uint32_t tw = (t[2] & 0x3fff) + 1, th = ((t[2] >> 14) & 0x3fff) + 1;
-                const std::uint32_t iw = std::uint32_t(images[k].width), ih = std::uint32_t(images[k].height);
+                const auto guest = guestSize(images[k]); // the game's size of a target rendered smaller
+                const std::uint32_t iw = guest.first, ih = guest.second;
                 const bool sunorm = (sd[0] >> 15) & 1, exact = iw == tw && ih == th;
                 const std::uint32_t cx = sd[0] & 7, cy = (sd[0] >> 3) & 7;
                 const bool ok = usable && iw >= tw && ih >= th && (exact || ((cx == 0 || cx == 2) && (cy == 0 || cy == 2)));
@@ -2857,6 +2908,15 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
             if (image && usedTextures_.insert((__bridge const void*)image).second)
                 [encoder useResource:image usage:MTLResourceUsageRead stages:MTLRenderStageVertex | MTLRenderStageFragment];
         };
+        // Images rendered smaller (renderScale): their game sizes, `enabled` bit 24.
+        std::array<std::uint32_t, 16> guestWords{};
+        for (unsigned k = 0; k < found; ++k) {
+            const auto g = guestSize(images[k]);
+            if (images[k] && (g.first != images[k].width || g.second != images[k].height)) {
+                guestWords[2 * k] = g.first; guestWords[2 * k + 1] = g.second;
+                enabled |= 1u << 24;
+            }
+        }
         if (commands != nativeBindingsOwner_) { nativeBindings_.clear(); nativeBindingLast_ = nativeBindingNext_ = 0; nativeBindingsOwner_ = commands; }
         auto holds = [&](const NativeBinding& b) {
             if (!b.arguments || b.enabled != enabled) return false;
@@ -2907,6 +2967,8 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 std::memcpy([nativeArguments_ constantDataAtIndex:low + 1], descriptors[k].data() + 4, 16);
                 use(images[k]);
             }
+            if (enabled & (1u << 24))
+                for (unsigned k = 0; k < 4; ++k) std::memcpy([nativeArguments_ constantDataAtIndex:41 + k], guestWords.data() + 4 * k, 16);
             [encoder setVertexBuffer:arguments offset:0 atIndex:3];
             if (pixel) [encoder setFragmentBuffer:arguments offset:0 atIndex:3];
             if (found) ++nativeDraws;
@@ -3180,6 +3242,105 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
 id<MTLTexture> PM4MetalRenderer::target(std::uint64_t address) const {
     const auto found = targets_.find(address);
     return found == targets_.end() ? nil : found->second.texture;
+}
+
+// MAXPS4_RENDER_SCALE (0.5 to 1) when the bridge leaves renderScale at 1.
+static float environmentRenderScale() {
+    static const float scale = [] {
+        const char* v = std::getenv("MAXPS4_RENDER_SCALE");
+        const float f = v ? float(std::strtod(v, nullptr)) : 1.0f;
+        return f >= 0.5f && f < 1.0f ? f : 1.0f;
+    }();
+    return scale;
+}
+
+bool PM4MetalRenderer::scaledSize(unsigned w, unsigned h, NSUInteger& sw, NSUInteger& sh) const {
+    sw = w; sh = h;
+    const float scale = renderScale < 0.999f ? std::max(renderScale, 0.5f) : environmentRenderScale();
+    // The full-screen passes only: shadow maps, half-size and small targets
+    // keep their size (their pixels are few, their texel positions matter).
+    if (scale >= 0.999f || w < 1280 || h < 640) return false;
+    sw = std::max<NSUInteger>(1, NSUInteger(std::lround(double(w) * scale)));
+    sh = std::max<NSUInteger>(1, NSUInteger(std::lround(double(h) * scale)));
+    return true;
+}
+
+void PM4MetalRenderer::noteGuestSize(id<MTLTexture> texture, unsigned w, unsigned h) {
+    if (!texture) return;
+    if (texture.width == w && texture.height == h) { guestSizes_.erase((__bridge const void*)texture); return; }
+    if (guestSizes_.size() > 4096) guestSizes_.clear(); // stale entries of released textures
+    guestSizes_[(__bridge const void*)texture] = {w, h, texture.width, texture.height};
+}
+
+std::pair<unsigned, unsigned> PM4MetalRenderer::guestSize(id<MTLTexture> texture) const {
+    if (!texture) return {0, 0};
+    const auto found = guestSizes_.find((__bridge const void*)texture);
+    if (found != guestSizes_.end() && found->second.tw == texture.width && found->second.th == texture.height)
+        return {found->second.gw, found->second.gh};
+    return {unsigned(texture.width), unsigned(texture.height)};
+}
+
+id<MTLTexture> PM4MetalRenderer::fullSizeTexture(MTLPixelFormat format, unsigned w, unsigned h) {
+    MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format width:w height:h mipmapped:NO];
+    descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    descriptor.storageMode = MTLStorageModePrivate;
+    return [device_ newTextureWithDescriptor:descriptor];
+}
+
+bool PM4MetalRenderer::resample(id<MTLTexture> from, id<MTLTexture> to, id<MTLCommandBuffer> commands) {
+    auto depthFormat = [](MTLPixelFormat f) {
+        return f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float_Stencil8 || f == MTLPixelFormatStencil8;
+    };
+    if (!from || !to || !commands || integerFormat(to.pixelFormat) || integerFormat(from.pixelFormat) || depthFormat(to.pixelFormat) ||
+        depthFormat(from.pixelFormat)) { ++resampleRefused; return false; }
+    id<MTLRenderPipelineState>& state = resamplePipelines_[to.pixelFormat];
+    if (!state) {
+        static const char* const text = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct ResampleVertex { float4 position [[position]]; float2 uv; };
+vertex ResampleVertex resample_vertex(uint id [[vertex_id]]) {
+    const float2 corner = float2(float((id << 1) & 2u), float(id & 2u));
+    ResampleVertex out; out.position = float4(corner * 2.0f - 1.0f, 0.0f, 1.0f); out.uv = float2(corner.x, 1.0f - corner.y); return out;
+}
+fragment float4 resample_fragment(ResampleVertex in [[stage_in]], texture2d<float> image [[texture(0)]]) {
+    constexpr sampler linear(filter::linear, address::clamp_to_edge);
+    return image.sample(linear, in.uv);
+}
+)MSL";
+        NSError* error = nil;
+        id<MTLLibrary> library = [device_ newLibraryWithSource:[NSString stringWithUTF8String:text] options:nil error:&error];
+        MTLRenderPipelineDescriptor* descriptor = [MTLRenderPipelineDescriptor new];
+        descriptor.vertexFunction = [library newFunctionWithName:@"resample_vertex"];
+        descriptor.fragmentFunction = [library newFunctionWithName:@"resample_fragment"];
+        descriptor.colorAttachments[0].pixelFormat = to.pixelFormat;
+        state = library ? [device_ newRenderPipelineStateWithDescriptor:descriptor error:&error] : nil;
+        if (!state) { ++resampleRefused; return false; }
+    }
+    if (encoder_) { ++passEnds[15]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = to;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+    if (!encoder) { ++resampleRefused; return false; }
+    [encoder setRenderPipelineState:state];
+    [encoder setFragmentTexture:from atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    ++resamples;
+    return true;
+}
+
+// A target rendered smaller back at the game's size (a kernel or a partial fill
+// uses its memory layout). A fresh one needs no copy.
+bool PM4MetalRenderer::unscale(Target& target, id<MTLCommandBuffer> commands) {
+    if (!target.scaled()) return true;
+    id<MTLTexture> full = fullSizeTexture(target.texture.pixelFormat, target.gw, target.gh);
+    if (!full || (!target.fresh && !resample(target.texture, full, commands))) return false;
+    target.texture = full;
+    ++unscaled;
+    return true;
 }
 
 // CB_COLOR0_CLEAR_WORD0/1 hold one pixel in the target's format: its value
@@ -3595,6 +3756,7 @@ fragment float depth_copy_fragment(DepthCopyVertex in [[stage_in]], depth2d<floa
         copy.texture = [device_ newTextureWithDescriptor:descriptor];
         if (!copy.texture) return false;
     }
+    noteGuestSize(copy.texture, found->second.width(), found->second.height());
     if (encoder_) { ++passEnds[12]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = copy.texture;
@@ -3620,8 +3782,9 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
     // The depth buffer holding `address`: 32-bit depth, rows of its width.
     for (auto& [base, depth] : depthTargets_) {
         if (!depth.texture || address <= base) continue;
-        const std::uint64_t row = std::uint64_t(depth.texture.width) * 4, size = row * depth.texture.height;
+        const std::uint64_t row = std::uint64_t(depth.width()) * 4, size = row * depth.height();
         if (address >= base + size) continue;
+        if (depth.scaled()) return false; // its rows are not the game's
         const std::uint64_t top = (address - base) / row;
         if ((address - base) % row || width > depth.texture.width || top + height > depth.texture.height) return false;
         if (!copyDepth(base, commands)) return false;
@@ -3651,7 +3814,9 @@ bool PM4MetalRenderer::copyDepthPart(std::uint64_t address, unsigned width, unsi
 
 PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MTLCommandBuffer> commands) {
     Target& depth = depthTargets_[d.depthTarget];
-    if (depth.texture && depth.texture.width == d.pitch && depth.texture.height == d.height) return &depth;
+    NSUInteger width = d.pitch, height = d.height;
+    const bool scaled = scaledSize(d.pitch, d.height, width, height);
+    if (depth.texture && depth.texture.width == width && depth.texture.height == height) return &depth;
     // A draw without colour (a stencil mark, a depth pre-pass) has no target
     // to match: it keeps the texture as the colour draws sized it. Sized at
     // the buffer's 2048x1152 instead, each of Sleeping Dogs' light volumes
@@ -3659,14 +3824,14 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
     // twice, the stencil marks were lost and the city's lights were rejected.
     if (!d.colour && depth.texture && !depth.fresh) return &depth;
     MTLTextureDescriptor* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float_Stencil8
-                                                                                          width:d.pitch height:d.height mipmapped:NO];
+                                                                                          width:width height:height mipmapped:NO];
     descriptor.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead; // read by copyDepth
     ++depthVersion_[d.depthTarget];
     descriptor.storageMode = MTLStorageModePrivate;
     // A depth buffer drawn with targets of two sizes in turn (CoD: 763 times
     // in a session) takes back its texture of that size instead of a new
     // one (10 MB at 1920x1088) each time; what it holds is copied in below.
-    const auto sizeKey = std::make_tuple(d.depthTarget, std::uint64_t(d.pitch), std::uint64_t(d.height));
+    const auto sizeKey = std::make_tuple(d.depthTarget, std::uint64_t(width), std::uint64_t(height));
     id<MTLTexture> texture = nil;
     if (const auto spare = depthSpares_.find(sizeKey); spare != depthSpares_.end()) {
         texture = spare->second;
@@ -3674,6 +3839,8 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
         ++depthSparesTaken;
     } else texture = [device_ newTextureWithDescriptor:descriptor];
     if (!texture) { fail("depth texture"); return nullptr; }
+    noteGuestSize(texture, d.pitch, d.height);
+    const unsigned gw = scaled ? d.pitch : 0u, gh = scaled ? d.height : 0u;
     if (depth.texture) {
         depthSpares_[std::make_tuple(d.depthTarget, std::uint64_t(depth.texture.width), std::uint64_t(depth.texture.height))] = depth.texture;
         // At most two others per buffer, the smallest let go first.
@@ -3685,6 +3852,8 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
     // Drawn with a target of another size (a depth pre-pass at the depth
     // buffer's size, then colour at the target's): keep what overlaps.
     if (depth.texture && !depth.fresh) {
+        // Copied texel for texel: right only at the same scale.
+        if (depth.scaled() != scaled) ++depthScaleMismatch;
         if (encoder_) { ++passEnds[14]; endPass(encoder_, commands_); encoder_ = nil; commands_ = nil; attachment_ = nil; depthAttachment_ = nil; }
         if (texture.width > depth.texture.width || texture.height > depth.texture.height) {
             // Pixels the copy does not reach start at the clear value.
@@ -3708,10 +3877,10 @@ PM4MetalRenderer::Target* PM4MetalRenderer::depthTexture(const PM4Draw& d, id<MT
                     toTexture:texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [blit endEncoding];
         ++depthResized;
-        depth = {texture, false};
+        depth = {texture, false, 0xa, gw, gh};
         return &depth;
     }
-    depth = {texture, true};
+    depth = {texture, true, 0xa, gw, gh};
     return &depth;
 }
 

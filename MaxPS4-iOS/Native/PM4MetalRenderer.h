@@ -37,6 +37,7 @@
 #include <functional>
 #include <deque>
 #include <functional>
+#include <unordered_map>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -159,6 +160,15 @@ public:
     // Draws given a depth buffer, of which without colour; draws whose faces
     // were all culled (front and back); depth textures resized with a copy.
     unsigned depthDraws = 0, depthOnlyDraws = 0, culledDraws = 0, depthResized = 0, depthSparesTaken = 0;
+    // Below 1: colour and depth targets of at least 1280x640 are rendered at
+    // this scale (2/3: 1920x1088 as 1280x725), the game's coordinates scaled
+    // on the way (viewport, scissor, the pixel program's position, samples of
+    // those targets). Copies to and from guest memory go through a full-size
+    // texture. 1: every target at the game's size.
+    float renderScale = 1.0f;
+    unsigned scaledDraws = 0, resamples = 0, unscaled = 0, resampleRefused = 0, depthScaleMismatch = 0;
+    // The game's size of `texture` when it is a target rendered smaller, else its own.
+    std::pair<unsigned, unsigned> guestSize(id<MTLTexture> texture) const;
     // Draws with a stencil test or clear; those whose GCN stencil operations
     // Metal has no exact equivalent for (logic ops, a step other than 1, an
     // operation value other than the reference).
@@ -254,10 +264,10 @@ public:
     unsigned renderPasses = 0;
     // Why an open render pass was closed (each closing loads and stores its
     // attachments again): passEndNames gives each slot's name for the report.
-    std::array<unsigned, 15> passEnds{};
-    static constexpr const char* passEndNames[15] = {"remplissage", "calcul", "fin de lot", "effacement de profondeur", "effacement rapide",
+    std::array<unsigned, 16> passEnds{};
+    static constexpr const char* passEndNames[16] = {"remplissage", "calcul", "fin de lot", "effacement de profondeur", "effacement rapide",
         "cible redimensionnée", "autre tampon de commandes", "autre cible couleur", "autre profondeur", "autres cibles MRT", "trace",
-        "sondes", "copie de profondeur", "copie partielle de profondeur", "profondeur reprise"};
+        "sondes", "copie de profondeur", "copie partielle de profondeur", "profondeur reprise", "mise à l'échelle"};
     unsigned buffersBuilt = 0, buffersReused = 0;
     unsigned nativeArgumentsShared = 0; // draws reusing a native argument buffer of their command buffer
     unsigned depthCopiesMade = 0, depthReads = 0; // depth buffers copied for, and read by, programs
@@ -313,7 +323,27 @@ private:
     // Programs, fetch SGPRs, PS inputs, colour format, blend, mask, depth format.
     using PipelineKey = std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t, std::string, unsigned, std::uint32_t, unsigned, unsigned>;
     // `format`: CB FORMAT (also its T# data format) of a colour target.
-    struct Target { id<MTLTexture> texture; bool fresh; unsigned format = 0xa; };
+    // `gw` x `gh`: the game's size of a target rendered smaller (renderScale), else 0.
+    struct Target {
+        id<MTLTexture> texture; bool fresh; unsigned format = 0xa; unsigned gw = 0, gh = 0;
+        unsigned width() const { return gw ? gw : unsigned(texture.width); }
+        unsigned height() const { return gh ? gh : unsigned(texture.height); }
+        bool scaled() const { return gw && texture && (texture.width != gw || texture.height != gh); }
+    };
+    // The texture size for a target of w x h (renderScale); true when smaller.
+    bool scaledSize(unsigned w, unsigned h, NSUInteger& sw, NSUInteger& sh) const;
+    // Scaled textures by identity: their game size and their own (a stale
+    // entry for a released texture does not match a new one's size).
+    struct GuestSize { unsigned gw, gh; NSUInteger tw, th; };
+    std::unordered_map<const void*, GuestSize> guestSizes_;
+    void noteGuestSize(id<MTLTexture> texture, unsigned w, unsigned h);
+    // `from` drawn into all of `to` filtered (any float colour format): a
+    // target between its game size and its scaled size.
+    std::map<MTLPixelFormat, id<MTLRenderPipelineState>> resamplePipelines_;
+    bool resample(id<MTLTexture> from, id<MTLTexture> to, id<MTLCommandBuffer> commands);
+    bool unscale(Target& target, id<MTLCommandBuffer> commands);
+    // A full-size private texture in `format`, for guest-memory copies of scaled targets.
+    id<MTLTexture> fullSizeTexture(MTLPixelFormat format, unsigned w, unsigned h);
     std::map<std::uint64_t, Target> depthTargets_;
     // Depth textures a buffer had at other sizes (depthTexture), by buffer and size.
     std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>, id<MTLTexture>> depthSpares_;

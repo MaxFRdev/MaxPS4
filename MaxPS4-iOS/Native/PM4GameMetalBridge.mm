@@ -238,6 +238,9 @@ struct GameMetalState {
             if (renderer.stencilClearsInPass) ends += " · " + std::to_string(renderer.stencilClearsInPass) + " effacements de stencil dans la passe ouverte";
             if (renderer.drawsInColourPass) ends += " · " + std::to_string(renderer.drawsInColourPass) + " dessins sans couleur gardés dans la passe ouverte";
             if (!ends.empty()) native = [NSString stringWithFormat:@"\nPasses fermées par%@%@", U(ends), native];
+            if (renderer.scaledDraws || renderer.resamples || renderer.resampleRefused)
+                native = [NSString stringWithFormat:@"\nRendu réduit : %u dessins, %u mises à l'échelle, %u cibles remises en taille jeu, %u refus, %u profondeurs d'une autre échelle%@",
+                          renderer.scaledDraws, renderer.resamples, renderer.unscaled, renderer.resampleRefused, renderer.depthScaleMismatch, native];
         }
         const std::string refusal = renderer.pipelineError();
         const std::string pending = renderer.pipelineStatus();
@@ -748,13 +751,20 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
     }
     if (s.lastShown != address) s.otherShown = s.lastShown;
     s.lastShown = address;
-    if (!source || source.width < width || source.height < height) {
+    // A target rendered smaller (renderScale): its game size decides, the copy
+    // keeps its own pixels and the presenter scales them to the view.
+    const auto guest = s.renderer.guestSize(source);
+    if (!source || guest.first < width || guest.second < height) {
         ++s.absent;
         if (s.reportDue()) self.lastReport = s.report();
         return nil;
     }
     ++s.shown;
     const auto started = Clock::now();
+    if (guest.first != source.width) {
+        width = uint32_t(std::min<NSUInteger>(source.width, (uint64_t(width) * source.width + guest.first - 1) / guest.first));
+        height = uint32_t(std::min<NSUInteger>(source.height, (uint64_t(height) * source.height + guest.second - 1) / guest.second));
+    }
     __strong id<MTLTexture>& slot = s.displayRing[s.displayNext++ % 3];
     if (!slot || slot.width != width || slot.height != height || slot.pixelFormat != source.pixelFormat) {
         auto* descriptor = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:source.pixelFormat
@@ -863,6 +873,11 @@ void recordDisplayCopy(GameMetalState& s, id<MTLCommandBuffer> command, Clock::t
         state_->displayProbeCountdown = 0;
         state_->renderer.displayProbes = enabled;
     }
+}
+- (float)renderScale { return state_->renderer.renderScale; }
+- (void)setRenderScale:(float)scale {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->renderer.renderScale = scale >= 0.5f && scale < 1.0f ? scale : 1.0f;
 }
 - (void)refreshReport {
     std::lock_guard<std::mutex> lock(state_->mutex);

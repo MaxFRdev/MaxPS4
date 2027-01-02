@@ -371,7 +371,7 @@ struct MaxPS4GameView: View {
                 Text("1080p").tag(1080)
                 Text("720p").tag(720)
             }.pickerStyle(.segmented).frame(maxWidth: 320)
-            Text("Résolution annoncée au jeu : 720p peut alléger le rendu si le jeu s’y adapte.")
+            Text("720p : le jeu dessine ses images en 1280×720, plus vite mais moins net.")
                 .font(.caption2).foregroundStyle(.secondary).multilineTextAlignment(.center).frame(maxWidth: 320)
             Toggle("Débloquer 60 images/s", isOn: $unlockedRate)
                 .font(.footnote).frame(maxWidth: 320)
