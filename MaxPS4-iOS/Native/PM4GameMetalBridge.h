@@ -58,6 +58,9 @@ typedef const void* _Nullable (^MaxPS4GameMemoryView)(uint64_t, size_t);
 // Diagnostic, on by default: the displayed buffers' centre pixel is read back
 // after each draw into them (each read ends the render pass). Set before submitting.
 @property(nonatomic) BOOL displayProbes;
+// The game's full-screen targets rendered at this fraction of their size
+// (0.5 to 1; 1, the default, renders them whole). Set before submitting.
+@property(nonatomic) float renderScale;
 // Rebuilds the report now (it is otherwise rebuilt at most every 250 ms).
 - (void)refreshReport;
 // Records the GPU work of the next `frames` displayed frames into `path`

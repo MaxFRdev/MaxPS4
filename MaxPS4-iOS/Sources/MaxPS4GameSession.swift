@@ -628,6 +628,10 @@ final class MaxPS4GameSource: @unchecked Sendable {
             // A separate low-overhead distribution for repeatable combat
             // traces. It is opt-in and does not add GPU completion waits.
             metal.frameTimingProfiling = frameTiming
+            // 720p: besides the size announced to the game, its full-screen
+            // passes render at 2/3 of their size (a game that keeps 1080p
+            // targets, as Sleeping Dogs does, draws a third of the pixels).
+            metal.renderScale = outputHeight == 720 ? 2.0 / 3.0 : 1.0
             let attached = maxps4_fex_engine_gnm_host_consumer(opened,
                 Unmanaged.passUnretained(metal).toOpaque(), { context, words, count in
                     guard let context, let words else { return -EINVAL }

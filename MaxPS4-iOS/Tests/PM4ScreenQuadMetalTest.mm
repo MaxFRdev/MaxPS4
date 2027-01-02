@@ -185,6 +185,64 @@ int main() {
                 std::puts("PASS tiled image_load reads the centre of a GPU colour target");
             }
         }
+        // Rendered at 2/3 (the 720p setting): the 1920x1080 target is 1280x720,
+        // known by its game size, and a later pass loading its centre texel in
+        // the game's coordinates (gcn_native_read) finds the same colour.
+        if (records == 4 && !high) {
+            PM4DrawStats stats;
+            PM4DrawCollector collector(memory, stats);
+            PM4MetalRenderer renderer(device, memory, nil, 0, true);
+            renderer.renderScale = 2.0f / 3.0f;
+            id<MTLCommandBuffer> command = [queue commandBuffer];
+            PM4Draw firstDraw;
+            renderer.beginBatch();
+            collector.execute(s.words.data(), s.words.size(), [&](const PM4Draw& draw) {
+                firstDraw = draw;
+                if (renderer.encode(draw, command)) ++stats.rendered;
+                else stats.fail(renderer.error);
+            });
+            renderer.endBatch();
+            [command commit]; [command waitUntilCompleted];
+            if (stats.failed || command.status != MTLCommandBufferStatusCompleted) { std::printf("FAIL scaled draw: %s\n", stats.error.c_str()); return 1; }
+            PM4Draw composite = firstDraw;
+            composite.target = target + 0x1000000;
+            composite.ps = loadPS;
+            composite.psUserCount = 8;
+            composite.psUser[0] = std::uint32_t(target >> 8);
+            composite.psUser[1] = std::uint32_t(target >> 40) | 10u << 20;
+            composite.psUser[2] = (width - 1) | ((height - 1) << 14);
+            composite.psUser[3] = (composite.psUser[3] & ~(31u << 20)) | (14u << 20);
+            composite.psUser[4] = (width - 1) << 13;
+            id<MTLCommandBuffer> second = [queue commandBuffer];
+            const bool composed = renderer.encode(composite, second);
+            [second commit]; [second waitUntilCompleted];
+            id<MTLTexture> image = renderer.target(target), loaded = renderer.target(composite.target);
+            const auto guest = renderer.guestSize(image);
+            if (!composed || !image || !loaded || image.width != 1280 || image.height != 720 || guest.first != width || guest.second != height ||
+                renderer.scaledDraws != 2) {
+                std::printf("FAIL scaled target: %s, %lux%lu for %ux%u, %u scaled draws\n", renderer.error.c_str(),
+                            image ? (unsigned long)image.width : 0ul, image ? (unsigned long)image.height : 0ul, guest.first, guest.second,
+                            renderer.scaledDraws);
+                return 1;
+            }
+            id<MTLBuffer> pixels = [device newBufferWithLength:8 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> read = [queue commandBuffer];
+            id<MTLBlitCommandEncoder> blit = [read blitCommandEncoder];
+            [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(640, 360, 0)
+                       sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+            [blit copyFromTexture:loaded sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(640, 360, 0)
+                       sourceSize:MTLSizeMake(1, 1, 1) toBuffer:pixels destinationOffset:4 destinationBytesPerRow:4 destinationBytesPerImage:4];
+            [blit endEncoding]; [read commit]; [read waitUntilCompleted];
+            const auto* p = static_cast<const std::uint8_t*>(pixels.contents);
+            auto near = [](unsigned a, unsigned b) { return a + 1 >= b && b + 1 >= a; };
+            std::printf("render scale 2/3: %lux%lu, centre %u %u %u %u, loaded %u %u %u %u\n", (unsigned long)image.width,
+                        (unsigned long)image.height, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+            if (!near(p[0], 200) || !near(p[1], 100) || !near(p[2], 50) || p[3] != 255 || std::memcmp(p, p + 4, 4) != 0) {
+                std::puts("FAIL render scale 2/3: wrong colours");
+                return 1;
+            }
+            std::puts("PASS render scale 2/3: 1280x720 target, game-size texel load");
+        }
         }
         std::puts(ok ? "PASS full-screen quad shaped like Mortal Kombat's frame" : "FAIL full-screen quad shaped like Mortal Kombat's frame");
         return ok ? 0 : 1;

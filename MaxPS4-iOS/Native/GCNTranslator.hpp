@@ -1557,6 +1557,12 @@ struct GCNNativeTexture {
     uint4 high7 [[id(38)]];
     sampler samp7 [[id(39)]];
     uint4 sdesc7 [[id(40)]];
+    // With `enabled` bit 24: the game's size of slot k's image (xy for even k,
+    // zw for odd) when it is a target rendered smaller, 0 for its own size.
+    uint4 guest01 [[id(41)]];
+    uint4 guest23 [[id(42)]];
+    uint4 guest45 [[id(43)]];
+    uint4 guest67 [[id(44)]];
 };
 #endif
 // Large ranges live in buffers of their own (buffer(5) up), shared by the
@@ -1682,12 +1688,14 @@ GCN_FN void gcn_lane_init(thread GCNLane& L) {
 // starting at guest address `base` (rangeCount 0) or rangeCount copied ranges
 // as (guest start, length, offset in the buffer) triples; user SGPRs of each
 // stage; GCN_DRAW_* flags.
-struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; uint flags; uint rangeCount; ulong ranges[48]; uint stepRate[2]; };
+// posScale: the game's pixels per pixel of a target rendered smaller (GCN_DRAW_SCALED).
+struct GCNDrawState { ulong base; ulong size; uint vsUser[16]; uint psUser[17]; uint flags; uint rangeCount; float posScale; ulong ranges[48]; uint stepRate[2]; };
 #define GCN_DRAW_RECT_LIST 1u
 #define GCN_DRAW_FLIP_Y 2u
 #define GCN_DRAW_SITES 4u
 #define GCN_DRAW_INDEXED 8u
 #define GCN_DRAW_VS_SITES 16u
+#define GCN_DRAW_SCALED 32u
 GCN_FN float gf(uint x) { return as_type<float>(x); }
 GCN_FN uint gu(float f) { return as_type<uint>(f); }
 GCN_FN ulong gcn_u64(uint lo, uint hi) { return ulong(lo) | (ulong(hi) << 32); }
@@ -1830,9 +1838,21 @@ GCN_FN int gcn_native_match(GCNMemory M, GCNRes8 t) {
 GCN_FN float4 gcn_native_order(GCNRes8 t, float4 value) {
     return ((t.d[1] >> 20) & 63u) == 16u ? float4(value.b, value.g, value.r, 1.0f) : value;
 }
-GCN_FN bool gcn_native_read(texture2d<float> image, GCNRes8 t, int x, int y, thread float4& value) {
-    if (x < 0 || y < 0 || uint(x) >= image.get_width() || uint(y) >= image.get_height()) return false;
-    value = gcn_native_order(t, image.read(uint2(x,y)));
+// The game's size of slot k's image: its own, or the target's before renderScale.
+GCN_FN uint2 gcn_native_guest(GCNMemory M, int k, texture2d<float> image) {
+    if ((M.native->enabled & 0x1000000u) != 0u) {
+        const uint4 g = k < 2 ? M.native->guest01 : k < 4 ? M.native->guest23 : k < 6 ? M.native->guest45 : M.native->guest67;
+        const uint2 v = (k & 1) != 0 ? g.zw : g.xy;
+        if (v.x != 0u) return v;
+    }
+    return uint2(image.get_width(), image.get_height());
+}
+// A texel in the game's coordinates (`g`: its size), of a smaller image the nearest.
+GCN_FN bool gcn_native_read(texture2d<float> image, GCNRes8 t, int x, int y, uint2 g, thread float4& value) {
+    if (x < 0 || y < 0 || uint(x) >= g.x || uint(y) >= g.y) return false;
+    const uint2 size = uint2(image.get_width(), image.get_height());
+    const uint2 at = all(size == g) ? uint2(x, y) : uint2(uint(x) * size.x / g.x, uint(y) * size.y / g.y);
+    value = gcn_native_order(t, image.read(at));
     return true;
 }
 // The whole sample filtered by Metal's sampler (one sample instruction: the
@@ -1840,9 +1860,11 @@ GCN_FN bool gcn_native_read(texture2d<float> image, GCNRes8 t, int x, int y, thr
 // colour target can be wider than the T# reading it (1344 for 1332: tile
 // alignment): clamped addressing then stops at the T#'s last texel, wrapping
 // would need the T#'s own edge. False: gcn_sample filters itself.
-GCN_FN bool gcn_native_uv(texture2d<float> image, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, thread float2& uv) {
+// `g`: the image's size in the game's pixels (gcn_native_guest), which a
+// normalized coordinate of a smaller target needs no change for.
+GCN_FN bool gcn_native_uv(uint2 g, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v, thread float2& uv) {
     const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-    const uint iw = image.get_width(), ih = image.get_height();
+    const uint iw = g.x, ih = g.y;
     if (!usable || iw < w || ih < h) return false;
     const bool un = unorm || ((s.d[0] >> 15) & 1u) != 0u;
     if (iw == w && ih == h) {
@@ -1863,10 +1885,10 @@ GCN_FN bool gcn_native_uv(texture2d<float> image, bool usable, GCNRes8 t, GCNRes
 }
 // One sample instruction at the coordinates gcn_native_uv gives (each sample
 // site inlines this: a sample per way of reaching the texture was one more).
-GCN_FN bool gcn_native_filter(texture2d<float> image, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
+GCN_FN bool gcn_native_filter(texture2d<float> image, uint2 g, sampler q, bool usable, GCNRes8 t, GCNRes4 s, bool unorm, float u, float v,
                               thread float4& value) {
     float2 uv;
-    if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+    if (!gcn_native_uv(g, usable, t, s, unorm, u, v, uv)) return false;
     value = gcn_native_order(t, image.sample(q, uv, level(0.0f)));
     return true;
 }
@@ -1876,14 +1898,14 @@ GCN_FN bool gcn_native_texel(GCNMemory M, GCNRes8 t, int x, int y, thread float4
     const int k = gcn_native_match(M, t);
     if (k < 0) return false;
     switch (k) {
-    case 0: return gcn_native_read(M.native->image, t, x, y, value);
-    case 1: return gcn_native_read(M.native->image1, t, x, y, value);
-    case 2: return gcn_native_read(M.native->image2, t, x, y, value);
-    case 3: return gcn_native_read(M.native->image3, t, x, y, value);
-    case 4: return gcn_native_read(M.native->image4, t, x, y, value);
-    case 5: return gcn_native_read(M.native->image5, t, x, y, value);
-    case 6: return gcn_native_read(M.native->image6, t, x, y, value);
-    default: return gcn_native_read(M.native->image7, t, x, y, value);
+    case 0: return gcn_native_read(M.native->image, t, x, y, gcn_native_guest(M, 0, M.native->image), value);
+    case 1: return gcn_native_read(M.native->image1, t, x, y, gcn_native_guest(M, 1, M.native->image1), value);
+    case 2: return gcn_native_read(M.native->image2, t, x, y, gcn_native_guest(M, 2, M.native->image2), value);
+    case 3: return gcn_native_read(M.native->image3, t, x, y, gcn_native_guest(M, 3, M.native->image3), value);
+    case 4: return gcn_native_read(M.native->image4, t, x, y, gcn_native_guest(M, 4, M.native->image4), value);
+    case 5: return gcn_native_read(M.native->image5, t, x, y, gcn_native_guest(M, 5, M.native->image5), value);
+    case 6: return gcn_native_read(M.native->image6, t, x, y, gcn_native_guest(M, 6, M.native->image6), value);
+    default: return gcn_native_read(M.native->image7, t, x, y, gcn_native_guest(M, 7, M.native->image7), value);
     }
 #else
     return false;
@@ -1904,7 +1926,7 @@ GCN_FN bool gcn_native_sample(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, flo
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
                 k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
-    return gcn_native_filter(image, q, usable, t, s, unorm, u, v, value);
+    return gcn_native_filter(image, gcn_native_guest(M, k, image), q, usable, t, s, unorm, u, v, value);
 #else
     return false;
 #endif
@@ -1934,7 +1956,7 @@ GCN_FN bool gcn_native_sample3(GCNMemory M, GCNRes8 t, GCNRes4 s, bool unorm, fl
     float2 uv = float2(0.0f), next = float2(0.0f);
     float blend = 0.0f;
     if (!volume) {
-        if (!gcn_native_uv(image, usable, t, s, unorm, u, v, uv)) return false;
+        if (!gcn_native_uv(gcn_native_guest(M, k, image), usable, t, s, unorm, u, v, uv)) return false;
     } else {
         const uint width = (t.d[2] & 0x3fffu) + 1u, height = ((t.d[2] >> 14) & 0x3fffu) + 1u, depth = (t.d[4] & 0x1fffu) + 1u;
         if (!usable || image.get_width() != width * depth || image.get_height() != height) return false;
@@ -1995,7 +2017,8 @@ GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
     texture2d<float> image = k == 0 ? M.native->image : k == 1 ? M.native->image1 : k == 2 ? M.native->image2 : k == 3 ? M.native->image3 :
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     const uint w = (t.d[2] & 0x3fffu) + 1u, h = ((t.d[2] >> 14) & 0x3fffu) + 1u;
-    const uint iw = image.get_width(), ih = image.get_height();
+    const uint2 g = gcn_native_guest(M, k, image);
+    const uint iw = g.x, ih = g.y;
     p.k = k; p.sunorm = ((s.d[0] >> 15) & 1u) != 0u; p.exact = iw == w && ih == h;
     p.cx = s.d[0] & 7u; p.cy = (s.d[0] >> 3) & 7u;
     p.w = float(w); p.h = float(h); p.iw = float(iw); p.ih = float(ih);
@@ -2210,8 +2233,9 @@ inline std::string gcnMetalFragmentPart(std::uint32_t vsParams, const GCNTransla
     for (unsigned bit = 0; bit < 16 && reg < 24; ++bit) {
         if (!((psInputAddr >> bit) & 1)) continue;
         const std::string at = "    L.vinit[" + std::to_string(reg) + "] = ";
-        if (bit == 8) s += at + "gu(in.position.x);\n";
-        else if (bit == 9) s += at + "gu(in.position.y);\n";
+        // In the game's pixels on a target rendered smaller (renderScale).
+        if (bit == 8) s += at + "gu((D.flags & GCN_DRAW_SCALED) != 0u ? in.position.x * D.posScale : in.position.x);\n";
+        else if (bit == 9) s += at + "gu((D.flags & GCN_DRAW_SCALED) != 0u ? in.position.y * D.posScale : in.position.y);\n";
         else if (bit == 10) s += at + "gu(in.position.z);\n";
         else if (bit == 11) s += at + "gu(in.position.w);\n";
         else if (bit == 14) s += at + "1u;\n";

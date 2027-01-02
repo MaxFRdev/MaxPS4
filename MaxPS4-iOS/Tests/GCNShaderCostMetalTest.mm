@@ -373,11 +373,11 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         imageDescriptor.storageMode = MTLStorageModeShared;
         id<MTLTexture> linearImage = [linearBytes newTextureWithDescriptor:imageDescriptor offset:0 bytesPerRow:imageW * 4];
         assert(linearImage);
-        // GCNNativeTexture's 41 fields, as PM4MetalRenderer encodes them (eight
+        // GCNNativeTexture's 45 fields, as PM4MetalRenderer encodes them (eight
         // T#s since 0bec7d2). With the first 21 alone the buffer ended before the
         // fields the program reads: every variant sampling natively hit a GPU
         // timeout (several minutes each on the CI's Mac).
-        constexpr unsigned fieldCount = 41;
+        constexpr unsigned fieldCount = 45; // 41-44: the slots' game sizes (renderScale)
         MTLArgumentDescriptor* fields[fieldCount];
         MTLDataType types[fieldCount] = {MTLDataTypeTexture, MTLDataTypeUInt, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture,
                                          MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4,
@@ -386,7 +386,7 @@ fragment float4 metal_sample_fragment(GCNVaryings in [[stage_in]], texture2d<flo
         // Images 4-7: texture, low, high, sampler, S# from field 21 on.
         for (unsigned k = 21; k < fieldCount; ++k) {
             static const MTLDataType slot[5] = {MTLDataTypeTexture, MTLDataTypeUInt4, MTLDataTypeUInt4, MTLDataTypeSampler, MTLDataTypeUInt4};
-            types[k] = slot[(k - 21) % 5];
+            types[k] = k < 41 ? slot[(k - 21) % 5] : MTLDataTypeUInt4;
         }
         for (unsigned k = 0; k < fieldCount; ++k) {
             fields[k] = [MTLArgumentDescriptor argumentDescriptor];
