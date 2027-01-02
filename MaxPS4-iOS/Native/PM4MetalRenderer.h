@@ -32,6 +32,7 @@
 #include "PM4Prescan.hpp"
 #include "GCNTranslator.hpp"
 #include <array>
+#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -166,6 +167,10 @@ public:
     // those targets). Copies to and from guest memory go through a full-size
     // texture. 1: every target at the game's size.
     float renderScale = 1.0f;
+    // Colour targets' guest bytes a kernel's copy leaves out (blitted from their textures);
+    // MAXPS4_COPY_TARGETS=1 copies them anyway (comparison).
+    std::uint64_t targetBytesNotCopied = 0;
+    bool refuseTargetCopySkip = std::getenv("MAXPS4_COPY_TARGETS") != nullptr;
     unsigned scaledDraws = 0, resamples = 0, unscaled = 0, resampleRefused = 0, depthScaleMismatch = 0;
     // The game's size of `texture` when it is a target rendered smaller, else its own.
     std::pair<unsigned, unsigned> guestSize(id<MTLTexture> texture) const;

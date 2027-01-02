@@ -577,8 +577,8 @@ public:
         std::array<std::uint32_t, 128> s{};
         std::copy(user, user + std::min<unsigned>(userCount, 16), s.begin());
         for (const auto& site : sites) {
-            std::uint32_t word = 0;
-            if (!memory_.read(site.pc, &word, 4) || (word >> 27) != 0x18) continue; // Not a scalar load.
+            std::uint32_t word = site.word0;
+            if ((!word && !memory_.read(site.pc, &word, 4)) || (word >> 27) != 0x18) continue; // Not a scalar load.
             static const unsigned counts[] = {1, 2, 4, 8, 16};
             const unsigned opcode = (word >> 22) & 31, d = (word >> 15) & 0x7f, base = ((word >> 9) & 0x3f) * 2;
             if ((opcode & 7) > 4 || opcode > 12 || counts[opcode & 7] != site.count || d + site.count > 128 || base + 3 >= 128) continue;
