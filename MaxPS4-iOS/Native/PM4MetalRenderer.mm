@@ -3293,7 +3293,7 @@ bool PM4MetalRenderer::resample(id<MTLTexture> from, id<MTLTexture> to, id<MTLCo
     };
     if (!from || !to || !commands || integerFormat(to.pixelFormat) || integerFormat(from.pixelFormat) || depthFormat(to.pixelFormat) ||
         depthFormat(from.pixelFormat)) { ++resampleRefused; return false; }
-    id<MTLRenderPipelineState>& state = resamplePipelines_[to.pixelFormat];
+    __strong id<MTLRenderPipelineState>& state = resamplePipelines_[to.pixelFormat];
     if (!state) {
         static const char* const text = R"MSL(
 #include <metal_stdlib>
