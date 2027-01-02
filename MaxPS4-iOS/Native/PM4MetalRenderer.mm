@@ -2814,7 +2814,10 @@ bool PM4MetalRenderer::encode(const PM4Draw& d, id<MTLCommandBuffer> commands) {
                 const std::uint32_t cx = sd[0] & 7, cy = (sd[0] >> 3) & 7;
                 const bool ok = usable && iw >= tw && ih >= th && (exact || ((cx == 0 || cx == 2) && (cy == 0 || cy == 2)));
                 const float sizes[4] = {float(tw), float(th), float(iw), float(ih)};
-                out[0] = 1u | (ok ? 2u : 0u) | (sunorm ? 4u : 0u) | (exact ? 8u : 0u);
+                // Swizzle x, y, z, w (dst_sel 4, 5, 6, 7) and no BGR order (dfmt 16):
+                // the sample as Metal returns it, no per-pixel swizzle.
+                const bool plain = (t[3] & 0xfffu) == (4u | 5u << 3 | 6u << 6 | 7u << 9) && ((t[1] >> 20) & 63) != 16;
+                out[0] = 1u | (ok ? 2u : 0u) | (sunorm ? 4u : 0u) | (exact ? 8u : 0u) | (plain ? 16u : 0u);
                 out[1] = std::uint32_t(k); out[2] = cx; out[3] = cy;
                 std::memcpy(out + 4, sizes, sizeof sizes);
                 if (ok) ++picksOk;

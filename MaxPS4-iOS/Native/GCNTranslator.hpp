@@ -77,7 +77,7 @@ struct GCNTranslation {
 };
 
 // A pick made by the draw (GCNTranslation::picks): flags (1 made, 2 ok,
-// 4 sunorm, 8 exact), k, cx, cy, then w, h, iw, ih as floats.
+// 4 sunorm, 8 exact, 16 plain), k, cx, cy, then w, h, iw, ih as floats.
 constexpr unsigned gcnPickWords = 8;
 
 class GCNTranslator {
@@ -1980,9 +1980,10 @@ GCN_FN uint gcn_quad_shuffle(thread GCNQuad& Q, thread GCNLane& L, uint value, u
     static const char* const picks = R"MSL(
 // `ok`: Metal samples this T# (gcn_native_uv's cases, decided here); `iw`, `ih`
 // the image, `w`, `h` the T#; `cx`, `cy` its clamp (2) or wrap (0) when larger.
-struct GCNPick { int k; bool ok; bool sunorm; bool exact; uint cx; uint cy; float w; float h; float iw; float ih; };
+// plain: the T#'s swizzle is x, y, z, w and its order RGBA (the draw's picks: no swizzle to apply).
+struct GCNPick { int k; bool ok; bool sunorm; bool exact; uint cx; uint cy; float w; float h; float iw; float ih; bool plain; };
 GCN_FN GCNPick gcn_native_pick(GCNMemory M, GCNRes8 t, GCNRes4 s) {
-    GCNPick p = { -1, false, false, true, 0u, 0u, 1.0f, 1.0f, 1.0f, 1.0f };
+    GCNPick p = { -1, false, false, true, 0u, 0u, 1.0f, 1.0f, 1.0f, 1.0f, false };
 #if GCN_NATIVE_TEXTURES
     const int k = gcn_native_match(M, t);
     // A 3D image (two samples, slices side by side) as gcn_sample.
@@ -2007,7 +2008,7 @@ GCN_FN bool gcn_pick_ready(GCNMemory M, uint at) { return M.u && (M.u[at] & 1u) 
 GCN_FN GCNPick gcn_pick_at(GCNMemory M, uint at) {
     const uint f = M.u[at];
     GCNPick p = { int(M.u[at + 1u]), (f & 2u) != 0u, (f & 4u) != 0u, (f & 8u) != 0u, M.u[at + 2u], M.u[at + 3u],
-                  as_type<float>(M.u[at + 4u]), as_type<float>(M.u[at + 5u]), as_type<float>(M.u[at + 6u]), as_type<float>(M.u[at + 7u]) };
+                  as_type<float>(M.u[at + 4u]), as_type<float>(M.u[at + 5u]), as_type<float>(M.u[at + 6u]), as_type<float>(M.u[at + 7u]), (f & 16u) != 0u };
     return p;
 }
 #if GCN_NATIVE_TEXTURES
@@ -2028,7 +2029,8 @@ GCN_FN float4 gcn_sample_picked(GCNMemory M, GCNRes8 t, GCNPick p, bool unorm, f
                              k == 4 ? M.native->image4 : k == 5 ? M.native->image5 : k == 6 ? M.native->image6 : M.native->image7;
     sampler q = k == 0 ? M.native->samp : k == 1 ? M.native->samp1 : k == 2 ? M.native->samp2 : k == 3 ? M.native->samp3 :
                 k == 4 ? M.native->samp4 : k == 5 ? M.native->samp5 : k == 6 ? M.native->samp6 : M.native->samp7;
-    return gcn_texture_swizzle(t, gcn_native_order(t, image.sample(q, uv, level(0.0f))));
+    const float4 sampled = image.sample(q, uv, level(0.0f));
+    return p.plain ? sampled : gcn_texture_swizzle(t, gcn_native_order(t, sampled));
 }
 #endif
 // What Metal cannot sample, out of line: one copy of gcn_sample for all the
